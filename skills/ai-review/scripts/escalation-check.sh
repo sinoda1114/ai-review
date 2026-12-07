@@ -70,12 +70,13 @@ else
   base="(uncommitted)"
   # ステージ済み（index と HEAD の差）と未ステージ（作業ツリーと HEAD の差）を別々に取って合わせる。
   # ステージした後に作業ツリーだけ HEAD に戻したファイルは、作業ツリーと HEAD の差には出ない
-  tracked="$( { git diff --name-only HEAD 2>/dev/null; git diff --cached --name-only HEAD 2>/dev/null; } | awk 'NF && !seen[$0]++')"
+  # 名前は引用しない形で取る（core.quotePath で日本語の名前が引用符付きになると、秘密情報のルールに当たらない）
+  tracked="$( { git -c core.quotePath=false diff --name-only HEAD 2>/dev/null; git -c core.quotePath=false diff --cached --name-only HEAD 2>/dev/null; } | awk 'NF && !seen[$0]++')"
   untracked="$(git ls-files --others --exclude-standard 2>/dev/null)"
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
   # 追加行は、ステージ済み（index と HEAD の差）と未ステージ（作業ツリーと index の差）を合わせて取る
   # （ステージした後に作業ツリーだけ HEAD に戻した変更も、Devin のコピーには index として入る）
-  added_tracked="$( { git diff --cached HEAD 2>/dev/null; git diff 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
+  added_tracked="$( { git diff --cached HEAD 2>/dev/null; git diff HEAD 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
   added_untracked=""
   untracked_count=0
   while IFS= read -r f; do
@@ -91,7 +92,8 @@ $(cat "$f")"
 $untracked
 EOF
   added_lines="$(printf '%s\n%s\n' "$added_tracked" "$added_untracked")"
-  added_count="$(( $( { git diff --cached --numstat HEAD 2>/dev/null; git diff --numstat 2>/dev/null; } | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}') + untracked_count ))"
+  # 件数は、HEAD と比べた 2 つの差分（ステージ済みと作業ツリー）のファイルごとの多い方を足す（二重に数えない）
+  added_count="$(( $( { git diff --cached --numstat HEAD 2>/dev/null; git diff --numstat HEAD 2>/dev/null; } | awk '$1 ~ /^[0-9]+$/ { if ($1 > m[$3]) m[$3] = $1 } END { s = 0; for (k in m) s += m[k]; print s }') + untracked_count ))"
 fi
 
 file_count="$(printf '%s\n' "$files" | sed '/^$/d' | wc -l | tr -d ' ')"
@@ -215,7 +217,7 @@ SECEOF
     if [ "$mode" = "branch" ]; then
       chunk="$(git diff "$merge_base" HEAD -- "$sf" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
     elif git ls-files --error-unmatch -- "$sf" >/dev/null 2>&1; then
-      chunk="$( { git diff --cached HEAD -- "$sf" 2>/dev/null; git diff -- "$sf" 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
+      chunk="$( { git diff --cached HEAD -- "$sf" 2>/dev/null; git diff HEAD -- "$sf" 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
     elif [ -L "$sf" ]; then
       chunk=""
     elif LC_ALL=C grep -qI . "$sf" 2>/dev/null; then

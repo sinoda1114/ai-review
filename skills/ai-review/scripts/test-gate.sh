@@ -1511,5 +1511,17 @@ ln -s dv.js lnk-in
 run --local --out .review-reports/dvli
 rm -f lnk-in
 ! grep -q '^FALLBACK devin-review' .review-reports/dvli/status.txt && grep -q '^ok devin-review' .review-reports/dvli/status.txt && ok "--local の未追跡のリンクがリポジトリの中を指せば、リンクのまま写す" || ng "dvli: $(cat .review-reports/dvli/status.txt)"
+# ---- 12 周目の指摘 ----
+# 読める High の横の、段の無い path:line の行にも parse の自動項目を付ける（下限が BLOCK でも）
+[ "$(mkdv u2 $'[High] dv.js:1 SQL injection\n- dv.js:12 command injection')" = "block parse:devin-review" ] && ok "BLOCK の出力でも、段の無い path:line の行に parse の自動項目を付ける" || ng "u2: $(mkdv u2 $'[High] dv.js:1 x\n- dv.js:12 y')"
+# 記録: 捨てた指摘をまとめても、捨てた指摘の高リスク（人の承認）を引き継ぐ
+AI_REVIEW_DRY_DEVIN='[High] dv.js:1 SQL injection（id を連結している）' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvhr
+itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"BLOCK","severity":"High","summary":"クエリの組み立て","category":"correctness"}]')"
+bash "$RG" --verdict block --items "$itd" --escalate false --escalation-done false --report .review-reports/dvhr/report.md >"$T/rg.out" 2>&1
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==1 and m[0]["high_risk"] is True, m' "$latest" 2>/dev/null && ok "捨てた指摘をまとめても、その高リスク（人の承認）を引き継ぐ" || ng "dvhr: $(cat "$T/rg.out") $(jget must_address)"
+# Devin のコピーを作る git は、利用者の属性のファイル（~/.config/git/attributes）を読まない
+mkdir -p "$T/hm/.config/git"; printf '* text eol=crlf\n' > "$T/hm/.config/git/attributes"
+HOME="$T/hm" AI_REVIEW_DRY_CAT="dv.js" run --local --out .review-reports/dvattr
+grep '^cat:dv.js:' .review-reports/dvattr/devin-review.md | grep -q $'\r' && ng "Devin のコピーに利用者の属性（eol=crlf）が効いた" || { grep -q '^cat:dv.js:' .review-reports/dvattr/devin-review.md && ok "Devin のコピーを作る git は、利用者の属性のファイルを読まない" || ng "dvattr: $(cat .review-reports/dvattr/status.txt)"; }
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

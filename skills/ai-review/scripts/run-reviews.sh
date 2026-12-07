@@ -293,7 +293,8 @@ devin_dirs=(); devin_wts=(); devin_pgs=""
 cleanup_devin() {
   local d
   # コピーを消す前に、Devin のプロセスグループに残ったもの（子のシェルなど）を止める
-  for d in ${devin_pgs:-}; do kill -KILL -- "-$d" 2>/dev/null; done
+  # 生きているグループだけに送る（全員が終わって番号が空いたグループを、別のプロセスが使っているかもしれない）
+  for d in ${devin_pgs:-}; do kill -0 -- "-$d" 2>/dev/null && kill -KILL -- "-$d" 2>/dev/null; done
   devin_pgs=""
   # Devin のコピーは --shared の clone（worktree ではない）なので、フォルダを消すだけでよい
   # 作業コピーは起動の前に読み取り専用にしてあるので、書き込みを戻してから消す
@@ -847,8 +848,9 @@ except Exception as e:
 # Devin のコピーを作る git。呼び出し元の環境（GIT_DIR・GIT_CONFIG_COUNT/KEY/VALUE・GIT_CONFIG_PARAMETERS など）を
 # env -i で渡さない（GIT_CONFIG_COUNT で core.worktree を足されると、コピーの外に書き出しうる）。グローバル・システムの
 # 設定（filter・fsmonitor・includeIf・属性のファイル・テンプレート）も読ませず、フックと fsmonitor を止める
-devin_git=(env -i PATH="$PATH" HOME="$HOME" LANG=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-           git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
+# 利用者・システムの属性のファイル（~/.config/git/attributes など）も読まない（Devin の git と属性の解釈をそろえる）
+devin_git=(env -i PATH="$PATH" HOME="$HOME" LANG=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+           git -c core.attributesFile=/dev/null -c core.hooksPath=/dev/null -c core.fsmonitor=false -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
 # レビューする SHA（branch モードは reviewed_sha、--local は準備の時点の HEAD）。コピーの中では SHA だけを使う
 devin_rev=""
 devin_head() {
@@ -954,6 +956,9 @@ devin_secret_args0() {
   local cb v; v="$(vn "$1")"; eval "cb=\${dvcb_$v:-}"
   printf '%s\0' --secrets-from "$devin_data_real/devin/credentials.toml"
   [ -n "$cb" ] && [ -f "$cb" ] && printf '%s\0' --secrets-from "$cb"
+  # Devin がトークンを更新するときにリンクを普通のファイルに置き換えていたら、その中身の値も伏せる
+  eval "cb=\${dvd_$v:-}"
+  [ -n "$cb" ] && [ -f "$cb/data/devin/credentials.toml" ] && [ ! -L "$cb/data/devin/credentials.toml" ] && printf '%s\0' --secrets-from "$cb/data/devin/credentials.toml"
   return 0
 }
 # 認証のファイルから伏せる値を取れるか（取れなければ、Devin が終わった後に必ず出力を捨てることになる）。<一時フォルダ>

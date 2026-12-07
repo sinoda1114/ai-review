@@ -730,5 +730,21 @@ python3 -I "$GP" devin-models --export "$T/ex11.json" --creds-name data/devin/cr
 # escalation-check --local: ステージ済みだけの追加行も内容の判定に入れる
 r29="$T/r29"; mkdir -p "$r29" && ( cd "$r29" && git init -q -b main && echo x > a.js && G add . && G commit -qm init && echo 'eval(input)' >> a.js && G add a.js && git checkout -- a.js 2>/dev/null; echo x > a.js ) >/dev/null 2>&1
 ( cd "$r29" && bash "$ESC" --local 2>/dev/null ) | grep -q 'eval' && ok "--local の判定は、ステージ済みだけの追加行も内容の判定に入れる" || ng "ステージ済みの追加行: $( cd "$r29" && bash "$ESC" --local 2>/dev/null)"
+echo "30. Devin（12 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+r = gate.devin_findings("**[Medium]** auth/(group)/check.py:3 x")
+print("ok" if r and r[0][2] == "auth/(group)/check.py" else r)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 段の閉じ側の装飾（**）を外してからパスを読む" || ng "gate（12 回目）: $out"
+# escalation-check --local: 日本語の名前のディレクトリのステージ済みの .env も、引用を解いたパスで秘密情報にする
+r30="$T/r30"; mkdir -p "$r30/日本" && ( cd "$r30" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && printf 'K=1\n' > 日本/.env && G add -f 日本/.env ) >/dev/null 2>&1
+( cd "$r30" && bash "$ESC" --local 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "日本/.env" in d["secret_paths"], d' 2>/dev/null && ok "--local の判定は、日本語の名前のステージ済みの .env も秘密情報にする" || ng "日本語の .env: $( cd "$r30" && bash "$ESC" --local 2>/dev/null)"
+# escalation-check --local: ステージで消した HEAD の行を、作業ツリーで戻しても「追加」と数えない
+r31="$T/r31"; mkdir -p "$r31" && ( cd "$r31" && git init -q -b main && printf 'a\neval(x)\n' > a.js && G add . && G commit -qm init && printf 'a\n' > a.js && G add a.js && printf 'a\neval(x)\n' > a.js ) >/dev/null 2>&1
+( cd "$r31" && bash "$ESC" --local 2>/dev/null ) | grep -q 'eval' && ng "--local の判定が、HEAD にもとからある行を追加と数えた: $( cd "$r31" && bash "$ESC" --local 2>/dev/null)" || ok "--local の判定は、HEAD にもとからある行を追加と数えない"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

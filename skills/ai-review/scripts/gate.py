@@ -408,7 +408,8 @@ _DEVIN_LOC_AT = re.compile(r"([^\s`*:|]+?):(\d+)\b")
 # 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
 # （「SQL injection in app.py:11」のような理由の文をパスにしない）
 _DEVIN_LOC_AT_SP = re.compile(r"([^`*:|\n]{1,300}?):(\d+)\b")
-_DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*")
+# 先頭の区切りと、段の閉じ側の装飾（**[Medium]** の後ろの ** など。空白が続くもの）を外す
+_DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*(?:[*_`]+(?=\s))?[\s|:—–-]*")
 # 位置を囲む装飾（開きと閉じ）。対になっているときだけ外す（_config.py の _ や [slug] の [ はファイル名の一部）
 _DEVIN_LOC_WRAP = (("**", "**"), ("__", "__"), ("`", "`"), ("*", "*"), ("_", "_"), ("(", ")"), ("[", "]"))
 
@@ -936,7 +937,7 @@ def summarize(run):
                          "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"]),
                          "concrete_level": "block" if lv["High"] else "must-address"}
         raise_to(v)
-        if v == "must-address" and lv["unlabeled"] and not lv["loose"]:
+        if v in ("must-address", "block") and lv["unlabeled"] and not lv["loose"]:
             # 読める段の行の横に、段の無い path:line の行がある（段を付け忘れた指摘かもしれない）。読み残しを書き起こさせる
             auto_items.append({
                 "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
@@ -1504,6 +1505,11 @@ def cmd_record(a):
                 if same:
                     it = same[0]
                     it["_absorbed"] = True   # 1 項目がまとめるのは捨てた指摘 1 件まで（同じ行の別の指摘を一緒に消さない）
+                    # 捨てた指摘の高リスク（人の承認）は引き継ぐ（書き起こした summary・category で下げさせない）
+                    hr, why = high_risk_of(ai, path_rules(a.rules or []))
+                    if hr:
+                        it["high_risk"] = True
+                        it["high_risk_reason"] = "discarded:" + why
                     if TIER_LEVEL[ai["tier"]] > TIER_LEVEL[it["tier"]]:
                         it["tier"] = ai["tier"]
                     continue
