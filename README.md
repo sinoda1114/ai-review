@@ -1,8 +1,8 @@
 # ai-review — push 前に通す AI のレビューゲート
 
-Claude Code のスキルです。`git push` の前に、2 つの AI（Claude と Codex）に独立して差分をレビューさせ、**脆弱性とバグを見つけたら push を止めます**。
+Claude Code のスキルです。`git push` の前に、2 つの AI（Claude と Devin。Devin を使えないときは Codex）に独立して差分をレビューさせ、**脆弱性とバグを見つけたら push を止めます**。
 
-- Claude 側は、ベンチマークで作り込んだ自前のレビュー観点（プロンプト）を使います。Codex 側は、Codex CLI の純正 review 機能をそのまま使います。
+- Claude 側は、ベンチマークで作り込んだ自前のレビュー観点（プロンプト）を使います。もう一方は Devin CLI（Cognition の SWE-2.1）に、観点を足さない中立の指示を渡します。Devin を使えない・失敗したときは、Codex CLI の純正 review 機能に自動で切り替えます。
 - 結論は `BLOCK`（直すまで止める）/ `MUST-ADDRESS`（1 件ずつ片づけるまで止める）/ `PASS` の 3 段です。
 - 認証・決済・スキーマなど高リスクの差分では、セキュリティ専用の観点による深掘りが自動で加わります。
 - git の pre-push フックが記録を確かめ、レビューを通していない push を止めます。ただし、`AI_REVIEW_BYPASS=1` や `git push --no-verify`、リポジトリ単位の `core.hooksPath` で迂回できます（`/ai-review` は後者を見つけると警告します）。
@@ -19,9 +19,10 @@ HEAD の clean な worktree を作る ─ 未コミットの変更や作業中�
   │
   ├─ 昇格の判定（パス・危険な API の追加行・規模・秘密情報）
   │
-  ├─ 並列・独立に ┬ own-review   … 自前の観点を claude -p に直接渡す（Claude Opus）
-  │               └ codex review  … Codex 純正 review をそのまま（GPT-6.2 Sol）
-  │               （高リスクなら own-security、--deep なら Fable・Astra も加えて 5 本）
+  ├─ 並列・独立に ┬ own-review    … 自前の観点を claude -p に直接渡す（Claude Opus）
+  │               └ devin-review  … Devin CLI に中立の指示（SWE-2.1 high）
+  │                  └ 使えなければ codex review（Codex 純正 review、GPT-6.2 Sol）に自動で切り替え
+  │               （高リスクなら own-security、--deep なら Fable・Devin max も加えて 5 本）
   ▼
 結論の下限（生の出力から機械的に決まる）と、指摘の和集合で結論を出す
   │  MUST-ADDRESS は 1 件ずつ「直す」か「理由を記録し、別のサブエージェントが検証」
@@ -29,7 +30,7 @@ HEAD の clean な worktree を作る ─ 未コミットの変更や作業中�
 git push ─ pre-push フックが記録（git のディレクトリの中の ai-review/latest.json）を確かめる
 ```
 
-- レビュアーは、ユーザーやレビュー対象の設定（CLAUDE.md、フック、`.claude/`・`.codex/`、`AGENTS.md`）を読まない形で起動し、道具は読み取りと読み取り系の git だけに絞ります。レビュー対象のコードにレビュアーを乗っ取られないようにするためです。
+- レビュアーは、ユーザーやレビュー対象の設定（CLAUDE.md、フック、`.claude/`・`.codex/`・`.devin/`、`AGENTS.md`）を読まない形で起動し、道具は読み取りと読み取り系の git だけに絞ります。レビュー対象のコードにレビュアーを乗っ取られないようにするためです。
 - 効いているかは `skills/ai-review/scripts/probe-permissions.sh` で実機で確かめられます。
 
 ## 必要なもの
@@ -37,7 +38,8 @@ git push ─ pre-push フックが記録（git のディレクトリの中の ai
 | もの | 用途 |
 |---|---|
 | Claude Code CLI（`claude`） | 自前観点のレビュアー。Opus 5.5 を使う |
-| Codex CLI（`codex`） | 二重レビューのもう一方（GPT-6.2 Sol。0.169.0 以上）。無いと Claude 側だけになり、毎回「未取得」の項目として記録に残る |
+| Devin CLI（`devin`） | 二重レビューのもう一方（SWE-2.1。Devin CLI では追加の費用なしで使える）。`devin auth login` でログインしておく |
+| Codex CLI（`codex`） | Devin を使えないときの切り替え先（GPT-6.2 Sol。0.169.0 以上）。Devin も Codex も使えないと Claude 側だけになり、毎回「未取得」の項目として記録に残る |
 | python3（3.8 以上、標準ライブラリのみ） | 結論の判定と記録 |
 | git、bash | ― |
 
@@ -98,17 +100,19 @@ clone する場所は `~/.claude/skills/` の外にしてください（`~/.clau
 | 脆弱性（OWASP Benchmark 110 件、確認用） | 自前観点 × Opus 5.5 で Score 1.000（見逃し 0・誤検知 0）。参考: Claude Code 公式 `/code-review` × Opus 5.5 は 0.855 |
 | バグのある変更 46 件 | すべて検出（BLOCK 28・MUST-ADDRESS 18） |
 | バグのない変更 21 件 | 止めすぎ 0（BLOCK した 4 件はどれも本物のバグだった） |
-| 所要時間 | 通常 3.5〜7 分、深掘り込み 7〜15 分、`--deep` 7.5〜15 分 |
+| 所要時間 | 通常 3.5〜7 分、深掘り込み 7〜15 分、`--deep` 7.5〜15 分（Codex で測った値。Devin の max は high の約 2 倍かかり、`--deep` はもっと延びうる） |
+| Devin（SWE-2.1、中立の指示） | 実在のオープンソースの脆弱性 20 件で high が 2 回とも 19/20（誤検知 0）、max が 2 回とも 20/20。OWASP 110 件は high・max とも 2 回とも 1.000。汎用のエージェントに中立の指示を渡したときの数字で、公式のレビュー機能の数字ではない（[`DESIGN-v3.md`](skills/ai-review/DESIGN-v3.md) の 2026-12-07 の追記） |
 
 経緯と数字の詳細は [`docs/ai-review-deep-plan.md`](docs/ai-review-deep-plan.md) にあります。
 
 ## 限界
 
 - **人の承認は技術的には強制できません**。承認の記録（git のディレクトリの中の `ai-review/latest.json`）は、作業中の AI も書けるファイルです。端末での ID の入力で誤って書く経路は塞いでいますが、迂回はできます。手順と記録で担保する前提です。
-- **クラウド（claude.ai/code）では動きません**（Codex CLI が無いため）。
+- **クラウド（claude.ai/code）では動きません**（Devin CLI・Codex CLI が無いため）。
+- Devin 自身のファイルを読む道具は、設定の読み取りの拒否を無視します（拒否が効くのはシェルだけ）。Codex の read-only サンドボックスと同じく、レビュー対象の外のファイルを読みうる限界があります。編集と通信は止まります。
 - **コストは測っていません**。
 - 本物だが急がない指摘を「後回し」にする片づけ方がまだ無く、直すか理由を検証させるかの 2 択です。
-- 結論の判定は AI の出力の書式（`VERDICT:` 行や Codex の `[P1]` など）に頼っています。書式が変われば、止める側に倒すように作ってあります。
+- 結論の判定は AI の出力の書式（`VERDICT:` 行や Devin の `[High]`、Codex の `[P1]` など）に頼っています。書式が変われば、止める側に倒すように作ってあります。
 
 ## このリポジトリの中身
 

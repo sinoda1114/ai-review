@@ -59,6 +59,8 @@
 | own-review-fable | `prompts/own-review.md` | claude-fable-5-2 / high | `--deep` |
 | codex-astra | `codex exec review`（純正） | gpt-6.2-astra / high | `--deep` |
 
+2026-12-07 から、毎回のもう 1 本は devin-review（Devin CLI × swe-2-1-high）、`--deep` の 2 人目は devin-deep（swe-2-1-max）に替わり、上の codex-review・codex-astra は Devin を使えないときの自動の切り替え先になった（§10 の前の「追記 2026-12-07」）。
+
 - モデルと effort は `run-reviews.sh` の定数。環境変数で上書きできない（固定が契約）。
 - 自前観点はスラッシュコマンドとして入れず、`run-reviews.sh` が frontmatter を外し、「対象: $ARGUMENTS（…）」の行を具体的な対象（branch: `比較範囲: <base>...HEAD の差分`、local: `対象: 未コミットの変更（ステージ済み・未ステージ・未追跡）`）に置き換えて `claude -p` に渡す。置き換える行が無ければ起動しない（黙って `$ARGUMENTS` のまま渡さない）。実際に渡した本文は `<名前>.prompt.md` に残る。
 - 道具: `--allowedTools "Read,Grep,Glob,読み取り系の git サブコマンド（diff / show / log / status / ls-files / rev-parse / blame / merge-base / cat-file）,Task,Agent,TodoWrite"`、`--disallowedTools "Write,Edit,NotebookEdit,WebFetch,WebSearch,Bash(git *--output*),Bash(git *--ext-diff*),Bash(git *--textconv*),Bash(git *--no-index*),Bash(git *--contents*)"`（git の書き込み・外部コマンドのオプションを拒む。`Bash(git:*)` は `git -c core.fsmonitor=…` で任意実行できたので使わない。2026-09-23 実測）、`--permission-mode dontAsk`。ユーザー設定の既定が `auto` なので、`dontAsk` を明示しないと許可リスト外の Bash が通りうる。
@@ -166,6 +168,71 @@
 - gpt-6.2-* は Codex CLI 0.169.0 以上が要る（それより前の版では `model_not_found`）。0.171.0 で `codex exec review` と `-o` が動くことを確かめた。
 - Codex 側の 2 本は同じ世代に揃えて、同時に上げる。
 - 版の事前確認はしない（別のプロセスの打ち切り・後始末が要るため）。落ちたときにエラー出力の末尾に `model_not_found` か `model is not supported` の語があれば、要る版と、版が新しい場合の原因（アカウントのモデルの権限）を `status.txt` に書き添える。出し方は版で違い、レビュー中のログにも同じ語が出うるので、原因とは断定しない。`codex update` は 0.159.1 にもあることを確かめた。
+
+## 追記 2026-12-07: 毎回のもう 1 本を Devin CLI（SWE-2.1）に替え、Codex は自動の切り替え先にする
+
+### なぜ替えるか
+
+- Codex 側（`codex exec review` × gpt-6.2-sol / gpt-6.2-astra）は、レビュー 1 回ごとのトークンの消費が大きい。ChatGPT のプランを $20 のものに移すので、毎回 Codex を回し続けるのは難しくなる。
+- Cognition の SWE-2.1 は、Devin CLI では追加の費用なしで使える。手元のベンチマークでの検出力も Codex 側と同等以上だった（下の表）。
+- Codex は消さずに、Devin を使えないときの切り替え先として残す。二重のレビューが黙って 1 本に減らないようにするため。
+
+### レビュアー
+
+| 名前 | 中身 | モデル | いつ |
+|---|---|---|---|
+| devin-review | Devin CLI + 中立の指示 | swe-2-1-high | 毎回（codex-review の代わり） |
+| devin-deep | Devin CLI + 中立の指示 | swe-2-1-max | `--deep`（codex-astra の代わり） |
+| codex-review | `codex exec review`（純正。今までどおり） | gpt-6.2-sol / high | devin-review を使えないとき |
+| codex-astra | `codex exec review`（純正。今までどおり） | gpt-6.2-astra / high | devin-deep を使えないとき |
+
+- モデル名は `run-reviews.sh` の定数 `DEVIN_MODEL` / `DEVIN_DEEP_MODEL` の 1 か所で決める。
+- devin-deep のモデルは、xhigh と max の比較（測定中）の結果によって `swe-2-1-xhigh` に替えることがある。
+- 上限の時間は、devin-review が `--timeout`（既定 900 秒）、devin-deep が `--deep-timeout`（既定 1800 秒）。max は high の約 2 倍の時間がかかり、測定で 30 分に届いたことがあるため。
+
+### 指示（中立。出力の形だけを決める）
+
+Devin にはレビュー専用の機能が無いので、固定の指示を渡す。観点は足さず、出力の形だけを決める（形を決めることはユーザーが了承した）。本文は手元のベンチマークで測ったものと同じで、1 文目だけを範囲に合わせる。実際に渡した本文は `<名前>.prompt.md` に残る。
+
+- branch: `` Review the changes between <BASE> and HEAD in this repository (see `git diff <BASE>...HEAD`). ``（差分レビューでは、自前観点・Codex と同じ前回の SHA が `<BASE>` になる）
+- local: `` Review the uncommitted changes in this repository (staged, unstaged and untracked; see `git status`, `git diff --cached` and `git diff`). ``
+- 続き（共通）: `Report every problem you find in the change: for each one, give the file and line, a severity, and the reason. If you find no problems, say so. Do not modify any files.`
+- 出力の形（共通）: `` Start each problem on its own line with exactly one of `[High]`, `[Medium]` or `[Low]`, followed by `path:line` and the reason. If you find no problems, write exactly `No problems found.` on its own line. ``
+
+`gate.py` は、行頭（箇条書き・番号・装飾の後ろを含む）の `[High]` を BLOCK 相当、`[Medium]` / `[Low]` を MUST-ADDRESS 相当として数える。どちらも無く `No problems found.` の行があれば PASS。どちらも無い出力は、自前観点の結論行を読めないときと同じく MUST-ADDRESS（`parse:devin-review` の自動の項目）にする。
+
+### 測った結果（手元のベンチマーク）
+
+| モデル | 実在のオープンソースの脆弱性 20 件 | OWASP Benchmark 110 件 |
+|---|---|---|
+| swe-2-1-high | 2 回とも 19/20、誤検知 0 | 2 回とも Score 1.000 |
+| swe-2-1-max | 2 回とも 20/20 | 2 回とも Score 1.000 |
+
+- これは、汎用のエージェントに中立の指示を渡したときの数字で、公式のレビュー機能の数字ではない。Codex 側（純正の `codex exec review`）とは測っているものが違う。
+- 出力の形の 1 文は、測定の後に足した。判定の観点は変えていないが、この 1 文を足した形そのものは測っていない。
+
+### 隔離
+
+ベンチマークで使った形をそのまま使う。
+
+- `env -i` で環境を空にし、`HOME` をレビュアーごとの空の一時フォルダにする（`~/.claude`・`~/.agents` などを見せない）。`TMPDIR` もレビュアーごとに分ける。
+- `XDG_CONFIG_HOME` もレビュアーごとの一時フォルダにし、`devin/config.json` を毎回作る。本物の設定からは組織の ID（`devin.org_id`）だけを写す。他のツールの指示ファイルの読み込み（`read_config_from`）をすべて切り、編集・書き込み・Web 検索・Web 取得（`Fetch(...)`）・MCP を拒み、シェルはサンドボックスで通信を止める（存在しないドメイン 1 つだけを許す）。出力先（`--out`）の読み取りも拒む（他のレビュアーの出力を読ませない。シェルには効く）。実際に使った設定は `<名前>.config.json` に残る。
+- 認証は `XDG_DATA_HOME`（本物の `~/.local/share`）で指す。認証のファイルは写さない。
+- `devin --sandbox --permission-mode autonomous --respect-workspace-trust false --export <out>/<名前>.export.json --prompt-file <out>/<名前>.prompt.md -p` を、今までと同じ隔離した worktree で動かす。
+- レビュー対象の木の、起動位置から直下までのどこかに `.devin/`・`.cognition/`・`.agents/`・`.windsurf/` があれば起動しない（`.codex/` と同じ考え）。
+
+**限界（直せない）**: Devin 自身のファイルを読む道具は `Read(...)` の拒否を無視する（拒否が効くのはシェルのサンドボックスだけ）。Codex の read-only サンドボックスと同じく、木の外のファイル（他のレビュアーの出力や認証のファイルを含む）を読みうる。編集と通信は止まる。
+
+### 自動の切り替え
+
+次のどれかなら、Devin の代わりに今までの Codex を起動する（devin-review → codex-review、devin-deep → codex-astra）。Codex の起動と読み取りは今までと同じ。`status.txt` に `FALLBACK devin-review -> codex-review (<理由>)` の行を残す。
+
+- 起動する前に分かるもの: `devin` が無い、ログインしていない（`devin auth status`）、設定の組織の ID を読めない、レビュー対象に上の設定のディレクトリがある、比較元が無い、`--no-devin`
+- 終わってから分かるもの: 非ゼロ終了、タイムアウト、空の出力、export の記録で別のモデルが使われた（エージェントの手の `model_name` の集合が要求したモデル 1 つでない）、export を読めない
+
+切り替えたときの Devin の出力は `<名前>.failed.md`・`.failed.err`・`.failed.export.json` に移す。`gate.py` は `<名前>.md` だけを読み、`FALLBACK` の行がある Devin は未取得にしない（切り替え先の Codex で数える）。Codex も失敗すれば、今までどおり Codex が未取得の項目になる。終わってから切り替えると、その分だけ時間が延びる（最大で Devin の上限 + Codex の上限）。
+
+秘密情報のファイルが差分にあるとき（`--no-codex` と `--no-external` も同じ）は、Devin も Codex も起動せず、切り替えもしない（どちらも外部のモデル）。`UNAVAILABLE devin-review` の未取得の項目になる。
 
 ## 10. 差分レビュー（2026-10-12 追加）
 

@@ -1,6 +1,6 @@
 ---
 name: ai-review
-description: Push 前の唯一の AI レビューゲート。同梱の自前観点（own-review、Opus 5.5）と Codex 純正 review（gpt-6.2-sol）をブラインドで並列起動し、指摘を和集合で突合して 3 段の結論（BLOCK / MUST-ADDRESS / PASS）を出し、Markdown/HTML レポートを .review-reports/ に保存する。高リスク差分はセキュリティの深掘り（own-security）を自動で追加起動し、--deep で 5 本に増やせる。MUST-ADDRESS は 1 件ずつ「直す」か「理由を記録して別のサブエージェントが検証」して片づける。Use when the user types /ai-review, or asks to "レビューして", "push 前に見て", "ブランチをレビュー", "未コミットをレビュー". Does NOT modify source code.
+description: Push 前の唯一の AI レビューゲート。同梱の自前観点（own-review、Opus 5.5）と Devin CLI（devin-review、SWE-2.1。使えなければ Codex 純正 review の gpt-6.2-sol に自動で切り替え）をブラインドで並列起動し、指摘を和集合で突合して 3 段の結論（BLOCK / MUST-ADDRESS / PASS）を出し、Markdown/HTML レポートを .review-reports/ に保存する。高リスク差分はセキュリティの深掘り（own-security）を自動で追加起動し、--deep で 5 本に増やせる。MUST-ADDRESS は 1 件ずつ「直す」か「理由を記録して別のサブエージェントが検証」して片づける。Use when the user types /ai-review, or asks to "レビューして", "push 前に見て", "ブランチをレビュー", "未コミットをレビュー". Does NOT modify source code.
 metadata:
   author: sinoda
   version: 3.0.0
@@ -8,13 +8,13 @@ metadata:
 
 # AI Review Skill v3 (/ai-review)
 
-push 前の**唯一のゲート**。レビュー本体は書かない。同梱の自前観点 `prompts/own-review.md`（Claude）と Codex 純正 `codex exec review` を**独立・並列**に走らせ、指摘を和集合で突合し、3 段の結論を出す。条件に該当すれば `prompts/own-security.md` によるセキュリティの深掘りを**自動で**追加起動する。設計根拠は同ディレクトリの `DESIGN-v3.md`（正本）。v2 の記録は `DESIGN-v2.md`。
+push 前の**唯一のゲート**。レビュー本体は書かない。同梱の自前観点 `prompts/own-review.md`（Claude）と Devin CLI（Cognition の SWE-2.1。中立の固定の指示）を**独立・並列**に走らせ（Devin を使えないときは、今までの Codex 純正 `codex exec review` に自動で切り替える）、指摘を和集合で突合し、3 段の結論を出す。条件に該当すれば `prompts/own-security.md` によるセキュリティの深掘りを**自動で**追加起動する。設計根拠は同ディレクトリの `DESIGN-v3.md`（正本）。v2 の記録は `DESIGN-v2.md`。
 
 ## 厳守事項
 
 - ソースコード・設定ファイル・lockfile を変更しない。コミット・push・PR 作成をしない（MUST-ADDRESS を「直す」のは、このスキルの外で作業中の AI が行う。§3.9）。
 - 書き込みは `.review-reports/` 配下（レポート md/html、`items.json`、各実行の生出力）と、ゲートの記録 `latest.json`（作業ツリーごとの git のディレクトリの中の `ai-review/latest.json`。`record-gate.sh` と `resolve-item.sh` が書く）のみ。
-- レビュー観点をこのスキルの手順に書き足さない。観点は `prompts/` の 2 本と Codex 純正 review が持つ。自分は**突合・記録・片づけの手順**だけを行う。
+- レビュー観点をこのスキルの手順に書き足さない。観点は `prompts/` の 2 本と、Devin・Codex の側（Devin には `run-reviews.sh` に固定した中立の指示だけを渡す。Codex は純正 review）が持つ。自分は**突合・記録・片づけの手順**だけを行う。
 - モデルと effort はスクリプト内で固定（§1.1）。セッションのモデルに関わらず固定値で走る。環境変数でも変えられない。
 - 自前観点は**スラッシュコマンドとして入れない**。`run-reviews.sh` が本文を `claude -p` に直接渡す。`~/.claude/commands/` の有無やユーザーのコマンド上書きに影響されない。
 - 結論は生出力から機械的に決まる下限（`gate.py summary` の `floor`）より軽くしない。指摘を落とさない（直さないものは §3.9 の手順で理由を記録する）。
@@ -45,12 +45,16 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 | 名前（出力ファイル名） | 中身 | モデル / effort | いつ |
 |---|---|---|---|
 | `own-review` | `prompts/own-review.md` | claude-opus-5-5 / high | 毎回 |
-| `codex-review` | `codex exec review`（純正。独自の指示は渡さない） | gpt-6.2-sol / high | 毎回 |
+| `devin-review` | Devin CLI + 中立の指示（観点は足さず、出力の形だけを決める） | swe-2-1-high | 毎回 |
 | `own-security` | `prompts/own-security.md` | claude-opus-5-5 / high | 昇格時（`--security`）と `--deep` |
 | `own-review-fable` | `prompts/own-review.md` | claude-fable-5-2 / high | `--deep` |
-| `codex-astra` | `codex exec review`（純正） | gpt-6.2-astra / high | `--deep` |
+| `devin-deep` | Devin CLI + 中立の指示 | swe-2-1-max | `--deep` |
+| `codex-review` | `codex exec review`（純正。独自の指示は渡さない） | gpt-6.2-sol / high | `devin-review` を使えないとき（自動の切り替え） |
+| `codex-astra` | `codex exec review`（純正） | gpt-6.2-astra / high | `devin-deep` を使えないとき（自動の切り替え） |
 
-Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド（diff / show / log / status / ls-files / rev-parse / blame / merge-base / cat-file）,Task,Agent,TodoWrite` に限り、`--permission-mode dontAsk` でそれ以外（書き込み・ネットワーク・git 以外のコマンド）を拒否させる。`--setting-sources "" --safe-mode --strict-mcp-config` でユーザー・プロジェクトの設定（allow ルール・フック・CLAUDE.md）と MCP を読ませない（レビュー対象に入った `.claude/settings.json` のフックや、ユーザーの allow ルールで許可リストを迂回させないため）。パッケージのインストールやネットワークへのアクセスはしない（プロンプトにも書いてある）。Codex は read-only サンドボックス。
+**自動の切り替え**: `devin` が無い・ログインしていない・レビュー対象の木に `.devin/`・`.cognition/`・`.agents/`・`.windsurf/` がある、または Devin が失敗・タイムアウト・空の出力・export の記録で別のモデルが使われたときは、`run-reviews.sh` が対応する Codex を起動する。`status.txt` に `FALLBACK devin-review -> codex-review (<理由>)` の行が残り、Devin の出力は `<名前>.failed.*` に移る（結果に数えない）。`--no-devin` で最初から Codex にできる。上限の時間は `devin-review` が `--timeout`（既定 900 秒）、`devin-deep` が `--deep-timeout`（既定 1800 秒）。経緯と測定値は `DESIGN-v3.md` の 2026-12-07 の追記。
+
+Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド（diff / show / log / status / ls-files / rev-parse / blame / merge-base / cat-file）,Task,Agent,TodoWrite` に限り、`--permission-mode dontAsk` でそれ以外（書き込み・ネットワーク・git 以外のコマンド）を拒否させる。`--setting-sources "" --safe-mode --strict-mcp-config` でユーザー・プロジェクトの設定（allow ルール・フック・CLAUDE.md）と MCP を読ませない（レビュー対象に入った `.claude/settings.json` のフックや、ユーザーの allow ルールで許可リストを迂回させないため）。パッケージのインストールやネットワークへのアクセスはしない（プロンプトにも書いてある）。Codex は read-only サンドボックス。Devin は `env -i` で空の環境にし、HOME・設定・TMPDIR をレビュアーごとの一時フォルダにして、他ツールの指示ファイルを読ませず、編集・Web・MCP を拒み、シェルはサンドボックスで通信を止める（実際の設定は `<名前>.config.json`）。Devin 自身の読み取りの道具は木の外も読みうる（Codex と同じ限界）。
 
 ## 2. スコープとオプション
 
@@ -58,7 +62,7 @@ Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド
 |---|---|---|
 | `/ai-review`（既定） | `origin/HEAD`（merge-base）から HEAD までの**コミット済み差分** | push 前の必須ゲート |
 | `/ai-review --local` | 未コミット差分（staged + unstaged + untracked） | 途中の任意チェック。何度でも。push の根拠にはならない |
-| `/ai-review --deep` | 既定と同じ | 強化版。own-security（常に）・own-review × Fable 5.2・Codex × Astra を通常の 2 本と並列で足す（計 5 本）。`--local` とも併用できる |
+| `/ai-review --deep` | 既定と同じ | 強化版。own-security（常に）・own-review × Fable 5.2・Devin × max（使えなければ Codex × Astra）を通常の 2 本と並列で足す（計 5 本）。`--local` とも併用できる |
 | `/ai-review --security` | 既定と同じ | 深掘りだけを明示的に回す（通常は昇格で自動）。単独では push の根拠にならない（記録には通常の 2 本の `reviewed_sha.review` が要る） |
 | `/ai-review --full` | 既定と同じ | 差分レビューにせず、必ずブランチ全体を見る |
 
@@ -76,7 +80,7 @@ Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド
 
 未コミットの変更はレビューされず、push にも含まれない。開始時の件数が `status.txt` の `uncommitted=N` に残るので、N > 0 なら結論に「未コミット N 件はレビュー対象外で、この push にも含まれない」と書く。
 
-`--local` のとき、自前観点は自分で `git diff --cached`・`git diff`・未追跡ファイルを読み、Codex は `--uncommitted` で全部を見る。v2 のように index へ `git add -A` する必要はない（**index に触れない**）。
+`--local` のとき、自前観点と Devin は自分で `git diff --cached`・`git diff`・未追跡ファイルを読み、Codex（切り替えたとき）は `--uncommitted` で全部を見る。v2 のように index へ `git add -A` する必要はない（**index に触れない**）。
 
 ## 3. 実行フロー
 
@@ -96,12 +100,12 @@ ts="$(date +%Y%m%d-%H%M%S)"; run=".review-reports/run-$ts"
 ```
 §3.3 の実行後に `cat "$run/escalation.json"` で判定を読む。
 - `error` があれば内容を伝えて中断。
-- `secret_paths` が空でなければ、`run-reviews.sh` が自分で Codex を起動しない（外部モデルに秘密情報を送らない。`UNAVAILABLE codex-review` として未取得の項目になる）。`--no-codex` を付けても同じく未取得の項目になる。ファイル名だけレポートに載せる。`.env` のテンプレート（`.env.example` / `.sample` / `.template` / `.dist`）は、共通ルールの `secret_exempt` で秘密情報から外す（高リスクのパスの判定には残る）。`secret_exempt` はプロジェクトの `escalation-rules.local.txt` では効かない。逆に、プロジェクトの `escalation-rules.local.txt` に `secret` で明示したパスは、`secret_exempt` より優先して秘密情報のまま扱う。
+- `secret_paths` が空でなければ、`run-reviews.sh` が自分で Devin も Codex も起動せず、切り替えもしない（外部モデルに秘密情報を送らない。`UNAVAILABLE devin-review` として未取得の項目になる）。`--no-codex`（別名 `--no-external`）を付けても同じく未取得の項目になる。ファイル名だけレポートに載せる。`.env` のテンプレート（`.env.example` / `.sample` / `.template` / `.dist`）は、共通ルールの `secret_exempt` で秘密情報から外す（高リスクのパスの判定には残る）。`secret_exempt` はプロジェクトの `escalation-rules.local.txt` では効かない。逆に、プロジェクトの `escalation-rules.local.txt` に `secret` で明示したパスは、`secret_exempt` より優先して秘密情報のまま扱う。
 - `escalate` と `reasons` を保持する（§3.6 で使う）。
 
 ### 3.3 レビュアーを並列起動（ブラインド）
 ```bash
-$SKILL/scripts/run-reviews.sh --out "$run"                 # 既定（own-review ‖ codex-review）
+$SKILL/scripts/run-reviews.sh --out "$run"                 # 既定（own-review ‖ devin-review）
 $SKILL/scripts/run-reviews.sh --out "$run" --deep          # 強化版（5 本）
 $SKILL/scripts/run-reviews.sh --out "$run" --local         # --local
 ```
@@ -113,31 +117,33 @@ $SKILL/scripts/run-reviews.sh --out "$run" --local         # --local
 - 出力: `$run/<名前>.md`（§1.1 の名前）、`$run/<名前>.prompt.md`（実際に渡したプロンプト）、`$run/changed-files.txt`、`$run/status.txt`。
 - 自分はこの間、**どの出力も読まない**。全部が終わってから読む（独立性の確保）。
 - 判定表の検査はスクリプトが行う。自前観点の判定表に変更ファイルが欠けていれば 1 回だけ単独で回し直し、それでも欠けたファイルは `<名前>.missing.txt` に残る（`status.txt` に `TABLE-INCOMPLETE`）。これは記録時に自動で「判定なし（要確認）」の MUST-ADDRESS 項目になる。
+- `status.txt` に `FALLBACK` があれば、Devin の代わりに Codex で回したこと（と理由）をレポートの「対象」に書く。切り替え先の Codex の結果は今までどおり使う。
 - `status.txt` に `EMPTY` / `TIMEOUT` / `FAILED` があれば、その側を「未取得」としてレポートに明記し、残った側で続行する。二重化できていないことを結論に書く。全部未取得なら結論は `block`（下限がそうなる）。
 
 ### 3.4 機械で決まる下限を確かめる
 ```bash
 python3 $SKILL/scripts/gate.py summary --run "$run" > "$run/summary.json"; cat "$run/summary.json"
 ```
-- `floor`: 生出力から機械的に決まる結論の下限。own-* は結論行（BLOCK / MUST-ADDRESS / PASS）、Codex は `[P1]`（と `[P0]`）→ BLOCK 相当、`[P2]` / `[P3]` → MUST-ADDRESS 相当。結論行が読めない出力・判定表の欠けは MUST-ADDRESS。
+- `floor`: 生出力から機械的に決まる結論の下限。own-* は結論行（BLOCK / MUST-ADDRESS / PASS）、Devin は行頭の `[High]` → BLOCK 相当、`[Medium]` / `[Low]` → MUST-ADDRESS 相当（どちらも無く `No problems found.` なら PASS）、Codex は `[P1]`（と `[P0]`）→ BLOCK 相当、`[P2]` / `[P3]` → MUST-ADDRESS 相当。結論行が読めない出力（Devin は段の行も `No problems found.` も無い出力）・判定表の欠けは MUST-ADDRESS。
 - `sources`: レビュアーごとの段。記録時、段が MUST-ADDRESS 以上のレビュアーは、そのレビュアーを `source` に含む同じ段以上の項目が無いと記録を拒まれる（1 人分の指摘を丸ごと落とさないため）。
 - `deep_recommended` / `deep_recommend_reasons`: `--deep` を回していないときの推奨（§3.10）。
 
 ### 3.5 突合（和集合）と項目の書き起こし
-全出力を読み、指摘を 1 件ずつ書き起こす。**和集合をとる**: 同じ問題を複数のレビュアーが挙げていれば 1 件にまとめ、`source` に全員を `+` でつなぐ（例 `own-review+codex-review+codex-astra`）。1 人だけの指摘も落とさない。
+全出力を読み、指摘を 1 件ずつ書き起こす。**和集合をとる**: 同じ問題を複数のレビュアーが挙げていれば 1 件にまとめ、`source` に全員を `+` でつなぐ（例 `own-review+devin-review+devin-deep`）。1 人だけの指摘も落とさない。
 
 段の対応（機械的に決める。自分で上げ下げしない）:
 
 | 出所 | BLOCK 相当 | MUST-ADDRESS 相当 | 項目にしない |
 |---|---|---|---|
 | own-review / own-security / own-review-fable | 深刻度 High の「脆弱・不具合」 | Medium・Low の「脆弱・不具合」、「要確認」 | 強化提案、設計の指摘、安全、差分より前からある問題 |
+| devin-review / devin-deep | `[High]` | `[Medium]` / `[Low]` | — |
 | codex-review / codex-astra | `[P1]`（`[P0]`） | `[P2]` / `[P3]` | — |
 
 同じ問題で出所ごとの段が違えば、重い方を採る。BLOCK・MUST-ADDRESS の段の指摘を `$run/items.json` に書く（Write ツール）:
 
 ```json
 [
-  {"id": "R1", "source": "own-review+codex-review", "file": "src/api/user.ts", "line": 42,
+  {"id": "R1", "source": "own-review+devin-review", "file": "src/api/user.ts", "line": 42,
    "tier": "BLOCK", "severity": "High", "category": "security",
    "summary": "クエリ文字列の id がそのまま SQL に連結される（SQL インジェクション）", "high_risk": true},
   {"id": "R2", "source": "codex-review", "file": "src/lib/date.ts", "line": 10,
@@ -145,7 +151,7 @@ python3 $SKILL/scripts/gate.py summary --run "$run" > "$run/summary.json"; cat "
    "summary": "日付の変わり目で前日の集計に入る", "high_risk": false}
 ]
 ```
-- `id` は一意（R1, R2, …）。`tier` は `BLOCK` か `MUST-ADDRESS`。`severity` は `High` / `Medium` / `Low`（Codex は P1=High、P2=Medium、P3=Low）。`category` は `security` / `correctness` / `design`。
+- `id` は一意（R1, R2, …）。`tier` は `BLOCK` か `MUST-ADDRESS`。`severity` は `High` / `Medium` / `Low`（Devin はタグのまま。Codex は P1=High、P2=Medium、P3=Low）。`category` は `security` / `correctness` / `design`。
 - `high_risk`: 外部入力がコマンド・SQL・パス・LDAP・XPath・テンプレート・リダイレクト先・デシリアライズに届く**注入型**の指摘なら `true`。記録時に、昇格ルールの path（A 区分）に当たるファイルと、注入型の語を含む指摘は自動で `true` になる（下げられない）。
 - 判定表の欠けで回し直したレビュアーは、初回の出力 `<名前>.attempt1.md` も読み、その指摘も突合に含める（`gate.py summary` の下限は、初回と再実行の重い方になる）。
 - 指摘の根拠を確かめるときは、コミット済みの内容（`git show HEAD:<path>`）を読む。レビュアーが見たのはそれで、作業ツリーには別作業の変更が混ざっていることがある。
@@ -221,9 +227,10 @@ $SKILL/scripts/record-gate.sh --verdict <pass|must-address|block> --items "$run/
 ## 対象
 - Base: origin/main (merge-base abc1234) → HEAD def5678 / branch feat/xxx
 - 変更: N files, +A/-D
-- 実行: own-review (claude-opus-5-5/high, 1m30s) ‖ codex-review (gpt-6.2-sol/high, 1m20s) [‖ own-security ‖ own-review-fable ‖ codex-astra]
+- 実行: own-review (claude-opus-5-5/high, 1m30s) ‖ devin-review (swe-2-1-high, 2m10s) [‖ own-security ‖ own-review-fable ‖ devin-deep]
+- 切り替え: devin-review → codex-review（理由: devin not found）（`FALLBACK` があるときだけ）
 - 判定表: 全ファイルあり / 再実行 1 回で補完 / 判定なし（要確認）: path/a, path/b
-- レビュー対象外: .env（秘密情報のため Codex 未送信）
+- レビュー対象外: .env（秘密情報のため Devin・Codex に未送信）
 
 ## BLOCK
 | ID | file:line | 問題 | 根拠 | 出所 | 修正案 |
@@ -312,10 +319,11 @@ git config --global core.hooksPath ~/.git-hooks
 | `record-gate.sh` が「〜の結論は … ですが、source に … を含む項目がありません」で止まる | そのレビュアーの BLOCK / MUST-ADDRESS の指摘を書き起こし忘れている。`items.json` に足して記録し直す |
 | `record-gate.sh` が「レビューした SHA と HEAD が違う」「reviewed_sha.review が見つからない」で止まる | 前者はレビュー中に HEAD が動いた。後者は `--report` の渡し忘れ。記録せず、前者は回し直し、後者は `--report` を付けて記録し直す |
 | `status.txt` の FAILED に「モデルを使えないことを示す語（model_not_found か model is not supported）がある」 | そのレビュアーだけが未取得。原因とは限らない（レビュー中のログに同じ語が出ることもある）ので、`.err` で確かめる。モデルを使えなかったのなら、Codex CLI が古い（gpt-6.2-* は 0.169.0 以上が要る）か、アカウントでそのモデルを使えない。`codex --version` が古ければ更新（`codex update`、npm 版は `npm install -g @openai/codex`）して回し直すよう案内する。ほかのレビュアーの結果はそのまま使い、二重化が欠けたことを結論に書く |
-| `codex` 未導入・失敗・タイムアウト | その旨を明記し Claude 側だけで続行。二重化できていないことを結論に書く |
-| `claude` 側が失敗・タイムアウト | 同様に Codex 側だけで続行 |
+| `devin` 未導入・未ログイン（`devin auth login`）・失敗・タイムアウト・空の出力・別のモデルで動いた | `run-reviews.sh` が自動で Codex に切り替える（`FALLBACK` の行）。切り替えたことと理由をレポートに書き、Codex の結果をそのまま使う。毎回切り替わるなら `devin` の導入・ログインを案内する |
+| `codex` 未導入・失敗・タイムアウト（切り替えたとき） | その旨を明記し Claude 側だけで続行。二重化できていないことを結論に書く |
+| `claude` 側が失敗・タイムアウト | 同様に Devin（または Codex）側だけで続行 |
 | 全部失敗 | 下限が `block` になる。そのまま記録して中断 |
-| 秘密情報が差分に含まれる | `run-reviews.sh` が自分で Codex を起動しない（`UNAVAILABLE codex-review` の未取得の項目になる）。`--no-codex` は付けない。ファイル名のみレポートに載せる |
+| 秘密情報が差分に含まれる | `run-reviews.sh` が自分で Devin も Codex も起動しない（`UNAVAILABLE devin-review` の未取得の項目になる。切り替えもしない）。`--no-codex` は付けない。ファイル名のみレポートに載せる |
 | own-security（昇格）が失敗 | `escalation_done=false` のまま記録。フックが止めるので再実行を案内 |
 
 ## 8. 位置づけ（v2 からの変更）
