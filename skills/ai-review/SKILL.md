@@ -45,7 +45,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 | 名前（出力ファイル名） | 中身 | モデル / effort | いつ |
 |---|---|---|---|
 | `own-review` | `prompts/own-review.md` | claude-opus-5-5 / high | 毎回 |
-| `devin-review` | Devin CLI + 中立の指示（観点は足さず、出力の形だけを決める）。Devin 専用の使い捨ての worktree で動く | swe-2-1-high | 毎回 |
+| `devin-review` | Devin CLI + 中立の指示（観点は足さず、出力の形だけを決める）。Devin 専用の使い捨てのコピー（`--shared` の clone）で動く | swe-2-1-high | 毎回 |
 | `own-security` | `prompts/own-security.md` | claude-opus-5-5 / high | 昇格時（`--security`）と `--deep` |
 | `own-review-fable` | `prompts/own-review.md` | claude-fable-5-2 / high | `--deep` |
 | `devin-deep` | Devin CLI + 中立の指示 | swe-2-1-max | `--deep` |
@@ -54,7 +54,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 
 **自動の切り替え**: `devin` が無い・ログインしていない・Devin 用の作業コピーを作れない・作業コピー（とその親の / まで）に `.devin/`・`.cognition/`・`.agents/`・`.windsurf/` がある・作業コピーが別の git の作業ツリーの中にある・隔離しない実行（submodule があり元の作業ツリーで動く）、または Devin が失敗・タイムアウト・空の出力・export の記録で別のモデルが使われたときは、`run-reviews.sh` が対応する Codex を起動する。`status.txt` に `FALLBACK devin-review -> codex-review (<理由>)` の行が残り、Devin の出力は `<名前>.failed.*` に移る（結果に数えない。ただし `<名前>.failed.md` に段の行があれば、`discarded:<名前>` の自動の項目になり、黙って消えない）。切り替えた Codex が通れば、run の終了コードは 0。`--no-devin` で最初から Codex にできる。上限の時間は `devin-review` が `--timeout`（既定 900 秒）、`devin-deep` が `--deep-timeout`（既定 1800 秒）。経緯と測定値は `DESIGN-v3.md` の 2026-12-07 の追記。
 
-Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド（diff / show / log / status / ls-files / rev-parse / blame / merge-base / cat-file）,Task,Agent,TodoWrite` に限り、`--permission-mode dontAsk` でそれ以外（書き込み・ネットワーク・git 以外のコマンド）を拒否させる。`--setting-sources "" --safe-mode --strict-mcp-config` でユーザー・プロジェクトの設定（allow ルール・フック・CLAUDE.md）と MCP を読ませない（レビュー対象に入った `.claude/settings.json` のフックや、ユーザーの allow ルールで許可リストを迂回させないため）。パッケージのインストールやネットワークへのアクセスはしない（プロンプトにも書いてある）。Codex は read-only サンドボックス。Devin は `env -i` で空の環境にし、HOME・設定・XDG_DATA_HOME（本物の認証のファイルへのリンクだけ）・TMPDIR をレビュアーごとの一時フォルダにして、他ツールの指示ファイルを読ませず、編集・Web・MCP を拒み、シェルはサンドボックスで通信を止める（実際の設定は `<名前>.config.json`）。Devin のシェルは作業フォルダの中に書き込めるので（編集の道具を拒んでも止まらない。`Write(...)` を拒むとシェルそのものが動かなくなることを Devin CLI 3000.16.16 で実測）、Devin には他のレビュアーとも利用者の作業ツリーとも別の、**Devin 専用の使い捨ての worktree** を渡す（フックとフィルタを効かせずに作り、ignore 済みの項目へのリンクは置かない。`--local` は未コミットの状態を写したコピー）。書き込みはそのコピーの中に閉じ、終わったら消す。Devin 自身の読み取りの道具は木の外も読みうる（Codex と同じ限界）。
+Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド（diff / show / log / status / ls-files / rev-parse / blame / merge-base / cat-file）,Task,Agent,TodoWrite` に限り、`--permission-mode dontAsk` でそれ以外（書き込み・ネットワーク・git 以外のコマンド）を拒否させる。`--setting-sources "" --safe-mode --strict-mcp-config` でユーザー・プロジェクトの設定（allow ルール・フック・CLAUDE.md）と MCP を読ませない（レビュー対象に入った `.claude/settings.json` のフックや、ユーザーの allow ルールで許可リストを迂回させないため）。パッケージのインストールやネットワークへのアクセスはしない（プロンプトにも書いてある）。Codex は read-only サンドボックス。Devin は `env -i` で空の環境にし、HOME・設定・XDG_DATA_HOME（本物の認証のファイルへのリンクだけ）・TMPDIR をレビュアーごとの一時フォルダにして、他ツールの指示ファイルを読ませず、編集・Web・MCP を拒み、シェルはサンドボックスで通信を止める（実際の設定は `<名前>.config.json`）。Devin のシェルは作業フォルダの中に書き込めるので（編集の道具を拒んでも止まらない。`Write(...)` を拒むとシェルそのものが動かなくなることを Devin CLI 3000.16.16 で実測）、Devin には他のレビュアーとも利用者の作業ツリーとも別の、**Devin 専用の使い捨てのコピー**（`git clone --shared`。元の `.git/config` を写さず、Devin のシェルの git の書き込みも元の `.git` に届かない）を渡す（グローバル・システムの設定を読まず、フック・filter・fsmonitor を効かせずに作り、ignore 済みの項目へのリンクは置かない。レビューする木に submodule（gitlink）があれば、中身がコピーに入らないので Codex に切り替える。`--local` は未コミットの状態を写したコピー）。書き込みはそのコピーの中に閉じ、終わったら消す。Devin 自身の読み取りの道具は木の外も読みうる（Codex と同じ限界）。
 
 ## 2. スコープとオプション
 
@@ -80,7 +80,7 @@ Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド
 
 未コミットの変更はレビューされず、push にも含まれない。開始時の件数が `status.txt` の `uncommitted=N` に残るので、N > 0 なら結論に「未コミット N 件はレビュー対象外で、この push にも含まれない」と書く。
 
-`--local` のとき、自前観点は自分で `git diff --cached`・`git diff`・未追跡ファイルを読み、Devin は未コミットの状態を写した使い捨てのコピー（HEAD の worktree に `git diff --binary HEAD` を当て、未追跡のファイルを写したもの。ステージ済みの変更も未ステージとして見える）で同じように読み、Codex（切り替えたとき）は `--uncommitted` で全部を見る。v2 のように index へ `git add -A` する必要はない（**index に触れない**）。
+`--local` のとき、自前観点は自分で `git diff --cached`・`git diff`・未追跡ファイルを読み、Devin は未コミットの状態を写した使い捨てのコピー（HEAD のコピーに `git diff --binary HEAD` を当て、未追跡のファイルを写したもの。ステージ済みの変更も未ステージとして見える）で同じように読み、Codex（切り替えたとき）は `--uncommitted` で全部を見る。v2 のように index へ `git add -A` する必要はない（**index に触れない**）。
 
 ## 3. 実行フロー
 

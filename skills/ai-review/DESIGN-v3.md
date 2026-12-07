@@ -220,13 +220,16 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 - `XDG_DATA_HOME` もレビュアーごとの一時フォルダにし、中には本物の認証のファイル（`${XDG_DATA_HOME:-~/.local/share}/devin/credentials.toml`）へのシンボリックリンクだけを置く。ほかのデータを見せず、更新されたトークンはリンクを通って本物に書かれる。この形で認証が通ることを実機で確かめた。本物の設定は `${XDG_CONFIG_HOME:-~/.config}/devin/config.json` から読み、`//` と `/* */` のコメントを外してから組織の ID を取る。
 - `devin --sandbox --permission-mode autonomous --respect-workspace-trust false --export <out>/<名前>.export.json --prompt-file <out>/<名前>.prompt.md -p` を、setsid したプロセスグループで動かす（タイムアウトや中断のとき、子のシェルごと止める。止めるときは SIGTERM の 2 秒後に SIGKILL）。上限の時間は、それぞれのレビュアーが起動した時刻から測る。
 
-**Devin 専用の使い捨ての worktree（2026-12-07 の /ai-review の指摘で追加）**: `--sandbox --permission-mode autonomous` では Devin のシェルは確認なしで動き、作業フォルダの中には書き込める。編集・書き込みの道具を拒んでも、シェルの書き込みは止まらない。`Write(<作業フォルダ>/**)` を拒むと、Devin はシェルの実行をすべて断るようになり、git も読めずにレビューできなくなる（Devin CLI 3000.16.16 で実測）。そこで書き込みを止めるのではなく、書き込まれても困らない場所で動かす。
+**Devin 専用の使い捨てのコピー（2026-12-07 の /ai-review の指摘で追加）**: `--sandbox --permission-mode autonomous` では Devin のシェルは確認なしで動き、作業フォルダの中には書き込める。編集・書き込みの道具を拒んでも、シェルの書き込みは止まらない。`Write(<作業フォルダ>/**)` を拒むと、Devin はシェルの実行をすべて断るようになり、git も読めずにレビューできなくなる（Devin CLI 3000.16.16 で実測）。そこで書き込みを止めるのではなく、書き込まれても困らない場所で動かす。
 
-- branch モード: レビューする HEAD の detached な worktree を、Devin のためだけに別に作る（自前観点の隔離 worktree とは別）。`git -c core.hooksPath=/dev/null` でフックを止め、設定にある filter（smudge / process。lfs を含む）をすべて空にしてチェックアウトする。ignore 済みの項目（`node_modules`・`.env` など）へのリンクは置かない。
-- `--local`: HEAD の worktree を同じように作り、`git diff --binary HEAD`（ステージ済み + 未ステージ）を `git apply` で当て（index には入れない）、ignore されていない未追跡のファイル（`git ls-files -o --exclude-standard`）を写す。リンクと出力置き場は写さない。コピーの中で「未コミットの変更を見よ」という指示（`git status`・`git diff`）がそのまま働く。作れなければ Codex に切り替える。
+- branch モード: Devin のためだけに `git clone --shared --no-checkout <リポジトリの直下> <コピー>` を作り、レビューする HEAD を detached でチェックアウトする（自前観点の隔離 worktree とは別）。worktree にしないのは、worktree が元の `.git/config`（リポジトリに書いた filter、git-crypt など）を読み、Devin のシェルの git の書き込み（refs・index・config）も元の `.git` に届くため。clone は元の設定を写さず、オブジェクトだけを alternates で借りる。元のリポジトリを指す remote は消し、比較元の参照（`origin/main` など）は元と同じ SHA で作り直す（指示の `git diff <BASE>...HEAD` がそのまま動く）。clone・チェックアウト・`git apply` は `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` と `-c core.hooksPath=/dev/null -c core.fsmonitor=false`（lfs の filter も空）で動かし、グローバル・システムの filter・fsmonitor・includeIf・テンプレートも効かせない（filter の名前を数える方法では、fsmonitor や includeIf だけで入る filter を拾えない）。ignore 済みの項目（`node_modules`・`.env` など）へのリンクは置かない。
+- branch モードで、レビューする木に submodule（gitlink）があれば Devin を動かさない（中身がコピーに入らず、見えないものをレビュー済みにしてしまう）。Codex に切り替える。
+- `--local`: HEAD のコピーを同じように作り、`git diff --binary HEAD`（ステージ済み + 未ステージ）を `git apply` で当て（index には入れない）、ignore されていない未追跡のファイル（`git ls-files -o --exclude-standard`）を写す。リンクと出力置き場は写さない。コピーの中で「未コミットの変更を見よ」という指示（`git status`・`git diff`）がそのまま働く。作れなければ Codex に切り替える。
 - 隔離しない実行（初期化済みの submodule があり、レビュアーが元の作業ツリーで動く場合）では Devin を動かさず、Codex に切り替える。
 - 出力先は Devin の作業コピーの外にある（中にあれば起動しない）。再実行のコマンドは出力先の `.cmd` から読み戻さず、シェルの変数に持つ。
-- 終わったら（タイムアウト・中断を含む）、Devin のプロセスグループに残ったものを止めてから、`git worktree remove --force` と `git worktree prune` で作業コピーを消す。
+- 終わったら（タイムアウト・中断を含む）、Devin のプロセスグループに残ったものを止めてから、作業コピーのフォルダを消す。
+- Devin は `--process-model in-process` で動かす。既定では共有の常駐プロセス（daemon）の中で動くことがあり、その daemon が利用者の本物の HOME で起動されていると、`env -i` の隔離が効かない。
+- 生成する設定では、サブエージェントを止め（`"subagents_enabled": false`）、万一動くときのモデルも要求したモデルにする（`"agent": {"subagent_model": <モデル>}`）。サブエージェントは組織が選んだモデルで動くことがあり、export のモデルの確認に出てこないため。サンドボックスには `"denied_domains": ["*"]` も足す。この設定で Devin が動くこと、シェルからの `curl https://example.com` が「CONNECT tunnel failed, response 403」で失敗することを実機で確かめた。
 
 **プロジェクトの設定**: Devin はプロジェクトのフックや設定を、リポジトリの直下まで遡って読む（docs.devin.ai の CLI の hooks の説明）。Devin CLI にはそれを読ませないフラグが無いので、作業コピーの中（起動位置から）と、作業コピーの親の / までのどこかに `.devin/`・`.cognition/`・`.agents/`・`.windsurf/` があれば起動しない。作業コピーが別の git の作業ツリーの中にあるとき（作業コピーの親で `git rev-parse --show-toplevel` が通る）も起動しない。どちらも Codex に切り替える。TMPDIR をホームの下に置き、ホームに `.agents/` などがある環境では、毎回 Codex に切り替わる。
 
