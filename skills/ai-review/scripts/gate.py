@@ -417,7 +417,11 @@ def cmd_devin_cfg(a):
         "shell": {"setup_complete": True},
         "read_config_from": {k: False for k in ("agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed")},
         "permissions": {"allow": ["read", "grep", "glob"], "deny": deny},
-        "sandbox": {"allowed_domains": ["no-network.invalid"], "network_mode": "limited"},
+        "sandbox": {"allowed_domains": ["no-network.invalid"], "denied_domains": ["*"], "network_mode": "limited"},
+        # サブエージェントは組織の設定のモデルで動きうる（export のモデルの確認に出てこない）ので止め、
+        # 万一動くときも要求したモデルにする
+        "subagents_enabled": False,
+        "agent": {"subagent_model": a.model},
     }
     with open(a.dst, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
@@ -1367,6 +1371,7 @@ def main():
     pdc.add_argument("--src", required=True)
     pdc.add_argument("--dst", required=True)
     pdc.add_argument("--out", required=True)
+    pdc.add_argument("--model", required=True)
     pdc.add_argument("--dry", action="store_true")
     pdc.set_defaults(fn=cmd_devin_cfg)
     pdm = sp.add_parser("devin-models")

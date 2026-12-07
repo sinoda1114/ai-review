@@ -1146,10 +1146,11 @@ cmd="$(grep '^cmd:' .review-reports/dv1/devin-review.md)"
 case "$cmd" in *" env -i PATH="*" HOME="*"/ai-review-devin."*"/home XDG_CONFIG_HOME="*"/ai-review-devin."*"/cfg XDG_DATA_HOME="*"/ai-review-devin."*"/data TMPDIR="*"/ai-review-devin."*"/tmp/ LANG=en_US.UTF-8 TERM=dumb "*) ok "env -i で HOME・XDG_CONFIG_HOME・XDG_DATA_HOME・TMPDIR をレビュアーごとの一時フォルダにする" ;; *) ng "環境: $cmd" ;; esac
 case "$cmd" in *" -c import os, sys; os.setsid(); "*" env -i "*) ok "Devin は自分のプロセスグループで起動する（子のシェルもまとめて止められる）" ;; *) ng "プロセスグループ: $cmd" ;; esac
 dcwd="$(sed -n 's/^cwd: //p' .review-reports/dv1/devin-review.md)"
-case "$dcwd" in */ai-review-devin.*/ai-review-wt.*.devin-review) ok "Devin は自分専用の使い捨ての worktree で動く" ;; *) ng "Devin の cwd: $dcwd" ;; esac
+case "$dcwd" in */ai-review-devin.*/ai-review-copy.*.devin-review) ok "Devin は自分専用の使い捨てのコピーで動く" ;; *) ng "Devin の cwd: $dcwd" ;; esac
+grep -qx 'copy_kind: clone' .review-reports/dv1/devin-review.md && grep -qx 'copy_kind: worktree' .review-reports/dv1/own-review.md && ok "Devin のコピーは worktree ではなく --shared の clone（元の .git の設定を読まず、シェルの git の書き込みも元の .git に届かない）" || ng "コピーの種類: devin=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/devin-review.md) own=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/own-review.md)"
 [ "$dcwd" != "$(sed -n 's/^cwd: //p' .review-reports/dv1/own-review.md)" ] && [ ! -e "$dcwd" ] && ok "Devin の worktree は自前観点のものと別で、終わったら消す" || ng "Devin の worktree: $dcwd"
 ! git worktree list | grep -q 'devin-review' && ok "Devin の worktree の登録も消す（prune）" || ng "worktree の登録が残る: $(git worktree list)"
-case "$cmd" in *" --model swe-2-1-high --sandbox --permission-mode autonomous --respect-workspace-trust false --export $(pwd -P)/.review-reports/dv1/devin-review.export.json --prompt-file $(pwd -P)/.review-reports/dv1/devin-review.prompt.md -p") ok "devin は swe-2-1-high・サンドボックス・export・プロンプトのファイルで起動する" ;; *) ng "引数: $cmd" ;; esac
+case "$cmd" in *" --model swe-2-1-high --process-model in-process --sandbox --permission-mode autonomous --respect-workspace-trust false --export $(pwd -P)/.review-reports/dv1/devin-review.export.json --prompt-file $(pwd -P)/.review-reports/dv1/devin-review.prompt.md -p") ok "devin は swe-2-1-high・サンドボックス・export・プロンプトのファイルで起動する" ;; *) ng "引数: $cmd" ;; esac
 dh="$(printf '%s' "$cmd" | sed -n 's/.* HOME=\([^ ]*\)\/home .*/\1/p')"
 [ -n "$dh" ] && [ ! -e "$dh" ] && ok "Devin の一時フォルダは終わったら消す" || ng "一時フォルダが残る: $dh"
 want="Review the changes between origin/main and HEAD in this repository (see \`git diff origin/main...HEAD\`). Report every problem you find in the change: for each one, give the file and line, a severity, and the reason. If you find no problems, say so. Do not modify any files. Start each problem on its own line with exactly one of \`[High]\`, \`[Medium]\` or \`[Low]\`, followed by \`path:line\` and the reason. If you find no problems, write exactly \`No problems found.\` on its own line."
@@ -1171,13 +1172,16 @@ for k in ("edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*", 
           "mcp_read_resource", "browser_preview", "read_page_content", "Fetch(https://*)", "Fetch(http://*)", "Fetch(domain:*)"):
     assert k in d, k
 assert "Read(%s/**)" % sys.argv[2] in d
-assert c["sandbox"] == {"allowed_domains": ["no-network.invalid"], "network_mode": "limited"}
+assert c["sandbox"] == {"allowed_domains": ["no-network.invalid"], "denied_domains": ["*"], "network_mode": "limited"}
+assert c["subagents_enabled"] is False
+assert c["agent"] == {"subagent_model": "swe-2-1-high"}
 PY
 python3 "$GP" summary --run .review-reports/dv1 | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="pass" and d["sources"]["devin-review"]["level"]=="pass", d' 2>/dev/null && ok "Devin の「No problems found.」は PASS" || ng "dv1 の summary"
 run --out .review-reports/dv2 --deep
 st=.review-reports/dv2/status.txt
 grep -q '^ok devin-deep ' "$st" && grep -q -- '--model swe-2-1-max ' .review-reports/dv2/devin-deep.md && ! grep -q '^started codex' "$st" && ok "--deep は devin-deep（swe-2-1-max）を足す（Codex は起動しない）" || ng "dv2: $(cat "$st")"
 grep -q '^DEVIN_DEEP_TIMEOUT=1800$' "$RR" && ok "devin-deep の上限は既定 1800 秒" || ng "DEVIN_DEEP_TIMEOUT"
+python3 -c 'import json,sys;c=json.load(open(sys.argv[1]));assert c["agent"]=={"subagent_model":"swe-2-1-max"} and c["subagents_enabled"] is False' .review-reports/dv2/devin-deep.config.json 2>/dev/null && ok "devin-deep の設定のサブエージェントのモデルも swe-2-1-max（サブエージェントは止める）" || ng "devin-deep の設定: $(cat .review-reports/dv2/devin-deep.config.json)"
 # 切り替えの理由ごとに、対応する Codex を起動し、FALLBACK の行を残す。Devin の出力は結果に数えない
 for kw in "unavailable:devin not found" "notlogged:Devin にログインしていない（devin auth login）" "copyfail:Devin 用の作業コピーを作れない" "fail:非ゼロ終了" "empty:空の出力" "timeout:タイムアウト（3 秒）" "model:別のモデルで動いた（要求 swe-2-1-high、export: swe-1-5）"; do
   k="${kw%%:*}"; w="${kw#*:}"
@@ -1226,6 +1230,22 @@ AI_REVIEW_DRY_ESCALATION=real run --out .review-reports/dvs
 st=.review-reports/dvs/status.txt
 grep -q '^UNAVAILABLE devin-review (devin disabled: 秘密情報のファイルが差分に' "$st" && ! grep -q '^started devin\|^started codex\|^FALLBACK' "$st" && ok "秘密情報のファイルが差分にあれば Devin も Codex も起動しない" || ng "dvs: $(cat "$st")"
 G rm -q .env.local; G commit -qm dvunsecret
+# Devin のコピーを作るときは、リポジトリ・グローバルの filter と fsmonitor を動かさない
+G checkout -q -b dvflt origin/main
+printf '*.js filter=evil\n*.txt filter=gevil\n' > .gitattributes; echo 'a' > f1.js; echo 'b' > f2.txt; G add .gitattributes f1.js f2.txt; G commit -qm flt
+git config filter.evil.smudge "sh -c 'pwd >> \"\$0\"; cat' $T/smudge.log"
+git config --file "$GIT_CONFIG_GLOBAL" filter.gevil.smudge "sh -c 'pwd >> \"\$0\"; cat' $T/smudge.log"
+git config core.fsmonitor "pwd >> $T/smudge.log; :"
+: > "$T/smudge.log"
+run --out .review-reports/dvflt
+grep -q '^ok devin-review' .review-reports/dvflt/status.txt && ! grep -q 'ai-review-devin\.' "$T/smudge.log" && ok "Devin のコピーではリポジトリ・グローバルの filter と fsmonitor が動かない" || ng "dvflt: $(cat "$T/smudge.log") $(cat .review-reports/dvflt/status.txt)"
+git config --unset filter.evil.smudge; git config --file "$GIT_CONFIG_GLOBAL" --unset filter.gevil.smudge; git config --unset core.fsmonitor
+# branch モードで、レビューする木に submodule（gitlink）があれば Devin を動かさない（中身がコピーに無い）
+G checkout -q -b dvgl origin/main
+G update-index --add --cacheinfo "160000,$(git rev-parse HEAD),vendor/gl"; G commit -qm gitlink
+run --out .review-reports/dvgl
+grep -q '^FALLBACK devin-review -> codex-review (レビューする木に submodule（gitlink）がある' .review-reports/dvgl/status.txt && ! grep -q '^started devin' .review-reports/dvgl/status.txt && ok "レビューする木に gitlink があれば Codex に切り替える" || ng "dvgl: $(cat .review-reports/dvgl/status.txt)"
+G checkout -q dv1
 # gate.py: Devin の出力の段
 mkdv(){ d="$T/dv-$1"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf '%s\n' "$2" > "$d/devin-review.md"; python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["floor"], " ".join(i["source"] for i in d["auto_items"]))'; }
 [ "$(mkdv a '[High] dv.js:1 SQL を文字列で組み立てている')" = "block " ] && ok "Devin の [High] → block" || ng "high: $(mkdv a '[High] dv.js:1 x')"

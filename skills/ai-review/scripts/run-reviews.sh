@@ -242,18 +242,18 @@ on_signal() {
   for p in ${devin_pgs:-}; do kill -TERM -- "-$p" 2>/dev/null; done   # Devin は子のシェルごと止める
   cleanup_all; exit "$1"
 }
-# Devin の一時フォルダ（HOME・設定・認証へのリンク・TMPDIR。レビュアーごと）と、Devin 専用の使い捨ての worktree。
+# Devin の一時フォルダ（HOME・設定・認証へのリンク・TMPDIR。レビュアーごと）と、Devin 専用の使い捨てのコピー（--shared の clone）。
 # パスは配列で持つ（TMPDIR に空白があっても分割しない）。名前の形を確かめてから消す
 devin_dirs=(); devin_wts=(); devin_pgs=""
 cleanup_devin() {
   local d
-  # worktree を消す前に、Devin のプロセスグループに残ったもの（子のシェルなど）を止める
+  # コピーを消す前に、Devin のプロセスグループに残ったもの（子のシェルなど）を止める
   for d in ${devin_pgs:-}; do kill -KILL -- "-$d" 2>/dev/null; done
   devin_pgs=""
+  # Devin のコピーは --shared の clone（worktree ではない）なので、フォルダを消すだけでよい
   for d in ${devin_wts[@]+"${devin_wts[@]}"}; do
-    git worktree remove --force "$d" >/dev/null 2>&1 || rm -rf "$d"
+    case "$d" in */ai-review-devin.*/ai-review-copy.*) rm -rf "$d" ;; esac
   done
-  [ ${#devin_wts[@]} -eq 0 ] || git worktree prune >/dev/null 2>&1
   devin_wts=()
   for d in ${devin_dirs[@]+"${devin_dirs[@]}"}; do case "$d" in */ai-review-devin.*) rm -rf "$d" ;; esac; done
   devin_dirs=()
@@ -515,6 +515,7 @@ dry_write() {
       done < <(find "$scan" -type l -print0 2>/dev/null)
     fi
     echo "out_leak: $n"
+    echo "copy_kind: $([ -d "$(git rev-parse --show-toplevel 2>/dev/null)/.git" ] && echo clone || echo worktree)"
     case "$name" in
       own-*)
         local skip=0 f first=1
@@ -710,7 +711,7 @@ start_codex() {
 # Devin のシェルは --sandbox --permission-mode autonomous で自動で通り、作業フォルダの中には書き込める
 # （編集・書き込みの道具を拒んでも止まらない。Write(...) を拒むとシェルそのものが動かなくなり、git も読めない。
 # Devin CLI 3000.16.16 で実測）。そこで Devin には、他のレビュアーが読む木とも利用者の作業ツリーとも別の、
-# Devin 専用の使い捨ての worktree を渡す。書き込みはそのコピーの中に閉じ、終わったら消す。
+# Devin 専用の使い捨てのコピー（--shared の clone）を渡す。書き込みはそのコピーの中に閉じ、終わったら消す。
 devin_data_real="${XDG_DATA_HOME:-$HOME/.local/share}"      # 本物の認証（devin/credentials.toml）の置き場所
 devin_real_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/devin/config.json"
 devin_path="$( [ -n "$devin_bin" ] && dirname "$devin_bin" ):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -733,7 +734,7 @@ devin_prompt() {
 # （シェルには効く。Devin 自身の読み取りの道具は Read(...) の拒否を無視するので、そこは限界として残る）
 devin_make_cfg() {
   local dry=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && dry=(--dry)
-  "$py" -I "$gate_py" devin-cfg --src "$devin_real_cfg" --dst "$1" --out "$out" ${dry[@]+"${dry[@]}"} 2>/dev/null
+  "$py" -I "$gate_py" devin-cfg --src "$devin_real_cfg" --dst "$1" --out "$out" --model "$2" ${dry[@]+"${dry[@]}"} 2>/dev/null
 }
 # XDG_DATA_HOME はレビュアーごとの一時フォルダにし、本物の認証のファイルへのリンクだけを置く
 # （ほかのデータを見せない。リンクなので、更新されたトークンは本物に書かれる）
@@ -758,29 +759,41 @@ try:
     r = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     print(r.stdout)
 except Exception:
-    pass' env -i "${e[@]}" "$devin_bin" auth status 2>/dev/null)"
+    pass' env -i "${e[@]}" "$devin_bin" auth status --process-model in-process 2>/dev/null)"
   case "$o" in "Logged in"*) return 0 ;; esac
   return 1
 }
-# Devin 専用の使い捨ての worktree を作り、そのパスを devin_ws に置く。<一時フォルダ> <name>
+# Devin 専用の使い捨てのコピー（--shared の clone）を作り、そのパスを devin_ws に置く。<一時フォルダ> <name>
 # （$(...) の中で呼ばない。devin_wts への登録が親に残らず、後片づけで消せなくなる）
-# フックとフィルタ（smudge / process。lfs を含む）を効かせずにチェックアウトする。ignore 済みの項目のリンクは置かない。
+# フック・filter・fsmonitor を効かせずにチェックアウトする。ignore 済みの項目のリンクは置かない。
 # --local は HEAD のコピーに、未コミットの状態（ステージ済み・未ステージは --binary の差分、未追跡はファイルの写し）を写す
 devin_make_copy() {
-  local d="$1" ws="$1/ai-review-wt.$$.$2" fc n f rev="${reviewed_sha:-HEAD}"
+  local d="$1" ws="$1/ai-review-copy.$$.$2" f rev full bsha gx
   devin_ws=""
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "$(dry_fail_mode "$2")" = "copyfail" ] && return 1
-  fc=(-c core.hooksPath=/dev/null -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
-  while IFS= read -r n; do
-    [ -n "$n" ] && fc+=(-c "filter.$n.smudge=" -c "filter.$n.process=" -c "filter.$n.required=false")
-  done < <(git -C "$repo_top" config --get-regexp '^filter\..*\.(smudge|process)$' 2>/dev/null |
-           sed -E 's/^filter\.(.*)\.(smudge|process)( .*)?$/\1/' | sort -u)
-  git -C "$repo_top" "${fc[@]}" worktree add -q --detach "$ws" "$rev" >/dev/null 2>&1 || return 1
+  rev="${reviewed_sha:-$(git -C "$repo_top" rev-parse HEAD 2>/dev/null)}"
+  [ -n "$rev" ] || return 1
+  # worktree ではなく --shared の clone にする。worktree は元の .git/config（リポジトリに書いた filter、git-crypt など）を
+  # 読み、Devin のシェルの git の書き込み（refs・index・config）も元の .git に届く。clone は元の設定を写さず、
+  # オブジェクトだけを alternates で借りる。グローバル・システムの設定（filter・fsmonitor・includeIf・テンプレート）も読ませず、
+  # フックと fsmonitor を止めてチェックアウトする
+  gx=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false
+      -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
+  "${gx[@]}" clone -q --shared --no-checkout "$repo_top" "$ws" >/dev/null 2>&1 || return 1
   devin_wts+=("$ws")
+  "${gx[@]}" -C "$ws" remote remove origin >/dev/null 2>&1 || return 1   # 元のリポジトリを指す remote は残さない
+  # 比較元の参照（origin/main など）を、元のリポジトリと同じ SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動く）
+  if [ "$mode" != "local" ] && [ -n "$base" ]; then
+    full="$(git -C "$repo_top" rev-parse --symbolic-full-name "$base" 2>/dev/null)"
+    bsha="$(git -C "$repo_top" rev-parse -q --verify "$base^{commit}" 2>/dev/null)"
+    [ -n "$bsha" ] || return 1
+    case "$full" in refs/*) "${gx[@]}" -C "$ws" update-ref "$full" "$bsha" >/dev/null 2>&1 || return 1 ;; esac
+  fi
+  "${gx[@]}" -C "$ws" checkout -q --detach "$rev" >/dev/null 2>&1 || return 1
   if [ "$mode" = "local" ]; then
     git -C "$repo_top" -c core.quotePath=false diff --binary --no-ext-diff --no-textconv HEAD > "$d/local.patch" 2>/dev/null || return 1
     if [ -s "$d/local.patch" ]; then
-      git -C "$ws" "${fc[@]}" apply --whitespace=nowarn "$d/local.patch" >/dev/null 2>&1 || return 1
+      "${gx[@]}" -C "$ws" apply --whitespace=nowarn "$d/local.patch" >/dev/null 2>&1 || return 1
     fi
     # 未追跡（ignore されていないもの）を写す。リンク・出力置き場は写さない
     while IFS= read -r -d '' f; do
@@ -819,6 +832,10 @@ devin_unavailable() {
   [ "$mode" = "local" ] || [ -n "$base" ] || { echo "比較元が見つからない"; return; }
   # 隔離しない（submodule などで元の作業ツリーで動く）ときは、Devin のシェルを利用者の木に近づけない
   [ "$mode" = "local" ] || [ -n "$wt" ] || { echo "隔離した worktree が無い（元の作業ツリーでは Devin を動かさない）"; return; }
+  # submodule の中身は Devin のコピーに入らない（見えないものをレビュー済みにしない）
+  if [ "$mode" != "local" ] && git -C "$repo_top" ls-tree -r "$reviewed_sha" 2>/dev/null | grep -q '^160000 '; then
+    echo "レビューする木に submodule（gitlink）がある（中身が Devin のコピーに入らない）"; return
+  fi
   return 0
 }
 # Devin の代わりに Codex を起動する。<devin の名前> <理由>
@@ -842,7 +859,7 @@ start_devin() {
     else
       devin_dirs+=("$d")
       mkdir -p "$d/home" "$d/cfg/devin" "$d/tmp"
-      if ! devin_make_cfg "$d/cfg/devin/config.json"; then
+      if ! devin_make_cfg "$d/cfg/devin/config.json" "$model"; then
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
       elif ! devin_link_creds "$d"; then
         why="Devin にログインしていない（認証のファイル ${devin_data_real}/devin/credentials.toml が無い）"
@@ -869,7 +886,9 @@ start_devin() {
   devin_prompt > "$out/$name.prompt.md"
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$d")
   bg_cwd="$dcwd"
-  run_bg "$name" "${devin_wrap[@]}" env -i "${e[@]}" "$devin_bin" --model "$model" --sandbox --permission-mode autonomous \
+  # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
+  # 渡ると、env -i の隔離が効かない
+  run_bg "$name" "${devin_wrap[@]}" env -i "${e[@]}" "$devin_bin" --model "$model" --process-model in-process --sandbox --permission-mode autonomous \
       --respect-workspace-trust false --export "$out/$name.export.json" --prompt-file "$out/$name.prompt.md" -p
   bg_cwd=""
 }
