@@ -1348,11 +1348,12 @@ grep -q '^ok devin-review' "$st" && grep -qx 'MODEL devin-review swe-2-1-high' "
 touch "$T/fake-notlogged"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake2 >/dev/null 2>&1
 grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvfake2/status.txt && grep -q 'fake-auth-stderr' .review-reports/dvfake2/devin-review.setup.log && grep -q 'Devin にログインしていない' .review-reports/dvfake2/devin-review.setup.log && ok "準備のエラー出力と失敗の理由を同じ記録に追記する（上書きしない）" || ng "dvfake2: $(cat .review-reports/dvfake2/status.txt) / $(cat .review-reports/dvfake2/devin-review.setup.log 2>/dev/null)"
 # Devin の生の出力は一時フォルダに書き、確かめて伏せた後で出力先へ移す（中断しても出力先に生の出力が残らない）
-mkdir -p "$T/xdata3/devin"; echo 'api_key = "sk-INTERRUPTTOKENABCDEFGHIJ1234"' > "$T/xdata3/devin/credentials.toml"
-( XDG_DATA_HOME="$T/xdata3" AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_SLEEP=30 AI_REVIEW_DRY_DEVIN='[High] dv.js:1 sk-INTERRUPTTOKENABCDEFGHIJ1234' bash "$RR" --out .review-reports/dvint >/dev/null 2>&1 ) & rp=$!
+# （timeout のダミーは起動した時点で出力のファイルを作るので、実行中の置き場を確かめられる）
+( AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_FAIL="devin-review:timeout" bash "$RR" --out .review-reports/dvint --timeout 60 >/dev/null 2>&1 ) & rp=$!
 for _ in $(seq 1 100); do grep -q '^started devin-review' .review-reports/dvint/status.txt 2>/dev/null && break; sleep 0.2; done
-sleep 1; kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null
-[ ! -e .review-reports/dvint/devin-review.md ] && ok "Devin の実行中は出力先に devin-review.md を書かない（中断しても生の出力が残らない）" || ng "dvint: $(ls .review-reports/dvint)"
+sleep 1; [ -e .review-reports/dvint/devin-review.md ]; during=$?
+kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null
+[ $during -ne 0 ] && [ ! -e .review-reports/dvint/devin-review.md ] && ok "Devin の実行中は出力先に devin-review.md を書かない（中断しても生の出力が残らない）" || ng "dvint: 実行中に出力先にあった=$([ $during -eq 0 ] && echo yes || echo no) $(ls .review-reports/dvint)"
 # Devin の実行の間に作業コピーが変わったら（読み取り専用を戻されても）、結果を使わず切り替える
 AI_REVIEW_DRY_FAIL="devin-review:tamper" run --out .review-reports/dvtm; rct=$?
 grep -q '^FALLBACK devin-review -> codex-review (作業コピーが Devin の実行の間に変わった' .review-reports/dvtm/status.txt && grep -q '^ok codex-review' .review-reports/dvtm/status.txt && [ $rct -eq 0 ] && ok "作業コピーが変わったら Devin の結果を使わず Codex に切り替える" || ng "dvtm: rc=$rct $(cat .review-reports/dvtm/status.txt)"
