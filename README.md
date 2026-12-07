@@ -22,7 +22,7 @@ HEAD の clean な worktree を作る ─ 未コミットの変更や作業中�
   ├─ 並列・独立に ┬ own-review    … 自前の観点を claude -p に直接渡す（Claude Opus）
   │               └ devin-review  … Devin CLI に中立の指示（SWE-2.1 high）
   │                  └ 使えなければ codex review（Codex 純正 review、GPT-6.2 Sol）に自動で切り替え
-  │               （高リスクなら own-security、--deep なら Fable・Devin max も加えて 5 本）
+  │               （高リスクなら own-security、--deep なら Fable・Devin xhigh も加えて 5 本）
   ▼
 結論の下限（生の出力から機械的に決まる）と、指摘の和集合で結論を出す
   │  MUST-ADDRESS は 1 件ずつ「直す」か「理由を記録し、別のサブエージェントが検証」
@@ -100,8 +100,8 @@ clone する場所は `~/.claude/skills/` の外にしてください（`~/.clau
 | 脆弱性（OWASP Benchmark 110 件、確認用） | 自前観点 × Opus 5.5 で Score 1.000（見逃し 0・誤検知 0）。参考: Claude Code 公式 `/code-review` × Opus 5.5 は 0.855 |
 | バグのある変更 46 件 | すべて検出（BLOCK 28・MUST-ADDRESS 18） |
 | バグのない変更 21 件 | 止めすぎ 0（BLOCK した 4 件はどれも本物のバグだった） |
-| 所要時間 | 通常 3.5〜7 分、深掘り込み 7〜15 分、`--deep` 7.5〜15 分（Codex で測った値。Devin の max は high の約 2 倍かかり、`--deep` はもっと延びうる。Devin が終わってから Codex に切り替えると、最悪で両方の上限の和になる。`--deep` の devin-deep なら 1,800 秒 + 900 秒） |
-| Devin（SWE-2.1、中立の指示） | 実在のオープンソースの脆弱性 20 件で high が 2 回とも 19/20（誤検知 0）、max が 2 回とも 20/20。OWASP 110 件は high・max とも 2 回とも 1.000。汎用のエージェントに中立の指示を渡したときの数字で、公式のレビュー機能の数字ではない（[`DESIGN-v3.md`](skills/ai-review/DESIGN-v3.md) の 2026-12-07 の追記） |
+| 所要時間 | 通常 3.5〜7 分、深掘り込み 7〜15 分、`--deep` 7.5〜15 分（Codex で測った値。Devin の xhigh は high より時間がかかり、`--deep` はもっと延びうる。Devin が終わってから Codex に切り替えると、最悪で両方の上限の和になる。`--deep` の devin-deep なら 1,800 秒 + 900 秒） |
+| Devin（SWE-2.1、中立の指示） | 実在のオープンソースの脆弱性 20 件で high が 2 回とも 19/20（誤検知 0）、max が 2 回とも 20/20。OWASP 110 件は high・max とも 2 回とも 1.000。`--deep` の xhigh は high・max と同点で、時間切れが max より少なかった。汎用のエージェントに中立の指示を渡したときの数字で、公式のレビュー機能の数字ではない（[`DESIGN-v3.md`](skills/ai-review/DESIGN-v3.md) の 2026-12-07 の追記） |
 
 経緯と数字の詳細は [`docs/ai-review-deep-plan.md`](docs/ai-review-deep-plan.md) にあります。
 

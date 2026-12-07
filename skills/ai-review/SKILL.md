@@ -48,7 +48,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 | `devin-review` | Devin CLI + 中立の指示（観点は足さず、出力の形だけを決める）。Devin 専用の使い捨てのコピー（`--shared` の clone）で動く | swe-2-1-high | 毎回 |
 | `own-security` | `prompts/own-security.md` | claude-opus-5-5 / high | 昇格時（`--security`）と `--deep` |
 | `own-review-fable` | `prompts/own-review.md` | claude-fable-5-2 / high | `--deep` |
-| `devin-deep` | Devin CLI + 中立の指示 | swe-2-1-max | `--deep` |
+| `devin-deep` | Devin CLI + 中立の指示 | swe-2-1-xhigh | `--deep` |
 | `codex-review` | `codex exec review`（純正。独自の指示は渡さない） | gpt-6.2-sol / high | `devin-review` を使えないとき（自動の切り替え） |
 | `codex-astra` | `codex exec review`（純正） | gpt-6.2-astra / high | `devin-deep` を使えないとき（自動の切り替え） |
 
@@ -62,7 +62,7 @@ Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド
 |---|---|---|
 | `/ai-review`（既定） | `origin/HEAD`（merge-base）から HEAD までの**コミット済み差分** | push 前の必須ゲート |
 | `/ai-review --local` | 未コミット差分（staged + unstaged + untracked） | 途中の任意チェック。何度でも。push の根拠にはならない |
-| `/ai-review --deep` | 既定と同じ | 強化版。own-security（常に）・own-review × Fable 5.2・Devin × max（使えなければ Codex × Astra）を通常の 2 本と並列で足す（計 5 本）。`--local` とも併用できる |
+| `/ai-review --deep` | 既定と同じ | 強化版。own-security（常に）・own-review × Fable 5.2・Devin × xhigh（使えなければ Codex × Astra）を通常の 2 本と並列で足す（計 5 本）。`--local` とも併用できる |
 | `/ai-review --security` | 既定と同じ | 深掘りだけを明示的に回す（通常は昇格で自動）。単独では push の根拠にならない（記録には通常の 2 本の `reviewed_sha.review` が要る） |
 | `/ai-review --full` | 既定と同じ | 差分レビューにせず、必ずブランチ全体を見る |
 

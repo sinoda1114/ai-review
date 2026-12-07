@@ -59,7 +59,7 @@
 | own-review-fable | `prompts/own-review.md` | claude-fable-5-2 / high | `--deep` |
 | codex-astra | `codex exec review`（純正） | gpt-6.2-astra / high | `--deep` |
 
-2026-12-07 から、毎回のもう 1 本は devin-review（Devin CLI × swe-2-1-high）、`--deep` の 2 人目は devin-deep（swe-2-1-max）に替わり、上の codex-review・codex-astra は Devin を使えないときの自動の切り替え先になった（§10 の前の「追記 2026-12-07」）。
+2026-12-07 から、毎回のもう 1 本は devin-review（Devin CLI × swe-2-1-high）、`--deep` の 2 人目は devin-deep（swe-2-1-xhigh）に替わり、上の codex-review・codex-astra は Devin を使えないときの自動の切り替え先になった（§10 の前の「追記 2026-12-07」）。
 
 - モデルと effort は `run-reviews.sh` の定数。環境変数で上書きできない（固定が契約）。
 - 自前観点はスラッシュコマンドとして入れず、`run-reviews.sh` が frontmatter を外し、「対象: $ARGUMENTS（…）」の行を具体的な対象（branch: `比較範囲: <base>...HEAD の差分`、local: `対象: 未コミットの変更（ステージ済み・未ステージ・未追跡）`）に置き換えて `claude -p` に渡す。置き換える行が無ければ起動しない（黙って `$ARGUMENTS` のまま渡さない）。実際に渡した本文は `<名前>.prompt.md` に残る。
@@ -182,13 +182,13 @@
 | 名前 | 中身 | モデル | いつ |
 |---|---|---|---|
 | devin-review | Devin CLI + 中立の指示 | swe-2-1-high | 毎回（codex-review の代わり） |
-| devin-deep | Devin CLI + 中立の指示 | swe-2-1-max | `--deep`（codex-astra の代わり） |
+| devin-deep | Devin CLI + 中立の指示 | swe-2-1-xhigh | `--deep`（codex-astra の代わり） |
 | codex-review | `codex exec review`（純正。今までどおり） | gpt-6.2-sol / high | devin-review を使えないとき |
 | codex-astra | `codex exec review`（純正。今までどおり） | gpt-6.2-astra / high | devin-deep を使えないとき |
 
 - モデル名は `run-reviews.sh` の定数 `DEVIN_MODEL` / `DEVIN_DEEP_MODEL` の 1 か所で決める。
-- devin-deep のモデルは、xhigh と max の比較（測定中）の結果によって `swe-2-1-xhigh` に替えることがある。
-- 上限の時間は、devin-review が `--timeout`（既定 900 秒）、devin-deep が `--deep-timeout`（既定 1800 秒）。max は high の約 2 倍の時間がかかり、測定で 30 分に届いたことがあるため。
+- devin-deep のモデルは、手元のベンチマークの xhigh と max の比較で `swe-2-1-xhigh` に決めた（2026-12-07）。精度は high・xhigh・max の 3 つとも同点だった（実在のオープンソースの脆弱性 2 回・難しい 10 件・OWASP）。時間切れは xhigh が 5 回、max が 8 回、出力なしは xhigh が 0 件、max が 1 件で、かかる時間はほぼ同じだった。
+- 上限の時間は、devin-review が `--timeout`（既定 900 秒）、devin-deep が `--deep-timeout`（既定 1800 秒）。xhigh・max は high より時間がかかり、測定で 30 分に届いたことがあるため。
 
 ### 指示（中立。出力の形だけを決める）
 
@@ -199,7 +199,7 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 - 続き（共通）: `Report every problem you find in the change: for each one, give the file and line, a severity, and the reason. If you find no problems, say so. Do not modify any files.`
 - 出力の形（共通）: `` Start each problem on its own line with exactly one of `[High]`, `[Medium]` or `[Low]`, followed by `path:line` and the reason. If you find no problems, write exactly `No problems found.` on its own line. ``
 
-`gate.py` は、行頭（表の先頭のセル `|`・引用の `>`・箇条書き・番号・見出しの後ろを含む）の段を数える。形は `[High]`・`(High)`・`**High**`・`High:`・`Severity: High`（大文字小文字は問わない）。High は BLOCK 相当、Medium / Low は MUST-ADDRESS 相当。どれも無く `No problems found.` の行があれば PASS。どれも無い出力と、段に見える語（`[High]`・行の途中の `High:` など）が決めた形ではなく書かれた出力は、読める行や `No problems found.` があっても `parse:devin-review` の自動の項目を付ける。その語に High があれば BLOCK、無ければ MUST-ADDRESS にする。集計の行で件数が 1 以上のものと、`No problems found.` と並んだ段の無い `path:line` の行も、読めない形の指摘として扱う。指摘の位置は、段の直後の `path:line` を使う（拡張子の無い `Dockerfile:12` も読む）。段のある行の後ろ（理由の部分）では、先頭の位置を除いて `[High]`・`(High)`・`**High**` の形だけを数える（`config/high:12` のような位置や、散文の `high:` を段として読み直さない）。捨てた出力（`<名前>.failed.md`）にも同じ検出をかけ、読めない形の High は BLOCK の `discarded:` の項目にする。形がずれても軽い側に落とさないため。段の後ろが件数か none だけの行（`- High: 0`・`**Low:** none`・`| High | 0 |`）は集計の行として数えない。位置を探す正規表現が長い行で詰まらないよう、1 行は 2,000 文字で切って読む。
+`gate.py` は、行頭（表の先頭のセル `|`・引用の `>`・箇条書き・番号・見出しの後ろを含む）の段を数える。形は `[High]`・`(High)`・`**High**`・`High:`・`Severity: High`（大文字小文字は問わない）。High は BLOCK 相当、Medium / Low は MUST-ADDRESS 相当。どれも無く `No problems found.` の行があれば PASS。どれも無い出力と、段に見える語（`[High]`・行の途中の `High:` など）が決めた形ではなく書かれた出力は、読める行や `No problems found.` があっても `parse:devin-review` の自動の項目を付ける。その語に High があれば BLOCK、無ければ MUST-ADDRESS にする。集計の行で件数が 1 以上のものと、`No problems found.` と並んだ段の無い `path:line` の行も、読めない形の指摘として扱う。指摘の位置は、段の直後の `path:line` を使う（拡張子の無い `Dockerfile:12` も読む）。段のある行の後ろ（理由の部分）では、先頭の位置を除いて `[High]`・`(High)`・`**High**` の形だけを数える（`config/high:12` のような位置や、散文の `high:` を段として読み直さない）。インラインコード（`` `[High]` `` のような引用）の中の段の語は数えない。段の無い行では、位置（`levels/high:12` のような `path:line`）を外してから段の語を探す。段の直後の位置にスラッシュと空白を含むもの（`src/auth/role checks.py:42`）は、空白を含めてパスにする（高リスクのパスの判定が切り詰めたパスで外れないように。スラッシュの無いものは、理由の文をパスにしないよう空白の後ろの名前だけを使う）。捨てた出力（`<名前>.failed.md`）にも同じ検出をかけ、読めない形の High は BLOCK の `discarded:` の項目にする。形がずれても軽い側に落とさないため。段の後ろが件数か none だけの行（`- High: 0`・`**Low:** none`・`| High | 0 |`・`- High: 0 issues`・`- Medium: None found`）は集計の行として数えない（`High: no input validation …` のような指摘は集計の行にしない）。Devin に読める指摘（段の行）があるときは、`parse:` の自動の項目だけでは Devin の指摘を書き起こしたことにならない（記録のとき、`parse:` 以外の source に Devin の名前を含む項目を求める）。位置を探す正規表現が長い行で詰まらないよう、1 行は 2,000 文字で切って読む。
 
 ### 測った結果（手元のベンチマーク）
 
@@ -207,6 +207,7 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 |---|---|---|
 | swe-2-1-high | 2 回とも 19/20、誤検知 0 | 2 回とも Score 1.000 |
 | swe-2-1-max | 2 回とも 20/20 | 2 回とも Score 1.000 |
+| swe-2-1-xhigh | high・max と同点（難しい 10 件も同点） | high・max と同点 |
 
 - これは、汎用のエージェントに中立の指示を渡したときの数字で、公式のレビュー機能の数字ではない。Codex 側（純正の `codex exec review`）とは測っているものが違う。
 - 出力の形の 1 文は、測定の後に足した。判定の観点は変えていないが、この 1 文を足した形そのものは測っていない。
@@ -219,7 +220,7 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 - `XDG_CONFIG_HOME` もレビュアーごとの一時フォルダにし、`devin/config.json` を毎回作る。本物の設定からは組織の ID（`devin.org_id`）だけを写す。他のツールの指示ファイルと Devin Cloud（組織）の設定の読み込み（`read_config_from`。`cloud` を含む）をすべて切り、MCP サーバーの一覧を空にし（`"mcpServers": {}`）、編集・書き込み・Web 検索・Web 取得（`Fetch(...)`）・MCP の道具を拒む。シェルは、許可した git の読み取りのサブコマンド（`Exec(git log *)` など。log・show・diff・status・rev-parse・ls-files・blame・merge-base・cat-file）だけにし、書き出し・外部コマンドのオプション（`--output`・`--ext-diff`・`--textconv`・`--no-index`・`--contents`）を拒む。出力先（`--out`）の `Read(...)` の拒否は置かない（Devin の読み取りの道具は守らず、置くと出力先のパスを教えるだけになる。シェルは git の読み取りだけなので、シェルからは読めない）。実際に使った設定は `<名前>.config.json` に残る（組織の ID は `(masked)` に伏せる）。
 - `XDG_DATA_HOME` もレビュアーごとの一時フォルダにし、中には本物の認証のファイル（`${XDG_DATA_HOME:-~/.local/share}/devin/credentials.toml`）へのシンボリックリンクだけを置く。ほかのデータを見せず、更新されたトークンはリンクを通って本物に書かれる。この形で認証が通ることを実機で確かめた。`devin auth status` も同じ環境で、一時フォルダの空の `HOME` を動く場所にして呼ぶ（利用者の作業ツリーのプロジェクトの設定を読ませない）。本物の設定は `${XDG_CONFIG_HOME:-~/.config}/devin/config.json` から読み、`//` と `/* */` のコメントを外してから組織の ID を取る。
 - `devin --permission-mode normal --respect-workspace-trust false --export <一時フォルダ>/<名前>.export.json --prompt-file <一時フォルダ>/<名前>.prompt.md -p` を、setsid したプロセスグループで動かす（タイムアウトや中断のとき、子のシェルごと止める。止めるときは、中断でも SIGTERM の 2 秒後に SIGKILL）。export（会話の記録）には、作業コピーの外のファイルを読んだ道具の出力も入りうるので、出力先には書かない。モデルの確認の結果だけを `status.txt` の `MODEL <名前> <モデル>` の行に残す。指示の控えは `<名前>.prompt.md` に写す。
-- Devin の生の出力（標準出力・標準エラー）は一時フォルダに書く。本体が終わったらすぐにプロセスグループの残りを止め（終わったグループの番号は覚えておかない）、認証の値を伏せたことを確かめてから出力先へ移す。認証の値が見つかった・伏せたことを確かめられない（認証のファイルを読めないなど）・道具の呼び出しの引数に認証のファイルの名前がある（開こうとした跡）のどれかなら、出力そのものを消し（`.failed.md` も作らない）、`status.txt` に理由だけを残して Codex に切り替える。伏せ字は完全一致だけで、base64 などに変えた値は見つけられないため。中断したときは一時フォルダごと消す。`devin auth status` も setsid したグループで動かし、中断したら止める。準備のエラー出力（`<名前>.setup.log`）も伏せ字を通し、確かめられなければ理由だけを残す。
+- Devin の生の出力（標準出力・標準エラー）は一時フォルダに書く。export が無い・読めない・道具の呼び出しが 1 つも見つからない（タイムアウトや異常終了で途中で切れた）ときも、認証のファイルに触れたかを確かめられないので、出力を残さずに切り替える。認証のファイルが空でないのに伏せる値が 1 つも取れない（形式が変わった）ときも、伏せたことを確かめられないものとする。本体が終わったらすぐにプロセスグループの残りを止め（終わったグループの番号は覚えておかない）、認証の値を伏せたことを確かめてから出力先へ移す。認証の値が見つかった・伏せたことを確かめられない（認証のファイルを読めないなど）・道具の呼び出しの引数に認証のファイルの名前がある（開こうとした跡）のどれかなら、出力そのものを消し（`.failed.md` も作らない）、`status.txt` に理由だけを残して Codex に切り替える。伏せ字は完全一致だけで、base64 などに変えた値は見つけられないため。中断したときは一時フォルダごと消す。`devin auth status` も setsid したグループで動かし、中断したら止める。準備のエラー出力は一時フォルダに書き、伏せ字を通してから出力先の `<名前>.setup.log` に写す（準備の途中で止められても、伏せていないエラー出力を出力先に残さない）。確かめられなければ理由だけを残す。
 - Devin の準備（設定・認証の確認・作業コピー・検査）は、ほかのレビュアーを起動する前に済ませる。準備には数十秒かかることがあり、起動済みのレビュアーの上限の時間をその間は測れないため。上限の時間は、それぞれのレビュアーが起動した時刻から測る。準備のエラー出力と失敗の理由は `<名前>.setup.log` に追記する（失敗したときだけ残す）。
 
 **シェルを git の読み取りに絞る（2026-12-07 の 3 回目の /ai-review の指摘と実機の確認で変更）**: 以前は `--sandbox --permission-mode autonomous` で動かしていた。Devin CLI 3000.16.16 で、レビュー対象に仕込まれた指示を想定して確かめると、次のことが分かった。
@@ -227,7 +228,9 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 - `network_mode` に取れる値は `full` と `limited` だけで、全部を止める値は無い。
 - サンドボックスの中のシェルは、作業フォルダ以外（`HOME`・`XDG_DATA_HOME`、リンクの先）には書けなかった。
 - `--permission-mode normal` で、設定の `permissions.allow` に `Exec(git log *)` などを並べると、許可した git だけが動き、ほかのシェル（`nc`・`curl`・`nslookup`・`python3`・`head /etc/hosts`・リダイレクト・`git log; nc …` のような連結・`$(...)`・`git -c …`）は非対話のモードで断られた（`Tool execution was rejected`）。
-- ただし `git diff --output=<パス>` は、拒否の規則（`Exec(*--output*)`）を足しても通った。そこで PATH の先頭に門番の git（`gate.py devin-gitwrap` が書く `<一時フォルダ>/bin/git`）を置き、許可したサブコマンド以外と、書き出し・外部コマンドのオプションを拒んでから本物の git を呼ぶ。diff・log の diff のオプションは省略形（`--outp=`）を受け付けないが、`cat-file`・`blame` などの parse-options のオプションは一意な先頭部分を受け付ける。そこで門番は、禁止したオプションの 3 文字目以降のすべての先頭部分（`--b`・`--batch-a`・`--cont` など）を拒む。`cat-file` はオブジェクトを 1 つ読む形（`-p`・`-t`・`-s`・`-e`）だけを許す。本物の git は `env -i` で呼び、呼び出し元の `GIT_EXTERNAL_DIFF`・`GIT_DIR`・`GIT_CONFIG_COUNT` などを渡さない。
+- ただし `git diff --output=<パス>` は、拒否の規則（`Exec(*--output*)`）を足しても通った。そこで PATH の先頭に門番の git（`gate.py devin-gitwrap` が書く `<一時フォルダ>/bin/git`）を置き、許可したサブコマンド以外と、書き出し・外部コマンドのオプションを拒んでから本物の git を呼ぶ。diff・log の diff のオプションは省略形（`--outp=`）を受け付けないが、`cat-file`・`blame` などの parse-options のオプションは一意な先頭部分を受け付ける。そこで門番は、禁止したオプションの 3 文字目以降のすべての先頭部分（`--b`・`--batch-a`・`--cont` など）を拒む。`cat-file` はオブジェクトを 1 つ読む形（`-p`・`-t`・`-s`・`-e`）だけを許す。本物の git は `env -i` で呼び、呼び出し元の `GIT_EXTERNAL_DIFF`・`GIT_DIR`・`GIT_CONFIG_COUNT` などを渡さない。`GIT_DIR`・`GIT_WORK_TREE` は作業コピーに固定し、`safe.bareRepository=explicit` も渡す（作業コピーの中の、素のリポジトリの形のディレクトリを git のディレクトリとして見つけさせない。そこに書いた textconv・filter・fsmonitor を動かさない）。diff・log・show には `--no-ext-diff --no-textconv`、blame には `--no-textconv` を足す（外部の diff と textconv を使わず、git の組み込みの差分にする）。以前は `-c diff.external=` を渡していたが、git はこれを「空のコマンド」として動かそうとして、通常の `git diff` がパッチを出せずに失敗した（2026-12-07 の 5 回目の /ai-review の指摘。実機の Devin でも `error: cannot run :` を確かめた）。`rev-parse --disambiguate`（先頭部分が一致する全オブジェクトの列挙）も拒む。
+
+**門番の git を必ず通す（2026-12-07 の 5 回目の /ai-review の指摘と実機の確認で変更）**: Devin CLI 3000.16.16 で、門番の git に呼ばれた記録を残して確かめると、`PATH=<一時フォルダ>/bin:/opt/homebrew/bin:…` の形で `/opt/homebrew/bin/devin` から起動したときは、Devin のシェルの `git` は門番を通らなかった（`git diff` は本物の git で動き、門番の記録には Devin 自身の `rev-parse` だけが残った）。Devin は自分の置き場所のフォルダを、シェルの PATH の前の方に置くとみられる（HOME の `.zshrc` などの起動ファイルは読まれなかった）。Devin へのリンクだけを置いたフォルダ（`<一時フォルダ>/dvbin`）から起動し、PATH を `<一時フォルダ>/bin:<一時フォルダ>/dvbin:/usr/bin:/bin` にすると、Devin のシェルの `git log`・`git diff`・`git log --outp=…` はすべて門番を通り、`--outp=` は門番に拒まれた。そこで Devin はこの形で起動し、PATH に `/opt/homebrew/bin`・`/usr/local/bin` を入れない。Devin の実体（リンクを解決した先）のフォルダに `git` があれば起動しない（Codex に切り替える）。
 - `.mcp.json` に stdio の MCP サーバーを書いた作業コピーでも、そのコマンドは動かなかった（`read_config_from` をすべて切った設定）。
 - 編集・書き込みの道具（設定の `edit`・`write` の拒否）で、作業コピーの中・`.git` の中・出力先・一時フォルダの `HOME` に書かせると、どれも「denied by a deny rule」で断られた。
 - 門番の git は、全オブジェクト・全 ref の列挙（`--batch-all-objects`・`--all`・`--reflog`・`--branches`・`--tags`・`--remotes`・`--glob`）と、署名の検証（`--show-signature`・`%G` の書式。gpg を呼ぶ）も拒み、本物の git には `gpg.program=false` などを渡す。コピーの ref は、clone で写ったブランチ・タグを消し、比較元の ref だけを残す。
@@ -247,12 +250,12 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 - Devin は `--process-model in-process` で動かす。既定では共有の常駐プロセス（daemon）の中で動くことがあり、その daemon が利用者の本物の HOME で起動されていると、`env -i` の隔離が効かない。
 - 生成する設定では、サブエージェントを止め（`"subagents_enabled": false`）、万一動くときのモデルも要求したモデルにする（`"agent": {"subagent_model": <モデル>}`）。サブエージェントは組織が選んだモデルで動くことがあり、export のモデルの確認に出てこないため。サンドボックスの設定（`"denied_domains": ["*"]` など）は残すが、`--sandbox` を付けないので効かない（上の説明。シェルは許可した git だけ）。
 
-**プロジェクトの設定**: Devin はプロジェクトのフックや設定を、リポジトリの直下まで遡って読む（docs.devin.ai の CLI の hooks の説明）。Devin CLI にはそれを読ませないフラグが無いので、作業コピーの中（起動位置より下の階層も含む）と、作業コピーの親の / までのどこかに `.devin/`・`.cognition/`・`.agents/`・`.windsurf/` があれば起動しない（壊れたリンクも数える）。作業コピーの中に MCP のサーバーの定義（`.mcp.json`・`mcp.json`。`.vscode/mcp.json` なども名前で拾う）があるときも起動しない。作業コピーが別の git の作業ツリーの中にあるとき（作業コピーの親で `git rev-parse --show-toplevel` が通る）も起動しない。どちらも Codex に切り替える。TMPDIR をホームの下に置き、ホームに `.agents/` などがある環境では、毎回 Codex に切り替わる。
+**プロジェクトの設定**: Devin はプロジェクトのフックや設定を、リポジトリの直下まで遡って読む（docs.devin.ai の CLI の hooks の説明）。Devin CLI にはそれを読ませないフラグが無いので、作業コピーの中（起動位置より下の階層も含む）と、作業コピーの親の / までのどこかに `.devin/`・`.cognition/`・`.agents/`・`.windsurf/` があれば起動しない（壊れたリンクも数える）。作業コピーの中に MCP のサーバーの定義（`.mcp.json`・`mcp.json`。`.vscode/mcp.json` なども名前で拾う）があるときも起動しない。作業コピーの中の名前は大文字小文字を問わずに探す（macOS の標準のファイルシステムは区別しないので、`.Devin/`・`MCP.json` も読まれうる）。作業コピーが別の git の作業ツリーの中にあるとき（作業コピーの親で `git rev-parse --show-toplevel` が通る）も起動しない。どちらも Codex に切り替える。TMPDIR をホームの下に置き、ホームに `.agents/` などがある環境では、毎回 Codex に切り替わる。
 
 **限界（直せない）**: Devin 自身のファイルを読む道具は `Read(...)` の拒否を無視する。Codex の read-only サンドボックスと同じく、木の外のファイル（他のレビュアーの出力や、リンクの先の認証のファイルを含む）を読みうる。読んだものは Devin のサービス（Cognition）に送られ、回答にも書かれうる。秘密情報の判定は差分（とブランチ全体）しか見ないので、差分の外の秘密情報はこの方針では守られない。シェルは許可した git の読み取りだけなので、シェルから外へ送る経路（DNS・TCP）と書き込みは閉じる。出力（`<名前>.md` と `.err`）に認証のファイルの値（名前に key・token・secret・password を含むキーの 8 文字以上の値と、キーに関係なく 16 文字以上の値。`://` を含む値は伏せない）が出たら、`[REDACTED]` に伏せ、結果を使わずに Codex に切り替える。伏せるのは値と完全に一致するものだけで、base64 にしたものや区切ったものは見つけられない。そのため、会話の記録に認証のファイルを開いた跡があれば、それだけで結果を使わない。
 - 認証のファイルへのリンク: Devin は認証にこのファイルを読み、トークンを更新すれば書く。0600 の写しを渡して書き戻す形も考えたが、Devin が認証の途中で書いた中身を正しく書き戻せるかを確かめる方法が無く、壊すと次の実行から全員がログインし直しになる。サンドボックスの中のシェルでも `XDG_DATA_HOME` とリンクの先には書けなかったうえ、今はシェルを git の読み取りに絞っているので、シェルからは書けない。このまま残す。
 - 作業コピーは元のリポジトリのオブジェクトを alternates で借りるので、`.git/objects/info/alternates` に元のリポジトリのパスが書かれる。パスは秘密ではなく、オブジェクトは読み取りだけ（作業コピーは読み取り専用）。
-- MCP: 生成する設定で MCP サーバーの一覧を空にし、MCP の道具も拒んでいる。`.mcp.json` のサーバーが起動しないことは確かめたが、ほかの名前の設定ファイル（`.vscode/mcp.json` など）までは試していない。`--respect-workspace-trust false` は非対話で止まらないために付けている。
+- MCP: 生成する設定で MCP サーバーの一覧を空にし、MCP の道具も拒んでいる。`.mcp.json` のサーバーが起動しないことは確かめたが、ほかの名前の設定ファイル（`.vscode/mcp.json` など）までは試していない。`--respect-workspace-trust false` は、`devin --help` の説明どおりワークスペースの信頼の確認を飛ばす（作業コピーは信頼したものとして扱われる）。非対話で止まらないために付けている。作業コピーの直下に `.mcp.json`・`mcp_config.json`・`mcp.json`・`hooks.json`・`.claude/settings.json` を置いた作業コピーで、この旗と `read_config_from` をすべて切った設定で本物の Devin を動かすと、どれも動かなかった（2026-12-07 に確かめた）。
 - Devin のシェルが setsid で別のセッションに抜けたプロセスは、プロセスグループの停止では止まらない。今はシェルで許可した git しか動かないので、そうしたプロセスを作れない。
 - 最悪の時間: Devin が終わってから切り替えると、Devin の上限に Codex の上限が足される（`--deep` の devin-deep なら 1,800 秒 + 900 秒）。
 
