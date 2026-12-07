@@ -1523,5 +1523,16 @@ python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];a
 mkdir -p "$T/hm/.config/git"; printf '* text eol=crlf\n' > "$T/hm/.config/git/attributes"
 HOME="$T/hm" AI_REVIEW_DRY_CAT="dv.js" run --local --out .review-reports/dvattr
 grep '^cat:dv.js:' .review-reports/dvattr/devin-review.md | grep -q $'\r' && ng "Devin のコピーに利用者の属性（eol=crlf）が効いた" || { grep -q '^cat:dv.js:' .review-reports/dvattr/devin-review.md && ok "Devin のコピーを作る git は、利用者の属性のファイルを読まない" || ng "dvattr: $(cat .review-reports/dvattr/status.txt)"; }
+# ---- 13 周目の指摘 ----
+# 改行で始まる名前のディレクトリの下の .devin/ も見つけて切り替える
+G checkout -q -b dvnl origin/main; mkdir -p "$(printf '\nx')/.devin"; echo '{}' > "$(printf '\nx')/.devin/c.json"; G add -A; G commit -qm nl
+run --out .review-reports/dvnl
+grep -q '^FALLBACK devin-review -> codex-review (レビュー対象に' .review-reports/dvnl/status.txt && ok "改行で始まる名前のディレクトリの下の .devin/ でも切り替える" || ng "dvnl: $(cat .review-reports/dvnl/status.txt)"
+G checkout -q dv1
+# --local: ステージ済みの .gitattributes の filter=（作業ツリーは元に戻したもの）でも切り替える
+printf '*.bin filter=lfs\n' > .gitattributes; G add .gitattributes; rm -f .gitattributes
+run --local --out .review-reports/dvfa
+G reset -q -- .gitattributes 2>/dev/null; rm -f .gitattributes; G checkout -q -- . 2>/dev/null
+grep -q '^FALLBACK devin-review -> codex-review (レビューする木の .gitattributes に filter= がある' .review-reports/dvfa/status.txt && ok "--local のステージ済みの .gitattributes の filter= でも切り替える" || ng "dvfa: $(cat .review-reports/dvfa/status.txt)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

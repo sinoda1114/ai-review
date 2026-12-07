@@ -62,7 +62,7 @@ if [ "$mode" = "branch" ]; then
   fi
   merge_base="$(git merge-base "$base" HEAD 2>/dev/null || true)"
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
-  files="$(git diff --name-only "$merge_base" HEAD 2>/dev/null)"
+  files="$(git -c core.quotePath=false diff --name-only "$merge_base" HEAD 2>/dev/null)"
   added_lines="$(git diff "$merge_base" HEAD 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
   # 規模判定は Git の追加行数（空行を含む）。本文行を数えると空行の大量追加が漏れる
   added_count="$(git diff --numstat "$merge_base" HEAD 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')"
@@ -72,9 +72,9 @@ else
   # ステージした後に作業ツリーだけ HEAD に戻したファイルは、作業ツリーと HEAD の差には出ない
   # 名前は引用しない形で取る（core.quotePath で日本語の名前が引用符付きになると、秘密情報のルールに当たらない）
   tracked="$( { git -c core.quotePath=false diff --name-only HEAD 2>/dev/null; git -c core.quotePath=false diff --cached --name-only HEAD 2>/dev/null; } | awk 'NF && !seen[$0]++')"
-  untracked="$(git ls-files --others --exclude-standard 2>/dev/null)"
+  untracked="$(git -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null)"
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
-  # 追加行は、ステージ済み（index と HEAD の差）と未ステージ（作業ツリーと index の差）を合わせて取る
+  # 追加行は、ステージ済み（index と HEAD の差）と作業ツリー（作業ツリーと HEAD の差）を合わせて取る
   # （ステージした後に作業ツリーだけ HEAD に戻した変更も、Devin のコピーには index として入る）
   added_tracked="$( { git diff --cached HEAD 2>/dev/null; git diff HEAD 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
   added_untracked=""
@@ -93,7 +93,7 @@ $untracked
 EOF
   added_lines="$(printf '%s\n%s\n' "$added_tracked" "$added_untracked")"
   # 件数は、HEAD と比べた 2 つの差分（ステージ済みと作業ツリー）のファイルごとの多い方を足す（二重に数えない）
-  added_count="$(( $( { git diff --cached --numstat HEAD 2>/dev/null; git diff --numstat HEAD 2>/dev/null; } | awk '$1 ~ /^[0-9]+$/ { if ($1 > m[$3]) m[$3] = $1 } END { s = 0; for (k in m) s += m[k]; print s }') + untracked_count ))"
+  added_count="$(( $( { git diff --cached --numstat HEAD 2>/dev/null; git diff --numstat HEAD 2>/dev/null; } | awk -F'\t' '$1 ~ /^[0-9]+$/ { if ($1 > m[$3]) m[$3] = $1 } END { s = 0; for (k in m) s += m[k]; print s }') + untracked_count ))"
 fi
 
 file_count="$(printf '%s\n' "$files" | sed '/^$/d' | wc -l | tr -d ' ')"

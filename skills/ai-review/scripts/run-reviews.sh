@@ -949,7 +949,12 @@ devin_cfg_below() {
   local n args=()
   # 大文字小文字は問わない（macOS の標準のファイルシステムは区別しないので、.Devin/ や MCP.json も Devin に読まれうる）
   for n in $DEVIN_CFG_DIRS $DEVIN_CFG_FILES; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-iname "$n"); done
-  ( cd "$1" && find . -path ./.git -prune -o \( "${args[@]}" \) -print 2>/dev/null ) | sed -n '1s|^\./||p'
+  # 名前は NUL 区切りで読む（改行を含む名前でも、見つけたものを空にしない）。走査に失敗したら見つけたものとして扱う
+  local o rc
+  o="$( cd "$1" && find . -path ./.git -prune -o \( "${args[@]}" \) -print0 2>/dev/null | tr '\0\n' '\n?' | sed -n '1s|^\./||p' )"; rc=$?
+  [ $rc -ne 0 ] && [ -z "$o" ] && o="（作業コピーを走査できない項目）"
+  [ -n "$o" ] && printf '%s\n' "$o"
+  return 0
 }
 # 伏せ字に使う認証のファイルの引数（今のものと、devin auth status の前に取った写し）を NUL 区切りで出す。<name>
 devin_secret_args0() {
@@ -1003,6 +1008,12 @@ devin_attr_filter() {
     case "$c" in *filter=*) echo "$f"; return 0 ;; esac
   done < <("${devin_git[@]}" -C "$repo_top" ls-tree -r -z --name-only "$rev" 2>/dev/null)
   [ "$mode" = "local" ] || return 1
+  # index（ステージ済み）の .gitattributes も見る（Devin のコピーには index も写す）
+  while IFS= read -r -d '' f; do
+    case "/$f" in */.gitattributes) ;; *) continue ;; esac
+    c="$("${devin_git[@]}" -C "$repo_top" cat-file blob ":$f" 2>/dev/null)"
+    case "$c" in *filter=*) echo "$f"; return 0 ;; esac
+  done < <("${devin_git[@]}" -C "$repo_top" ls-files -c -z 2>/dev/null)
   while IFS= read -r -d '' f; do
     case "/$f" in */.gitattributes) ;; *) continue ;; esac
     { [ -f "$repo_top/$f" ] && [ ! -L "$repo_top/$f" ]; } || continue
@@ -1323,7 +1334,7 @@ for n in $names; do
   # データのディレクトリ（一時フォルダの data と本物の devin のデータ。リンクを解決した形も）を指す呼び出しと、
   # export のどこか（道具の出力を含む）に認証の値そのものがあることも跡にする（ファイル名を含まない grep などで読ませる経路）
   dreal="$(cd "$dd" 2>/dev/null && pwd -P)"
-  cr=0; "$py" -I "$gate_py" devin-models --export "$dd/$n.export.json" --creds-name data/devin/credentials.toml \
+  cr=0; "$py" -I "$gate_py" devin-models --export "$dd/$n.export.json" --creds-name data/devin/credentials.toml --creds-name creds-before.toml \
     --creds-name "$dd/data" --creds-name "${dreal:-$dd}/data" --creds-name "$devin_data_real/devin" \
     "${sfa[@]}" ${redact_opt[@]+"${redact_opt[@]}"} >/dev/null 2>&1 || cr=$?
   if [ $rr -ne 0 ] || [ $cr -ne 0 ]; then

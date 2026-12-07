@@ -746,5 +746,14 @@ r30="$T/r30"; mkdir -p "$r30/日本" && ( cd "$r30" && git init -q -b main && ec
 # escalation-check --local: ステージで消した HEAD の行を、作業ツリーで戻しても「追加」と数えない
 r31="$T/r31"; mkdir -p "$r31" && ( cd "$r31" && git init -q -b main && printf 'a\neval(x)\n' > a.js && G add . && G commit -qm init && printf 'a\n' > a.js && G add a.js && printf 'a\neval(x)\n' > a.js ) >/dev/null 2>&1
 ( cd "$r31" && bash "$ESC" --local 2>/dev/null ) | grep -q 'eval' && ng "--local の判定が、HEAD にもとからある行を追加と数えた: $( cd "$r31" && bash "$ESC" --local 2>/dev/null)" || ok "--local の判定は、HEAD にもとからある行を追加と数えない"
+echo "31. Devin（13 回目の指摘）"
+# escalation-check: 日本語の名前の未追跡の .env（--local）とコミット済みの .env（branch）も秘密情報にする
+r32="$T/r32"; mkdir -p "$r32/設定" && ( cd "$r32" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && printf 'K=1\n' > 設定/.env ) >/dev/null 2>&1
+( cd "$r32" && bash "$ESC" --local 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "設定/.env" in d["secret_paths"], d' 2>/dev/null && ok "--local の判定は、日本語の名前の未追跡の .env も秘密情報にする" || ng "未追跡の日本語の .env: $( cd "$r32" && bash "$ESC" --local 2>/dev/null)"
+( cd "$r32" && git checkout -qb feat && G add -f 設定/.env && G commit -qm env ) >/dev/null 2>&1
+( cd "$r32" && bash "$ESC" --base main 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "設定/.env" in d["secret_paths"], d' 2>/dev/null && ok "branch の判定は、日本語の名前のコミット済みの .env も秘密情報にする" || ng "branch の日本語の .env: $( cd "$r32" && bash "$ESC" --base main 2>/dev/null)"
+# escalation-check --local: 空白を含む別々のファイルの追加行を、同じファイルとしてまとめない
+r33="$T/r33"; mkdir -p "$r33/docs" && ( cd "$r33" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && seq 1 600 > "docs/User Guide.md" && seq 1 600 > "docs/User Manual.md" && G add docs ) >/dev/null 2>&1
+( cd "$r33" && bash "$ESC" --local 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert d["added"]>=1200, d' 2>/dev/null && ok "--local の追加行の件数は、空白を含むパスを別々のファイルとして数える" || ng "空白を含むパスの件数: $( cd "$r33" && bash "$ESC" --local 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
