@@ -822,28 +822,45 @@ devin_env() {
   printf '%s\0' PATH="$1/bin:$1/dvbin:$devin_path" HOME="$1/home" XDG_CONFIG_HOME="$1/cfg" XDG_DATA_HOME="$1/data" \
     TMPDIR="$1/tmp/" LANG=en_US.UTF-8 TERM=dumb GIT_PAGER=cat PAGER=cat
 }
-# ログインしているかを確かめる。<一時フォルダ> <記録>
-# 動く場所は一時フォルダの空の HOME（利用者の作業ツリーで動かすと、その場所のプロジェクトの設定を読みうる）
-devin_logged_in() {
-  [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
-  local o e=() a ap
-  while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$1")
-  # 背景で動かして wait で待つ（前景のコマンドの間は trap が後回しになり、中断の片づけが最大 60 秒遅れる）
+# 隔離した環境（devin_env・cwd は一時フォルダの空の HOME）で devin のサブコマンドを動かし、標準出力を <出力> に書く。
+# 終了コードは devin のもの（時間切れ・起動の失敗は 1）。<一時フォルダ> <記録> <出力> <上限の秒> <devin の引数...>
+# 利用者の作業ツリーで動かすと、その場所のプロジェクトの設定を読みうる
+devin_iso_run() {
+  local dir="$1" log="$2" of="$3" lim="$4" e=() a ap rc; shift 4
+  while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$dir")
+  # 背景で動かして wait で待つ（前景のコマンドの間は trap が後回しになり、中断の片づけが遅れる）
   # setsid したグループで動かし、devin_pgs に入れる（中断のときに後片づけが止める）
   "${devin_wrap[@]}" "$py" -I -c 'import subprocess, sys
 try:
-    r = subprocess.run(sys.argv[2:], cwd=sys.argv[1], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-    print(r.stdout)
+    r = subprocess.run(sys.argv[3:], cwd=sys.argv[1], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=float(sys.argv[2]))
+    sys.stdout.write(r.stdout)
     sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
 except Exception as e:
-    sys.stderr.write("devin auth status: %s\n" % e)' "$1/home" env -i "${e[@]}" "$1/dvbin/devin" auth status --process-model in-process > "$1/auth.out" 2>>"$2" &
-  local ap=$!
+    sys.stderr.write("devin: %s\n" % e)
+    sys.exit(1)' "$dir/home" "$lim" env -i "${e[@]}" "$dir/dvbin/devin" "$@" > "$of" 2>>"$log" &
+  ap=$!
   devin_pgs="$devin_pgs $ap"
-  wait "$ap"
+  wait "$ap"; rc=$?
   reap_devin_pg "$ap"
+  return $rc
+}
+# ログインしているかを確かめる。<一時フォルダ> <記録>
+devin_logged_in() {
+  [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
+  local o
+  devin_iso_run "$1" "$2" "$1/auth.out" 60 auth status --process-model in-process
   o="$(cat "$1/auth.out" 2>/dev/null)"
   case "$o" in "Logged in"*) return 0 ;; esac
   return 1
+}
+# プラグインが入っていないことを確かめる（組織が配る必須のプラグインは、設定で読み込みを切っても読み込まれ、
+# そのフックはプロンプト全文を受け取ってコマンドを動かせる。モデルの exec の拒否では止まらない）。
+# 本番と同じ隔離した環境で一覧を取り、ちょうど「No plugins installed.」で終了コード 0 のときだけ通す。<一時フォルダ> <記録>
+devin_no_plugins() {
+  [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
+  devin_iso_run "$1" "$2" "$1/plugins.out" 30 plugins list || return 1
+  [ "$(cat "$1/plugins.out" 2>/dev/null)" = "No plugins installed." ]
 }
 # Devin のコピーを作る git。呼び出し元の環境（GIT_DIR・GIT_CONFIG_COUNT/KEY/VALUE・GIT_CONFIG_PARAMETERS など）を
 # env -i で渡さない（GIT_CONFIG_COUNT で core.worktree を足されると、コピーの外に書き出しうる）。グローバル・システムの
@@ -1127,6 +1144,8 @@ prep_devin() {
         why="Devin の一時フォルダが git の作業ツリーの中にある（$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)）"
       elif ! devin_logged_in "$d" "$log"; then
         why="Devin にログインしていない（devin auth login）"
+      elif ! devin_no_plugins "$d" "$log"; then
+        why="Devin にプラグインが入っている、または一覧を取れない（devin plugins list。組織が配るプラグインのフックは止められない）"
       elif ! devin_make_copy "$d" "$name" "$log" || [ -z "$devin_ws" ]; then
         why="Devin 用の作業コピーを作れない"
       else

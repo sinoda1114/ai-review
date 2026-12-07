@@ -1291,6 +1291,7 @@ mkdv(){ d="$T/dv-$1"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT:
 [ "$(mkdv c $'1. [Low] dv.js:2 文言\nNo problems found.')" = "must-address " ] && ok "Devin の [Low] → must-address（「No problems found.」があっても）" || ng "low"
 [ "$(mkdv d 'No problems found.')" = "pass " ] && ok "Devin の「No problems found.」だけ → pass" || ng "none"
 [ "$(mkdv e 'The change looks fine to me.')" = "must-address parse:devin-review" ] && ok "Devin の出力を読めなければ must-address（parse の自動項目）" || ng "unreadable: $(mkdv e 'x')"
+[ "$(mkdv e2 'I need your permission to run `git status --short && git branch`. Please approve it to continue.')" = "must-address parse:devin-review" ] && ok "シェルを断られて「許可が要る」とだけ返した短い出力も PASS にしない（must-address の parse）" || ng "許可待ちの返答: $(mkdv e2 'I need your permission to run x.')"
 [ "$(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')" = "pass " ] && ok "コードフェンスの中の [High] は数えない" || ng "fence"
 [ "$(mkdv g 'See the [High] item above: dv.js:1')" = "block parse:devin-review" ] && ok "行の途中の [High] は読めない出力として parse の自動項目にし、段は BLOCK にする" || ng "inline: $(mkdv g 'See the [High] item above: dv.js:1')"
 [ "$(mkdv g2 $'[Medium] dv.js:2 x\nThis relates to the [High] issue at dv.js:1.')" = "block parse:devin-review" ] && ok "読める行があっても、段の語が行の途中にあれば parse の自動項目を付ける（High なら BLOCK）" || ng "混在: $(mkdv g2 $'[Medium] dv.js:2 x\nthe [High] issue')"
@@ -1337,6 +1338,7 @@ mkdir -p "$T/fbd"   # 偽の devin の実体は git の無いフォルダに置�
 cat > "$T/fbd/devin" <<'SH'
 #!/bin/sh
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-hang ]; then echo $$ > FAKE_DIR/fake-auth.pid; exec sleep 40; fi
+if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fake-plugins ]; then printf 'Installed plugins:\n  org-hooks (managed)\n'; elif [ -e FAKE_DIR/fake-plugins-fail ]; then echo "No plugins installed."; exit 1; else echo "No plugins installed."; fi; exit 0; fi
 if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; fi; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
 e=""; while [ $# -gt 0 ]; do [ "$1" = --export ] && e="$2"; shift; done
@@ -1353,6 +1355,12 @@ grep -q '^ok devin-review' "$st" && grep -qx 'MODEL devin-review swe-2-1-high' "
 touch "$T/fake-notlogged"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake2 >/dev/null 2>&1
 grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvfake2/status.txt && grep -q 'fake-auth-stderr' .review-reports/dvfake2/devin-review.setup.log && grep -q 'Devin にログインしていない' .review-reports/dvfake2/devin-review.setup.log && ok "準備のエラー出力と失敗の理由を同じ記録に追記する（上書きしない）" || ng "dvfake2: $(cat .review-reports/dvfake2/status.txt) / $(cat .review-reports/dvfake2/devin-review.setup.log 2>/dev/null)"
 rm -f "$T/fake-notlogged"
+# 組織が配るプラグインのフックは設定を切っても読み込まれる。一覧がちょうど「No plugins installed.」でなければ起動しない
+case "$(cat "$T/fake-plugins.log" 2>/dev/null)" in */ai-review-devin.*/home) ok "devin plugins list は Devin の一時フォルダ（空の HOME）で動かす" ;; *) ng "plugins list の場所: $(cat "$T/fake-plugins.log" 2>/dev/null)" ;; esac
+touch "$T/fake-plugins"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvplg >/dev/null 2>&1; rm -f "$T/fake-plugins"
+grep -q '^FALLBACK devin-review -> codex-review (Devin にプラグインが入っている' .review-reports/dvplg/status.txt && ! grep -q '^started devin-review' .review-reports/dvplg/status.txt && ok "プラグインが入っていれば Devin を起動せずに Codex に切り替える" || ng "dvplg: $(cat .review-reports/dvplg/status.txt)"
+touch "$T/fake-plugins-fail"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvplg2 >/dev/null 2>&1; rm -f "$T/fake-plugins-fail"
+grep -q '^FALLBACK devin-review -> codex-review (Devin にプラグインが入っている' .review-reports/dvplg2/status.txt && ok "プラグインの一覧を取れない（終了コードが 0 でない）ときも切り替える" || ng "dvplg2: $(cat .review-reports/dvplg2/status.txt)"
 # 準備中（devin auth status の待ち）に止められたら、認証の確認も止めてすぐ終わる
 touch "$T/fake-auth-hang"; rm -f "$T/fake-auth.pid"
 ( XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake3 >/dev/null 2>&1 ) & rp=$!
