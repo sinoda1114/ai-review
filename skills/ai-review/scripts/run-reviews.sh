@@ -148,7 +148,7 @@ else clear_names="own-review devin-review codex-review own-security own-review-f
         "$out/status-security.txt"; fi
 for n in $clear_names; do
   for x in md err cmd prompt.md last used-o missing.txt attempt1.md partial.md retry-partial.md dry-once log \
-           export.json config.json failed.md failed.err failed.export.json; do
+           export.json config.json setup.log failed.md failed.err failed.export.json; do
     rm -f "$out/$n.$x"
   done
 done
@@ -235,12 +235,46 @@ cleanup_wt() {
   git worktree remove --force "$wt" >/dev/null 2>&1 || { rm -rf "$wt"; git worktree prune >/dev/null 2>&1; }
   wt=""
 }
+kill_rev() {  # <signal> <pid> <name>。Devin はプロセスグループごと
+  case "$3" in devin-*) kill -s "$1" -- "-$2" 2>/dev/null ;; esac
+  kill -s "$1" "$2" 2>/dev/null
+}
+alive_rev() {  # <pid> <name>
+  case "$2" in devin-*) kill -0 -- "-$1" 2>/dev/null && return 0 ;; esac
+  kill -0 "$1" 2>/dev/null
+}
 on_signal() {
   # 止められたら、再試行中のものも含めてレビュアーを止めてから片付ける。
   # 止めないと、worktree が消えた後もレビュアーが動き続けてトークンを使う。
-  for p in ${pids:-} ${retry_pid:-}; do kill "$p" 2>/dev/null; done
-  for p in ${devin_pgs:-}; do kill -TERM -- "-$p" 2>/dev/null; done   # Devin は子のシェルごと止める
-  cleanup_all; exit "$1"
+  # SIGTERM を送り、2 秒待っても残っていれば SIGKILL を送る（Devin はプロセスグループごと）
+  local rc="$1" ps=() p n i k
+  trap '' INT TERM
+  for p in ${pids:-}; do ps+=("$p"); done
+  i=0
+  for n in ${names:-}; do
+    p="${ps[$i]:-}"; i=$((i + 1))
+    [ -n "$p" ] && alive_rev "$p" "$n" || continue
+    kill_rev TERM "$p" "$n"; echo "TERM $n pid=$p (中断)" >> "$status"
+  done
+  [ -n "${retry_pid:-}" ] && kill -TERM "$retry_pid" 2>/dev/null
+  for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    i=0; p=""
+    for n in ${names:-}; do
+      if alive_rev "${ps[$i]:-0}" "$n"; then p=1; break; fi
+      i=$((i + 1))
+    done
+    [ -n "${retry_pid:-}" ] && kill -0 "$retry_pid" 2>/dev/null && p=1
+    [ -n "$p" ] || break
+    sleep 0.1
+  done
+  i=0
+  for n in ${names:-}; do
+    p="${ps[$i]:-}"; i=$((i + 1))
+    [ -n "$p" ] && alive_rev "$p" "$n" || continue
+    kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (中断。SIGTERM から 2 秒たっても残っていた)" >> "$status"
+  done
+  [ -n "${retry_pid:-}" ] && kill -KILL "$retry_pid" 2>/dev/null
+  cleanup_all; exit "$rc"
 }
 # Devin の一時フォルダ（HOME・設定・認証へのリンク・TMPDIR。レビュアーごと）と、Devin 専用の使い捨てのコピー（--shared の clone）。
 # パスは配列で持つ（TMPDIR に空白があっても分割しない）。名前の形を確かめてから消す
@@ -251,11 +285,12 @@ cleanup_devin() {
   for d in ${devin_pgs:-}; do kill -KILL -- "-$d" 2>/dev/null; done
   devin_pgs=""
   # Devin のコピーは --shared の clone（worktree ではない）なので、フォルダを消すだけでよい
+  # 作業コピーは起動の前に読み取り専用にしてあるので、書き込みを戻してから消す
   for d in ${devin_wts[@]+"${devin_wts[@]}"}; do
-    case "$d" in */ai-review-devin.*/ai-review-copy.*) rm -rf "$d" ;; esac
+    case "$d" in */ai-review-devin.*/ai-review-copy.*) chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" ;; esac
   done
   devin_wts=()
-  for d in ${devin_dirs[@]+"${devin_dirs[@]}"}; do case "$d" in */ai-review-devin.*) rm -rf "$d" ;; esac; done
+  for d in ${devin_dirs[@]+"${devin_dirs[@]}"}; do case "$d" in */ai-review-devin.*) chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" ;; esac; done
   devin_dirs=()
 }
 cleanup_all() { cleanup_wt; cleanup_devin; }
@@ -504,6 +539,10 @@ dry_write() {
     # テスト用: 指定したファイルの 1 行目（AI_REVIEW_DRY_CAT="a.txt b.txt"）
     local c
     for c in ${AI_REVIEW_DRY_CAT:-}; do echo "cat:$c: $(head -1 "$c" 2>/dev/null)"; done
+    # テスト用: 指定したファイルの index の中身の 1 行目（AI_REVIEW_DRY_INDEX="a.txt"）
+    for c in ${AI_REVIEW_DRY_INDEX:-}; do echo "index:$c: $(git show ":$c" 2>/dev/null | head -1)"; done
+    # Devin の作業コピーに書き込めるか（読み取り専用で渡すことの確認。ほかのレビュアーの木には書かない）
+    case "$name" in devin-*) echo "ws_writable: $( ( : > .ai-review-wtest ) 2>/dev/null && { rm -f .ai-review-wtest; echo yes; } || echo no)" ;; esac
     # 隔離環境のシンボリックリンクから、出力先（またはその祖先）へ届くものの数
     local n=0 l t scan="$wt"
     case "$name" in devin-*) scan="$(git rev-parse --show-toplevel 2>/dev/null)" ;; esac
@@ -539,8 +578,9 @@ dry_write() {
         ;;
       devin-*)
         # XDG_DATA_HOME（一時フォルダ）の中身と、認証のファイルへのリンクの先
-        local a x=""
-        for a in "$@"; do case "$a" in XDG_DATA_HOME=*) x="${a#XDG_DATA_HOME=}" ;; esac; done
+        local a x="" xc=""
+        for a in "$@"; do case "$a" in XDG_DATA_HOME=*) x="${a#XDG_DATA_HOME=}" ;; XDG_CONFIG_HOME=*) xc="${a#XDG_CONFIG_HOME=}" ;; esac; done
+        echo "cfg_org: $("$py" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["devin"]["org_id"])' "$xc/devin/config.json" 2>/dev/null)"
         echo "creds_link: $(readlink "$x/devin/credentials.toml" 2>/dev/null)"
         echo "data_entries: $( [ -n "$x" ] && cd "$x" 2>/dev/null && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\./||' | sort | tr '\n' ' ' | sed 's/ $//')"
         echo; printf '%s\n' "${AI_REVIEW_DRY_DEVIN:-No problems found.}"
@@ -647,7 +687,7 @@ for d in "$tmp_root"/ai-review-devin.*; do
   opid="${d##*/ai-review-devin.}"; opid="${opid%%.*}"
   case "$opid" in ''|*[!0-9]*) continue ;; esac
   { kill -0 "$opid" 2>/dev/null || ps -p "$opid" >/dev/null 2>&1; } && continue
-  rm -rf "$d"; reclaimed_devin=1
+  chmod -R u+w "$d" 2>/dev/null; rm -rf "$d"; reclaimed_devin=1
 done
 [ -z "${reclaimed_devin:-}" ] || git worktree prune >/dev/null 2>&1
 # 止められたら、起動したレビュアーを止めて一時の worktree・フォルダを片付ける（--local でも Devin の一時フォルダがある）
@@ -731,13 +771,15 @@ devin_prompt() {
 # Devin の設定をレビュアーごとに作る（中身は gate.py devin-cfg。本物の設定からは組織の ID だけを写し、
 # // と /* */ のコメントを許す）。他のツールの指示ファイルを読ませず、編集・書き込み・Web・MCP を拒み、
 # シェルはサンドボックスで通信を止める（存在しないドメインだけを許す）。出力先も読ませない
-# （シェルには効く。Devin 自身の読み取りの道具は Read(...) の拒否を無視するので、そこは限界として残る）
+# （シェルには効く。Devin 自身の読み取りの道具は Read(...) の拒否を無視するので、そこは限界として残る）。
+# 出力先に残す控え（--record）は組織の ID を伏せる。<設定> <model> <控え> <記録>
 devin_make_cfg() {
   local dry=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && dry=(--dry)
-  "$py" -I "$gate_py" devin-cfg --src "$devin_real_cfg" --dst "$1" --out "$out" --model "$2" ${dry[@]+"${dry[@]}"} 2>/dev/null
+  "$py" -I "$gate_py" devin-cfg --src "$devin_real_cfg" --dst "$1" --out "$out" --model "$2" --record "$3" ${dry[@]+"${dry[@]}"} 2>>"$4"
 }
 # XDG_DATA_HOME はレビュアーごとの一時フォルダにし、本物の認証のファイルへのリンクだけを置く
-# （ほかのデータを見せない。リンクなので、更新されたトークンは本物に書かれる）
+# （ほかのデータを見せない。リンクなので、更新されたトークンは本物に書かれる。Devin は認証にこのファイルを
+# 読むので、読ませないことはできない。限界は DESIGN-v3.md の 2026-12-07 の追記）
 devin_link_creds() {
   local real="$devin_data_real/devin/credentials.toml"
   mkdir -p "$1/data/devin" || return 1
@@ -750,63 +792,81 @@ devin_env() {
   printf '%s\0' PATH="$devin_path" HOME="$1/home" XDG_CONFIG_HOME="$1/cfg" XDG_DATA_HOME="$1/data" \
     TMPDIR="$1/tmp/" LANG=en_US.UTF-8 TERM=dumb
 }
+# ログインしているかを確かめる。<一時フォルダ> <記録>
+# 動く場所は一時フォルダの空の HOME（利用者の作業ツリーで動かすと、その場所のプロジェクトの設定を読みうる）
 devin_logged_in() {
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
   local o e=() a
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$1")
   o="$("$py" -I -c 'import subprocess, sys
 try:
-    r = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(sys.argv[2:], cwd=sys.argv[1], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     print(r.stdout)
-except Exception:
-    pass' env -i "${e[@]}" "$devin_bin" auth status --process-model in-process 2>/dev/null)"
+    sys.stderr.write(r.stderr)
+except Exception as e:
+    sys.stderr.write("devin auth status: %s\n" % e)' "$1/home" env -i "${e[@]}" "$devin_bin" auth status --process-model in-process 2>>"$2")"
   case "$o" in "Logged in"*) return 0 ;; esac
   return 1
 }
-# Devin 専用の使い捨てのコピー（--shared の clone）を作り、そのパスを devin_ws に置く。<一時フォルダ> <name>
+# Devin のコピーを作る git。呼び出し元の環境（GIT_DIR・GIT_CONFIG_COUNT/KEY/VALUE・GIT_CONFIG_PARAMETERS など）を
+# env -i で渡さない（GIT_CONFIG_COUNT で core.worktree を足されると、コピーの外に書き出しうる）。グローバル・システムの
+# 設定（filter・fsmonitor・includeIf・属性のファイル・テンプレート）も読ませず、フックと fsmonitor を止める
+devin_git=(env -i PATH="$PATH" HOME="$HOME" LANG=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+           git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
+# レビューする SHA（branch モードは reviewed_sha、--local は準備の時点の HEAD）。コピーの中では SHA だけを使う
+devin_rev=""
+devin_head() {
+  [ -n "$devin_rev" ] || devin_rev="${reviewed_sha:-$("${devin_git[@]}" -C "$repo_top" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)}"
+  printf '%s' "$devin_rev"
+}
+# Devin 専用の使い捨てのコピー（--shared の clone）を作り、そのパスを devin_ws に置く。<一時フォルダ> <name> <記録>
 # （$(...) の中で呼ばない。devin_wts への登録が親に残らず、後片づけで消せなくなる）
-# フック・filter・fsmonitor を効かせずにチェックアウトする。ignore 済みの項目のリンクは置かない。
-# --local は HEAD のコピーに、未コミットの状態（ステージ済み・未ステージは --binary の差分、未追跡はファイルの写し）を写す
+# ignore 済みの項目のリンクは置かない。--local は HEAD のコピーに、未コミットの状態を写す
+# （ステージ済みは index と作業ツリーに、未ステージは作業ツリーに、--binary の差分で。未追跡はファイルの写し）
 devin_make_copy() {
-  local d="$1" ws="$1/ai-review-copy.$$.$2" f rev full bsha gx
+  local d="$1" ws="$1/ai-review-copy.$$.$2" log="$3" f rev full bsha top_p out_rel=""
   devin_ws=""
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "$(dry_fail_mode "$2")" = "copyfail" ] && return 1
-  rev="${reviewed_sha:-$(git -C "$repo_top" rev-parse HEAD 2>/dev/null)}"
+  rev="$(devin_head)"
   [ -n "$rev" ] || return 1
   # worktree ではなく --shared の clone にする。worktree は元の .git/config（リポジトリに書いた filter、git-crypt など）を
   # 読み、Devin のシェルの git の書き込み（refs・index・config）も元の .git に届く。clone は元の設定を写さず、
-  # オブジェクトだけを alternates で借りる。グローバル・システムの設定（filter・fsmonitor・includeIf・テンプレート）も読ませず、
-  # フックと fsmonitor を止めてチェックアウトする
-  gx=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false
-      -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
-  "${gx[@]}" clone -q --shared --no-checkout "$repo_top" "$ws" >/dev/null 2>&1 || return 1
+  # オブジェクトだけを alternates で借りる
+  "${devin_git[@]}" clone -q --shared --no-checkout "$repo_top" "$ws" >/dev/null 2>>"$log" || return 1
   devin_wts+=("$ws")
-  "${gx[@]}" -C "$ws" remote remove origin >/dev/null 2>&1 || return 1   # 元のリポジトリを指す remote は残さない
-  # 比較元の参照（origin/main など）を、元のリポジトリと同じ SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動く）
+  "${devin_git[@]}" -C "$ws" remote remove origin >/dev/null 2>>"$log" || return 1   # 元のリポジトリを指す remote は残さない
+  # 比較元の参照（origin/main など）を、元のリポジトリで解決した完全な SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動く）
   if [ "$mode" != "local" ] && [ -n "$base" ]; then
-    full="$(git -C "$repo_top" rev-parse --symbolic-full-name "$base" 2>/dev/null)"
-    bsha="$(git -C "$repo_top" rev-parse -q --verify "$base^{commit}" 2>/dev/null)"
+    full="$("${devin_git[@]}" -C "$repo_top" rev-parse --symbolic-full-name "$base" 2>>"$log")"
+    bsha="$("${devin_git[@]}" -C "$repo_top" rev-parse -q --verify "$base^{commit}" 2>>"$log")"
     [ -n "$bsha" ] || return 1
-    case "$full" in refs/*) "${gx[@]}" -C "$ws" update-ref "$full" "$bsha" >/dev/null 2>&1 || return 1 ;; esac
+    case "$full" in refs/*) "${devin_git[@]}" -C "$ws" update-ref "$full" "$bsha" >/dev/null 2>>"$log" || return 1 ;; esac
   fi
-  "${gx[@]}" -C "$ws" checkout -q --detach "$rev" >/dev/null 2>&1 || return 1
+  "${devin_git[@]}" -C "$ws" checkout -q --detach "$rev" >/dev/null 2>>"$log" || return 1
   if [ "$mode" = "local" ]; then
-    git -C "$repo_top" -c core.quotePath=false diff --binary --no-ext-diff --no-textconv HEAD > "$d/local.patch" 2>/dev/null || return 1
-    if [ -s "$d/local.patch" ]; then
-      "${gx[@]}" -C "$ws" apply --whitespace=nowarn "$d/local.patch" >/dev/null 2>&1 || return 1
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --cached --binary --no-ext-diff --no-textconv "$rev" > "$d/staged.patch" 2>>"$log" || return 1
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --binary --no-ext-diff --no-textconv > "$d/worktree.patch" 2>>"$log" || return 1
+    if [ -s "$d/staged.patch" ]; then
+      "${devin_git[@]}" -C "$ws" apply --index --whitespace=nowarn "$d/staged.patch" >/dev/null 2>>"$log" || return 1
     fi
-    # 未追跡（ignore されていないもの）を写す。リンク・出力置き場は写さない
+    if [ -s "$d/worktree.patch" ]; then
+      "${devin_git[@]}" -C "$ws" apply --whitespace=nowarn "$d/worktree.patch" >/dev/null 2>>"$log" || return 1
+    fi
+    # 未追跡（ignore されていないもの）を写す。リンク・出力置き場（.review-reports と、解決した --out）は写さない
+    top_p="$(cd "$repo_top" && pwd -P)"
+    case "$out/" in "$top_p"/*) out_rel="${out#"$top_p"/}" ;; esac
     while IFS= read -r -d '' f; do
       case "/$f/" in */.review-reports/*) continue ;; esac
+      if [ -n "$out_rel" ]; then case "$f/" in "$out_rel"/*) continue ;; esac; fi
       [ -L "$repo_top/$f" ] && continue
       [ -f "$repo_top/$f" ] || continue
       mkdir -p "$ws/$(dirname "$f")" && cp -p "$repo_top/$f" "$ws/$f" || return 1
-    done < <(git -C "$repo_top" ls-files -o --exclude-standard -z 2>/dev/null)
+    done < <("${devin_git[@]}" -C "$repo_top" ls-files -o --exclude-standard -z 2>>"$log")
   fi
   devin_ws="$ws"
 }
 # Devin はプロジェクトの設定・フックをリポジトリの直下まで遡って読む。読ませない方法（フラグ）が CLI に無いので、
-# 動く場所から / までのどこかに設定のディレクトリがあれば起動しない。<動く場所> <作業コピーの直下>
+# 動く場所から / までのどこかに設定のディレクトリがあれば起動しない（壊れたリンクも数える）。<動く場所> <作業コピーの直下>
 devin_cfg_near() {
   local d="$1" top="$2" n where="レビュー対象"
   while :; do
@@ -819,8 +879,41 @@ devin_cfg_near() {
   done
   return 1
 }
+# 作業コピーの中（動く場所より下も含む。.git は除く）の、設定のディレクトリの名前の項目（リンクも数える）を 1 つ出す。<作業コピー>
+devin_cfg_below() {
+  local n args=()
+  for n in $DEVIN_CFG_DIRS; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-name "$n"); done
+  ( cd "$1" && find . -path ./.git -prune -o \( "${args[@]}" \) -print 2>/dev/null ) | sed -n '1s|^\./||p'
+}
+# レビューする木の .gitattributes に filter= があれば、そのパスを出す（LFS・git-crypt などはコピーにポインタや暗号文しか入らない）。
+# --local は作業ツリーの .gitattributes も見る。名前は -z で読む（core.quotePath で日本語の名前が引用符付きになるのを避ける）
+devin_attr_filter() {
+  local rev f c
+  rev="$(devin_head)"
+  while IFS= read -r -d '' f; do
+    case "/$f" in */.gitattributes) ;; *) continue ;; esac
+    c="$("${devin_git[@]}" -C "$repo_top" cat-file blob "$rev:$f" 2>/dev/null)"
+    case "$c" in *filter=*) echo "$f"; return 0 ;; esac
+  done < <("${devin_git[@]}" -C "$repo_top" ls-tree -r -z --name-only "$rev" 2>/dev/null)
+  [ "$mode" = "local" ] || return 1
+  while IFS= read -r -d '' f; do
+    case "/$f" in */.gitattributes) ;; *) continue ;; esac
+    { [ -f "$repo_top/$f" ] && [ ! -L "$repo_top/$f" ]; } || continue
+    c="$(cat "$repo_top/$f" 2>/dev/null)"
+    case "$c" in *filter=*) echo "$f"; return 0 ;; esac
+  done < <("${devin_git[@]}" -C "$repo_top" ls-files -co --exclude-standard -z 2>/dev/null)
+  return 1
+}
+# レビューする木（--local は index も）に submodule（gitlink）があるか。grep -q で途中で読むのをやめると、
+# pipefail の下では書き手の SIGPIPE で偽になるので、awk で最後まで読む
+devin_has_gitlink() {
+  "${devin_git[@]}" -C "$repo_top" ls-tree -r "$(devin_head)" 2>/dev/null | awk '$1 == "160000" { f = 1 } END { exit !f }' && return 0
+  [ "$mode" = "local" ] || return 1
+  "${devin_git[@]}" -C "$repo_top" ls-files -s 2>/dev/null | awk '$1 == "160000" { f = 1 } END { exit !f }'
+}
 # 起動前に分かる「使えない理由」を出す（使えれば何も出さない）。<name>
 devin_unavailable() {
+  local f
   [ $use_devin -eq 1 ] || { echo "--no-devin"; return; }
   if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ]; then
     case "$(dry_fail_mode "$1")" in
@@ -832,40 +925,56 @@ devin_unavailable() {
   [ "$mode" = "local" ] || [ -n "$base" ] || { echo "比較元が見つからない"; return; }
   # 隔離しない（submodule などで元の作業ツリーで動く）ときは、Devin のシェルを利用者の木に近づけない
   [ "$mode" = "local" ] || [ -n "$wt" ] || { echo "隔離した worktree が無い（元の作業ツリーでは Devin を動かさない）"; return; }
+  [ -n "$(devin_head)" ] || { echo "レビューする SHA を決められない"; return; }
   # submodule の中身は Devin のコピーに入らない（見えないものをレビュー済みにしない）
-  if [ "$mode" != "local" ] && git -C "$repo_top" ls-tree -r "$reviewed_sha" 2>/dev/null | grep -q '^160000 '; then
+  if devin_has_gitlink; then
     echo "レビューする木に submodule（gitlink）がある（中身が Devin のコピーに入らない）"; return
+  fi
+  if f="$(devin_attr_filter)"; then
+    echo "レビューする木の .gitattributes に filter= がある（${f}。Devin のコピーにはポインタや暗号文しか入らない）"; return
   fi
   return 0
 }
-# Devin の代わりに Codex を起動する。<devin の名前> <理由>
-devin_fallback() {
+# 切り替えの行を status に書く（理由の制御文字は外す）。<devin の名前> <理由>
+devin_fallback_line() {
+  local fb why
+  case "$1" in devin-deep) fb=codex-astra ;; *) fb=codex-review ;; esac
+  why="$(printf '%s' "$2" | tr -d '\000-\037\177')"
+  echo "FALLBACK $1 -> $fb ($why)" >> "$status"
+}
+# Devin の代わりに Codex を起動する。起動できなければ fb_fail を立てる（この run は終了コード 1）。<devin の名前>
+fb_fail=0
+devin_fallback_start() {
   local fb model
   case "$1" in devin-deep) fb=codex-astra; model="$CODEX_DEEP_MODEL" ;; *) fb=codex-review; model="$CODEX_MODEL" ;; esac
-  echo "FALLBACK $1 -> $fb ($2)" >> "$status"
   start_codex "$fb" "$model"
+  case " $names " in *" $fb "*) ;; *) fb_fail=1 ;; esac
 }
-# Devin を起動する。<name> <model>。起動できなければ Codex に切り替える
-start_devin() {
-  local name="$1" model="$2" why d="" ws="" dcwd="" c e=() a rel
+# Devin を起動する前の準備（設定・認証・作業コピー・検査）。ほかのレビュアーを起動する前に済ませる
+# （準備には数十秒かかることがあり、その間は起動済みのレビュアーの上限の時間を測れないため）。
+# 使えなければ FALLBACK の行を書き、起動のときに Codex を起動する。<name> <model>
+prep_devin() {
+  local name="$1" model="$2" v why d="" ws="" dcwd="" c rel log="$out/$1.setup.log"
+  v="$(vn "$name")"
   # 外部モデルを止めたときは、Codex への切り替えもしない（UNAVAILABLE = gate が未取得の項目にする）
-  if [ -n "$codex_off" ]; then echo "UNAVAILABLE $name (devin disabled: $codex_off)" >> "$status"; return; fi
-  if [ $use_codex -ne 1 ]; then echo "UNAVAILABLE $name (devin disabled: --no-codex)" >> "$status"; return; fi
+  if [ -n "$codex_off" ]; then echo "UNAVAILABLE $name (devin disabled: $codex_off)" >> "$status"; eval "dvst_$v=skip"; return; fi
+  if [ $use_codex -ne 1 ]; then echo "UNAVAILABLE $name (devin disabled: --no-codex)" >> "$status"; eval "dvst_$v=skip"; return; fi
+  : > "$log"
   why="$(devin_unavailable "$name")"
   if [ -z "$why" ]; then
-    d="$(mktemp -d "$tmp_root/ai-review-devin.$$.XXXXXX" 2>/dev/null)" || d=""
+    d="$(mktemp -d "$tmp_root/ai-review-devin.$$.XXXXXX" 2>>"$log")" || d=""
     if [ -z "$d" ]; then
       why="一時フォルダを作れない"
     else
       devin_dirs+=("$d")
       mkdir -p "$d/home" "$d/cfg/devin" "$d/tmp"
-      if ! devin_make_cfg "$d/cfg/devin/config.json" "$model"; then
+      if ! devin_make_cfg "$d/cfg/devin/config.json" "$model" "$d/config.record.json" "$log"; then
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
       elif ! devin_link_creds "$d"; then
         why="Devin にログインしていない（認証のファイル ${devin_data_real}/devin/credentials.toml が無い）"
-      elif ! devin_logged_in "$d"; then
+      elif ! devin_logged_in "$d" "$log"; then
         why="Devin にログインしていない（devin auth login）"
-      elif ! devin_make_copy "$d" "$name" || [ -z "$devin_ws" ]; then
+      elif ! devin_make_copy "$d" "$name" "$log" || [ -z "$devin_ws" ]; then
         why="Devin 用の作業コピーを作れない"
       else
         ws="$devin_ws"
@@ -873,32 +982,57 @@ start_devin() {
         dcwd="$ws/$rel"; [ -d "$dcwd" ] || dcwd="$ws"
         if c="$(devin_cfg_near "$(cd "$dcwd" && pwd -P)" "$(cd "$ws" && pwd -P)")"; then
           why="$c"
+        elif c="$(devin_cfg_below "$ws")" && [ -n "$c" ]; then
+          why="レビュー対象に ${c} がある"
         elif git -C "$(dirname "$ws")" rev-parse --show-toplevel >/dev/null 2>&1; then
           why="Devin の作業コピーが別の git の作業ツリーの中にある（$(git -C "$(dirname "$ws")" rev-parse --show-toplevel 2>/dev/null)）"
         else
           case "$out/" in "$(cd "$ws" && pwd -P)/"*) why="出力先が Devin の作業コピーの中にある" ;; esac
         fi
       fi
-      [ -z "$why" ] && cp "$d/cfg/devin/config.json" "$out/$name.config.json" 2>/dev/null   # 実際に使った設定の控え
     fi
   fi
-  if [ -n "$why" ]; then devin_fallback "$name" "$why"; return; fi
-  devin_prompt > "$out/$name.prompt.md"
+  if [ -n "$why" ]; then
+    echo "理由: $why" >> "$log"   # エラー出力の後ろに追記する（上書きしない）
+    devin_fallback_line "$name" "$why"; eval "dvst_$v=fallback"; return
+  fi
+  rm -f "$log"
+  cp "$d/config.record.json" "$out/$name.config.json" 2>/dev/null   # 実際に使った設定の控え（組織の ID は伏せる）
+  devin_prompt > "$d/$name.prompt.md"
+  cp "$d/$name.prompt.md" "$out/$name.prompt.md" 2>/dev/null       # 実際に渡した指示の控え
+  eval "dvst_$v=ready"; eval "dvd_$v=\$d"; eval "dvc_$v=\$dcwd"; eval "dvws_$v=\$ws"
+}
+# 準備した Devin を起動する（使えなければ Codex を起動する）。<name> <model>
+# 作業コピーは起動の直前に読み取り専用にする（指示の差し込みで .devin/ などを途中で作らせない。git show などの読み取りは動く）。
+# export（会話の記録。作業コピーの外のファイルを読んだ道具の出力も入りうる）と指示のファイルは一時フォルダに置き、出力先には書かない
+launch_devin() {
+  local name="$1" model="$2" v st d dcwd ws e=() a
+  v="$(vn "$name")"
+  eval "st=\${dvst_$v:-}"
+  case "$st" in
+    skip|'') return ;;
+    fallback) devin_fallback_start "$name"; return ;;
+  esac
+  eval "d=\$dvd_$v; dcwd=\$dvc_$v; ws=\$dvws_$v"
+  chmod -R a-w "$ws" 2>/dev/null
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$d")
   bg_cwd="$dcwd"
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
   # 渡ると、env -i の隔離が効かない
   run_bg "$name" "${devin_wrap[@]}" env -i "${e[@]}" "$devin_bin" --model "$model" --process-model in-process --sandbox --permission-mode autonomous \
-      --respect-workspace-trust false --export "$out/$name.export.json" --prompt-file "$out/$name.prompt.md" -p
+      --respect-workspace-trust false --export "$d/$name.export.json" --prompt-file "$d/$name.prompt.md" -p
   bg_cwd=""
 }
-# 終わった Devin の結果を使えない理由を出す（使えれば何も出さない）。<name>
+# 終わった Devin の結果を使えない理由を出す（使えれば何も出さない）。モデルの確認の結果は status に残す
+# （export そのものは出力先に写さない）。$(...) の中で呼ぶので、status への追記はここで行う。<name>
 devin_check() {
-  local n="$1" m want
+  local n="$1" m want d
   if is_timed_out "$n"; then echo "タイムアウト（$(limit_of "$n") 秒）"; return; fi
   if is_failed "$n"; then echo "非ゼロ終了。$n.failed.err 参照"; return; fi
   grep -q '[^[:space:]]' "$out/$n.md" 2>/dev/null || { echo "空の出力"; return; }
-  m="$("$py" -I "$gate_py" devin-models --export "$out/$n.export.json" 2>/dev/null)" || { echo "export（$n.export.json）を読めない"; return; }
+  eval "d=\${dvd_$(vn "$n"):-}"
+  m="$("$py" -I "$gate_py" devin-models --export "$d/$n.export.json" 2>/dev/null)" || { echo "export（$n.export.json）を読めない"; return; }
+  echo "MODEL $n ${m:-none}" >> "$status"
   want="$(devin_model_of "$n")"
   [ "$m" = "$want" ] || echo "別のモデルで動いた（要求 ${want}、export: ${m:-なし}）"
 }
@@ -906,12 +1040,15 @@ devin_check() {
 if [ $security -eq 1 ]; then
   start_own own-security "$CLAUDE_MODEL" "$prompt_security"
 else
+  # Devin の準備を先に済ませてから、全員をまとめて起動する（上限の時間は、それぞれが起動した時刻から測る）
+  prep_devin devin-review "$DEVIN_MODEL"
+  [ $deep -eq 1 ] && prep_devin devin-deep "$DEVIN_DEEP_MODEL"
   start_own own-review "$CLAUDE_MODEL" "$prompt_review"
-  start_devin devin-review "$DEVIN_MODEL"
+  launch_devin devin-review "$DEVIN_MODEL"
   if [ $deep -eq 1 ]; then
     start_own own-security "$CLAUDE_MODEL" "$prompt_security"
     start_own own-review-fable "$CLAUDE_DEEP_MODEL" "$prompt_review"
-    start_devin devin-deep "$DEVIN_DEEP_MODEL"
+    launch_devin devin-deep "$DEVIN_DEEP_MODEL"
   fi
 fi
 
@@ -930,10 +1067,6 @@ fi
 run_t0="$(date +%s)"; elapsed=0; rc_all=0; timed_out=""; failed=""
 is_timed_out() { case " $timed_out " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 is_failed() { case " $failed " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-kill_rev() {  # <signal> <pid> <name>
-  case "$3" in devin-*) kill -s "$1" -- "-$2" 2>/dev/null ;; esac
-  kill -s "$1" "$2" 2>/dev/null
-}
 wait_group() {
   local gp="$1" gn="$2" alive p n i lim t0 ta v now
   while :; do
@@ -980,7 +1113,7 @@ for n in $names; do
   case "$n" in devin-*) ;; *) keep="$keep $n"; continue ;; esac
   why="$(devin_check "$n")"
   if [ -z "$why" ]; then keep="$keep $n"; continue; fi
-  for x in md err export.json; do
+  for x in md err; do
     if [ -e "$out/$n.$x" ]; then mv -f "$out/$n.$x" "$out/$n.failed.$x" 2>/dev/null || rm -f "$out/$n.$x"; fi
   done
   timed_out="$(printf ' %s ' "$timed_out" | sed "s/ $n / /g")"
@@ -990,20 +1123,17 @@ for n in $names; do
   fb_names="$fb_names $n"
 done
 names="$keep"
-cleanup_devin   # 残ったプロセスを止めてから、作業コピーと一時フォルダを消す（export は出力先にある）
+cleanup_devin   # 残ったプロセスを止めてから、作業コピーと一時フォルダ（export を含む）を消す
 if [ -n "$fb_list" ]; then
   pids_before="$pids"; names_before="$names"
   while IFS="$(printf '\t')" read -r n why; do
-    [ -n "$n" ] && devin_fallback "$n" "$why"
+    [ -n "$n" ] && { devin_fallback_line "$n" "$why"; devin_fallback_start "$n"; }
   done < <(printf '%s' "$fb_list")
   new_pids="${pids#"$pids_before"}"; new_names="${names#"$names_before"}"
-  # Devin が動いた後に失敗し、切り替え先の Codex も起動できなければ、この run は失敗
-  for n in $fb_names; do
-    case "$n" in devin-deep) c=codex-astra ;; *) c=codex-review ;; esac
-    case " $new_names " in *" $c "*) ;; *) rc_all=1 ;; esac
-  done
   [ -n "$(printf '%s' "$new_names" | tr -d '[:space:]')" ] && wait_group "$new_pids" "$new_names"
 fi
+# Devin を使えず（起動の前でも後でも）、切り替え先の Codex も起動できなければ、この run は失敗
+[ $fb_fail -eq 1 ] && rc_all=1
 
 
 # ---- 後処理 ----

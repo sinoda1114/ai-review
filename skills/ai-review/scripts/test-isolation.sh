@@ -31,6 +31,8 @@ echo committed > a.txt; G commit -qam change
 printf 'node_modules/\n.env\ncache/\nlinkout\n' > .gitignore; mkdir -p sub && echo k > sub/keep.txt; G add .gitignore sub; G commit -qm ignore
 mkdir -p node_modules/pkg && echo x > node_modules/pkg/i.js; echo SECRET=1 > .env
 field(){ sed -n "s/^$3: //p" "$1/$2.md"; }
+# 項目名に / を含むとき（cat:sub/f.txt など）
+fieldp(){ awk -v k="$3: " 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$1/$2.md"; }
 wt_count(){ git worktree list | wc -l | tr -d ' '; }
 excl="$(git rev-parse --git-path info/exclude)"
 # .review-reports/ の行は run-reviews.sh が最初の実行で恒久的に足す既存の仕様。それ以外が変わらないかを見る
@@ -85,7 +87,8 @@ git checkout -q -- a.txt; rm -f untracked.txt
 
 echo "4. --local（未コミットを見るモード）は隔離しない"
 echo DIRTY4 > a.txt; echo st > staged4.txt; G add staged4.txt; echo un > untracked4.txt
-AI_REVIEW_DRY_CAT="a.txt staged4.txt" run --out "$T/o4" --local
+echo staged > sub/keep.txt; G add sub/keep.txt; echo k > sub/keep.txt   # ステージした後、作業ツリーだけ元に戻した
+AI_REVIEW_DRY_CAT="a.txt staged4.txt sub/keep.txt" AI_REVIEW_DRY_INDEX="sub/keep.txt" run --out "$T/o4" --local
 [ "$(field "$T/o4" own-review cwd)" = "$(pwd -P)" ] && ok "元のリポジトリで動く" || ng "cwd=$(field "$T/o4" own-review cwd)"
 dc4="$(field "$T/o4" devin-review cwd)"
 case "$dc4" in "$(pwd -P)"|"$(pwd -P)"/*|"") ng "--local の Devin が元のリポジトリで動いた（${dc4}）" ;; *) ok "--local の Devin は、未コミットの状態を写した使い捨てのコピーで動く" ;; esac
@@ -93,7 +96,13 @@ case "$dc4" in "$(pwd -P)"|"$(pwd -P)"/*|"") ng "--local の Devin が元のリ�
 [ "$(field "$T/o4" devin-review cat:a.txt)" = "DIRTY4" ] && [ "$(field "$T/o4" devin-review cat:staged4.txt)" = "st" ] && ok "コピーの中身は作業ツリーと同じ（未ステージ・ステージ済み）" || ng "コピーの中身: a=$(field "$T/o4" devin-review cat:a.txt) staged=$(field "$T/o4" devin-review cat:staged4.txt)"
 [ -n "$dc4" ] && [ ! -e "$dc4" ] && ok "--local の Devin のコピーは終わったら消す" || ng "コピーが残る: $dc4"
 [ "$(cat a.txt)" = "DIRTY4" ] && git diff --cached --name-only | grep -qx staged4.txt && ok "元の作業ツリーと index は変わらない" || ng "元の作業ツリーか index が変わった"
-G reset -q staged4.txt; rm -f staged4.txt untracked4.txt; git checkout -q -- a.txt
+[ "$(fieldp "$T/o4" devin-review index:sub/keep.txt)" = "staged" ] && [ "$(fieldp "$T/o4" devin-review cat:sub/keep.txt)" = "k" ] && ok "ステージ済みの変更は index に、作業ツリーの変更は作業ツリーに写す（ステージ後に戻した変更も失わない）" || ng "index=$(fieldp "$T/o4" devin-review index:sub/keep.txt) 作業ツリー=$(fieldp "$T/o4" devin-review cat:sub/keep.txt)"
+G reset -q staged4.txt sub/keep.txt; rm -f staged4.txt untracked4.txt; git checkout -q -- a.txt sub/keep.txt
+echo "4b. --local の Devin のコピーに、--out の中身を写さない（.review-reports 以外の場所でも）"
+mkdir -p outx/run; echo leak > outx/run/old.txt; echo DIRTY4b > a.txt
+AI_REVIEW_DRY_CAT="outx/run/old.txt a.txt" run --out outx/run --local
+[ -z "$(fieldp "$T/repo/outx/run" devin-review cat:outx/run/old.txt)" ] && [ "$(field "$T/repo/outx/run" devin-review cat:a.txt)" = "DIRTY4b" ] && ok "出力先（解決したパス）の中のファイルはコピーに写さない" || ng "出力先の中身が写った: $(fieldp "$T/repo/outx/run" devin-review cat:outx/run/old.txt)"
+rm -rf outx; git checkout -q -- a.txt
 
 echo "5. --security も隔離する"
 run --out "$T/o5" --security
@@ -127,7 +136,15 @@ kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; sleep 1
 alive=""; for p in $(sed -n 's/^started .* pid=\([0-9]*\).*/\1/p' "$T/o8/status.txt"); do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
 [ -z "$alive" ] && ok "レビュアーも止まる" || { ng "生き残った:$alive"; for p in $alive; do kill "$p" 2>/dev/null; done; }
 grep -q '^started devin-review' "$T/o8/status.txt" && [ -z "$(ls "$T/tmp8" | grep '^ai-review-devin\.')" ] && ok "止められたら Devin の一時フォルダも消す" || ng "Devin の一時フォルダ: $(ls "$T/tmp8")"
-! git worktree list | grep -q 'devin-review' && ok "止められたら Devin の worktree の登録も消す" || ng "Devin の worktree が残る: $(git worktree list)"
+
+echo "8d. 止められたら、Devin に SIGTERM を送り、2 秒待ってから SIGKILL を送る（プロセスグループごと）"
+mkdir -p "$T/tmp8d"
+( TMPDIR="$T/tmp8d" AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_FAIL="devin-review:timeout" bash "$RR" --out "$T/o8d" >/dev/null 2>&1 ) & rp=$!
+for _ in $(seq 1 50); do grep -q '^started devin-review' "$T/o8d/status.txt" 2>/dev/null && break; sleep 0.2; done
+sleep 1; kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; sleep 1
+grep -q '^TERM devin-review .*中断' "$T/o8d/status.txt" && grep -q '^KILL devin-review' "$T/o8d/status.txt" && ok "中断のときも SIGTERM の後、待ってから SIGKILL を送る" || ng "中断の止め方: $(cat "$T/o8d/status.txt")"
+pgrep -f 'sleep 6123' >/dev/null && { ng "中断した Devin の子が残った"; pkill -f 'sleep 6123'; } || ok "中断した Devin の子（SIGTERM を無視する）も止まる"
+[ -z "$(ls "$T/tmp8d" | grep '^ai-review-devin\.')" ] && ok "中断の後、読み取り専用にした作業コピーも消せる" || ng "残った: $(ls "$T/tmp8d")"
 
 echo "8c. TMPDIR に空白があっても、Devin の一時フォルダを壊さずに片付ける"
 mkdir -p "$T/tmp sp"

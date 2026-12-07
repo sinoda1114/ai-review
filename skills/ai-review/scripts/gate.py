@@ -303,26 +303,39 @@ _DEVIN_CELL = re.compile(r"^\s*\|\s*[*_`\[(]*" + _SEV + r"[*_`\])]*\s*\|", re.I)
 _DEVIN_LOOSE = re.compile(r"\[(?:high|medium|low)\]|\((?:high|medium|low)\)|\*\*(?:high|medium|low)\*\*|"
                           r"severity\s*[:：]\s*\W*(?:high|medium|low)\b", re.I)
 _DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.I)
+# 段の後ろが件数・none だけの行は集計の行で、指摘ではない（- High: 0、**Low:** none、| High | 0 |）
+_DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|no(?:ne)?\s+(?:issues|problems|findings)(?:\s+found)?)\.?", re.I)
+_DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
+# 1 行の長さの上限（位置の正規表現が長い行で詰まらないように。指摘の行はこれより十分短い）
+_DEVIN_MAX_LINE = 2000
 _DEVIN_LOC = re.compile(r"([\w./@+-]+\.[\w]+|[\w./@+-]+/[\w.@+-]+):(\d+)")
 
 
+def _devin_is_summary(tail):
+    return bool(_DEVIN_SUMMARY.fullmatch(tail.strip(_DEVIN_SUMMARY_STRIP)))
+
+
 def devin_line_severity(l):
-    """行頭が段の形なら High / Medium / Low、そうでなければ None"""
+    """行頭が段の形なら High / Medium / Low、そうでなければ None（集計の行も None）"""
     m = _DEVIN_CELL.match(l)
     if m:
-        return m.group("s").capitalize()
+        return None if _devin_is_summary(l[m.end():]) else m.group("s").capitalize()
     rest = l[_DEVIN_PREFIX.match(l).end():]
     for r in _DEVIN_FORMS:
         m = r.match(rest)
         if m:
-            return m.group("s").capitalize()
+            return None if _devin_is_summary(rest[m.end():]) else m.group("s").capitalize()
     return None
+
+
+def _devin_lines(text):
+    return [l[:_DEVIN_MAX_LINE] for l in _strip_fences(text.splitlines())]
 
 
 def devin_findings(text):
     """段の形の行を (段, 行, file, line) で返す（コードフェンスの中は数えない）"""
     out = []
-    for l in _strip_fences(text.splitlines()):
+    for l in _devin_lines(text):
         sev = devin_line_severity(l)
         if sev:
             m = _DEVIN_LOC.search(l)
@@ -334,7 +347,7 @@ def devin_levels(text):
     """段の形の行を数える。none は「No problems found.」の行があるか、loose は段に見える語が行の途中にあるか"""
     c = {"High": 0, "Medium": 0, "Low": 0}
     none = loose = False
-    for l in _strip_fences(text.splitlines()):
+    for l in _devin_lines(text):
         sev = devin_line_severity(l)
         if sev:
             c[sev] += 1
@@ -348,15 +361,16 @@ def devin_levels(text):
 
 
 def devin_verdict(text):
-    """Devin の出力の段。読めなければ None（呼び出し側が must-address にする）。
-    段に見える語があるのに読める行が無いときは、「No problems found.」があっても読めないものとする"""
+    """Devin の出力の段。読めなければ None（呼び出し側が must-address と parse の自動項目にする）。
+    High の行があれば block。段に見える語が行の途中にあれば、読める行や「No problems found.」があっても
+    読めないものとする（[Medium] の行と、行の途中の [High] が混ざった出力を must-address だけで済ませない）"""
     lv = devin_levels(text)
     if lv["High"]:
         return "block", lv
-    if lv["Medium"] or lv["Low"]:
-        return "must-address", lv
     if lv["loose"]:
         return None, lv
+    if lv["Medium"] or lv["Low"]:
+        return "must-address", lv
     if lv["none"]:
         return "pass", lv
     return None, lv
@@ -425,6 +439,11 @@ def cmd_devin_cfg(a):
     }
     with open(a.dst, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
+    if a.record:
+        # 出力先に残す控え。組織の ID は伏せる（レポートを共有しても漏れないように）
+        rec = dict(cfg, devin={"org_id": "(masked)"})
+        with open(a.record, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1)
 
 
 def cmd_devin_models(a):
@@ -436,6 +455,8 @@ def cmd_devin_models(a):
         names = {str(x.get("model_name")) for x in steps if isinstance(x, dict) and x.get("source") == "agent"}
     except (OSError, ValueError, AttributeError, TypeError):
         sys.exit(1)
+    # status.txt に書く値なので、モデル名に使う文字だけに絞り、長さも切る（制御文字・空白・記号は ? にする）
+    names = {re.sub(r"[^\w.-]", "?", n)[:100] for n in names}
     print(",".join(sorted(names)))
 
 
@@ -1373,6 +1394,7 @@ def main():
     pdc.add_argument("--out", required=True)
     pdc.add_argument("--model", required=True)
     pdc.add_argument("--dry", action="store_true")
+    pdc.add_argument("--record", default="")
     pdc.set_defaults(fn=cmd_devin_cfg)
     pdm = sp.add_parser("devin-models")
     pdm.add_argument("--export", required=True)

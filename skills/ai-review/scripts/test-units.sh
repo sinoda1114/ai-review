@@ -395,5 +395,32 @@ PY
 )"
 [ "$out" = "ok" ] && ok "gate.strip_json_comments: 文字列の外の // と /* */ だけを外す" || ng "strip_json_comments: $out"
 ! grep -nE '< "\$out/\$n\.cmd"|< "\$out/\$\{?n\}?\.cmd"' "$RR" | grep -q . && ! grep -n 'retry_cmd+=' "$RR" | grep -q 'cmd"' && ok "再実行は出力先の .cmd を読み戻さない（シェルの変数に持つ）" || ng ".cmd の読み戻し: $(grep -n '\.cmd' "$RR")"
+echo "20. Devin（3 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    # 行頭の段の行があっても、段に見える語が行の途中にあれば読めない出力にする（High の行があれば block）
+    ("[Medium] a.py:1 x\nThis relates to the [High] issue at a.py:2.", None),
+    ("[High] a.py:1 x\nSee also the [Medium] note.", "block"),
+    # 集計の行（件数・none）は指摘として数えない
+    ("No problems found.\n- High: 0\n- Medium: 0\n**Low:** none", "pass"),
+    ("[Medium] a.py:3 x\n- High: 0", "must-address"),
+    ("| High | 0 |\nNo problems found.", "pass"),
+    ("High: a.py:1 SQL injection", "block"),
+]
+bad = [(t, gate.devin_verdict(t)[0], w) for t, w in cases if gate.devin_verdict(t)[0] != w]
+t0 = time.time()
+gate.devin_findings("[High] " + "a." * 200000)
+gate.devin_verdict("[High] " + "a/" * 200000)
+slow = time.time() - t0
+print("ok" if not bad and slow < 2 else (bad, slow))
+PY
+)"
+[ "$out" = "ok" ] && ok "gate.devin_verdict: 行の途中の段の語は読めない扱い、集計の行は数えない、長い行でも詰まらない" || ng "devin_verdict（3 回目）: $out"
+printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high\\u001b[31m x;rm"}, {"source": "agent", "model_name": "%s"}]}\n' "$(printf 'm%.0s' $(seq 1 300))" > "$T/ex.json"
+m="$(python3 -I "$GP" devin-models --export "$T/ex.json")"
+case "$m" in *$'\033'*|*' '*|*';'*) ng "devin-models が制御文字・空白・記号をそのまま出す: $m" ;; *) [ ${#m} -le 220 ] && ok "devin-models はモデル名の文字を絞り、長さも切る" || ng "devin-models の長さ: ${#m}" ;; esac
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
