@@ -110,7 +110,8 @@ def _clean_cell(c):
 def _strip_root(f):
     """隔離 worktree や本体の絶対パスを外す。"""
     if f.startswith("/"):
-        m = re.match(r"^.*?/ai-review-wt\.[^/]+/(.*)$", f)
+        m = re.match(r"^.*?/ai-review-wt\.[^/]+/(.*)$", f) or \
+            re.match(r"^.*?/ai-review-devin\.[^/]+/ai-review-copy\.[^/]+/(.*)$", f)   # Devin の使い捨てのコピー
         if m:
             f = m.group(1)
         else:
@@ -415,8 +416,17 @@ def devin_loc(l, tail=None):
     return (m.group(1), int(m.group(2))) if m else ("", None)
 
 
+_DEVIN_FENCE = re.compile(r"^\s*(```|~~~)")
+
+
 def _devin_lines(text):
-    return [l[:_DEVIN_MAX_LINE] for l in _strip_fences(text.splitlines())]
+    """数える行。コードフェンスの中（例のコード）は数えないが、フェンスの外に段の行も「No problems found.」も
+    無い（回答全体をフェンスで囲んだ）ときは、フェンスの中も読む（High を見落とさない）"""
+    raw = text.splitlines()
+    out = [l[:_DEVIN_MAX_LINE] for l in _strip_fences(raw)]
+    if any(devin_line_info(l)[0] or _DEVIN_NONE.match(l) for l in out):
+        return out
+    return [l[:_DEVIN_MAX_LINE] for l in raw if not _DEVIN_FENCE.match(l)]
 
 
 def devin_findings(text):
@@ -688,7 +698,11 @@ def _secret_values(path):
         src = f.read()
     vals = set(m.group(2) for m in re.finditer(
         r"""^\s*([\w.-]*(?:key|token|secret|password)[\w.-]*)\s*=\s*["']([^"'\n]{8,})["']""", src, re.I | re.M))
-    vals |= {v for v in re.findall(r"""=\s*["']([^"'\n]{16,})["']""", src) if "://" not in v}
+    # キーに関係なく拾う長い値からは、秘密でない形（URL・メールアドレス・日時・UUID）を外す
+    # （git log の作者などに同じ値が出て、毎回結果を捨てないように）
+    plain = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+|\d{4}-\d{2}-\d{2}([T ][\d:.]+(Z|[+-]\d{2}:?\d{2})?)?|"
+                       r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    vals |= {v for v in re.findall(r"""=\s*["']([^"'\n]{16,})["']""", src) if "://" not in v and not plain.fullmatch(v)}
     if src.strip() and not vals:
         # 中身があるのに伏せる値が 1 つも取れない（形式が変わった）。伏せたことを確かめられない
         raise OSError("no secret values in %s" % path)
@@ -746,7 +760,8 @@ def _tool_args_mention(steps, names):
             if not isinstance(tc, dict) or not any(k in tc for k in ("arguments", "args")):
                 return None
             args = tc.get("arguments", tc.get("args"))
-            if any(n in v for v in strings(args) for n in names if n):
+            # 大文字小文字は問わない（macOS の標準のファイルシステムは区別しない）
+            if any(n.lower() in v.lower() for v in strings(args) for n in names if n):
                 return True
     return False
 
@@ -1419,11 +1434,13 @@ def cmd_record(a):
         for ai in s["auto_items"]:
             # 捨てた Devin の指摘と同じ位置の項目（切り替え先の Codex などを書き起こしたもの）があれば、1 件にまとめる
             if str(ai.get("source", "")).startswith("discarded:") and ai.get("file") and ai.get("line") is not None:
+                # 同じ問題かはコードでは決められないので、書き起こした項目が source に discarded:<名前> を挙げて
+                # 「同じ問題」と示したときだけまとめる（同じ行の別の問題を黙って消さない）
                 same = [it for it in items if not str(it.get("id", "")).startswith("auto-")
+                        and ai["source"] in re.split(r"[+,\s]+", str(it.get("source", "")))
                         and _repo_path(it.get("file")) == _repo_path(ai["file"]) and str(it.get("line")) == str(ai["line"])]
                 if same:
                     it = same[0]
-                    it["source"] = it["source"] + "+" + ai["source"]
                     if TIER_LEVEL[ai["tier"]] > TIER_LEVEL[it["tier"]]:
                         it["tier"] = ai["tier"]
                     continue

@@ -634,5 +634,37 @@ python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.to
 # 捨てた出力の段だけを数える（本文は出さない）
 printf '[High] a.py:1 x\n[Medium] b.py:2 y\n' > "$T/disc.md"
 [ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
+echo "27. Devin（9 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+fenced = "```\n[High] app.py:11 SQL injection\n```"
+if gate.devin_verdict(fenced)[0] != "block":
+    bad.append(("fenced verdict", gate.devin_verdict(fenced)[0]))
+if not gate.devin_findings(fenced):
+    bad.append("fenced findings")
+# フェンスの外に読める行があれば、フェンスの中（例のコード）は読まない
+if gate.devin_verdict("No problems found.\n```\n[High] example\n```")[0] != "pass":
+    bad.append("fence example")
+# Devin のコピーの絶対パスはリポジトリからの相対パスにする
+p = gate._repo_path("/var/x/ai-review-devin.123.AbC/ai-review-copy.123.devin-review/.github/workflows/b.yml")
+if p != ".github/workflows/b.yml":
+    bad.append(("abs path", p))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 全体をフェンスで囲んだ Devin の出力も読み、Devin のコピーの絶対パスを相対パスにする" || ng "gate（9 回目）: $out"
+# 伏せる値: キーに関係なく拾う長い値から、メールアドレス・日時・UUID の形は外す
+printf 'email = "someone.long@example.invalid"\nexpires_at = "2026-12-07T21:00:00+09:00"\nuser_id = "123e4567-e89b-12d3-a456-426614174000"\napi_key = "AbCdEfGhIjKlMnOpQrStUv0123"\n' > "$T/cr10.toml"
+printf 'Author: someone.long@example.invalid 2026-12-07T21:00:00+09:00 123e4567-e89b-12d3-a456-426614174000\n' > "$T/cr11.txt"
+python3 -I "$GP" devin-redact --secrets-from "$T/cr10.toml" "$T/cr11.txt"; [ $? -eq 0 ] && ok "伏せ字: メールアドレス・日時・UUID の形の値は伏せない" || ng "伏せ字: 秘密でない形の値を伏せた: $(cat "$T/cr11.txt")"
+# 認証の確認: 名前の照合は devin/credentials.toml（大文字小文字を問わない）。検索語や別のツールの credentials.toml では捨てない
+for c in '{"function_name": "grep", "arguments": {"pattern": "credentials.toml", "path": "."}}:0' '{"function_name": "read", "arguments": {"file_path": "/h/.cargo/credentials.toml"}}:0' '{"function_name": "read", "arguments": {"file_path": "../data/DEVIN/Credentials.TOML"}}:4'; do
+  printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [%s]}]}\n' "${c%:*}" > "$T/ex9.json"
+  python3 -I "$GP" devin-models --export "$T/ex9.json" --creds-name devin/credentials.toml >/dev/null 2>&1; rc=$?
+  [ "$rc" = "${c##*:}" ] && ok "認証の名前の照合（${c##*:}）: ${c%%, \"arguments\"*}" || ng "認証の名前の照合: rc=$rc ${c%:*}"
+done
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

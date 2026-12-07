@@ -858,7 +858,7 @@ devin_head() {
 # ignore 済みの項目のリンクは置かない。--local は HEAD のコピーに、未コミットの状態を写す
 # （ステージ済みは index と作業ツリーに、未ステージは作業ツリーに、--binary の差分で。未追跡はファイルの写し）
 devin_make_copy() {
-  local d="$1" ws="$1/ai-review-copy.$$.$2" log="$3" f rev full bsha top_p out_rel=""
+  local d="$1" ws="$1/ai-review-copy.$$.$2" log="$3" f rev full bsha top_p out_rel="" rest p c
   devin_ws=""
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "$(dry_fail_mode "$2")" = "copyfail" ] && return 1
   rev="$(devin_head)"
@@ -900,6 +900,14 @@ devin_make_copy() {
       if [ -n "$out_rel" ]; then case "$f/" in "$out_rel"/*) continue ;; esac; fi
       [ -L "$repo_top/$f" ] && continue
       [ -f "$repo_top/$f" ] || continue
+      # 写し先の途中のディレクトリがコピーの中のリンクなら写さない（リンクをたどってコピーの外に書かない）
+      rest="$(dirname "$f")"; p="$ws"
+      while [ "$rest" != "." ] && [ -n "$rest" ]; do
+        c="${rest%%/*}"; p="$p/$c"
+        [ -L "$p" ] && return 1
+        [ "$rest" = "$c" ] && break
+        rest="${rest#*/}"
+      done
       mkdir -p "$ws/$(dirname "$f")" && cp -p "$repo_top/$f" "$ws/$f" || return 1
     done < <(git -C "$repo_top" -c core.fsmonitor=false ls-files -o --exclude-standard -z 2>>"$log")   # 秘密情報の判定と同じ除外規則（グローバルの excludesFile も）で取る
   fi
@@ -925,6 +933,30 @@ devin_cfg_below() {
   # 大文字小文字は問わない（macOS の標準のファイルシステムは区別しないので、.Devin/ や MCP.json も Devin に読まれうる）
   for n in $DEVIN_CFG_DIRS $DEVIN_CFG_FILES; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-iname "$n"); done
   ( cd "$1" && find . -path ./.git -prune -o \( "${args[@]}" \) -print 2>/dev/null ) | sed -n '1s|^\./||p'
+}
+# 一時フォルダから / までのどこかに設定のディレクトリがあれば、その場所を出す（devin auth status を動かす前に見る）。<一時フォルダ>
+devin_cfg_above() {
+  local p n
+  p="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  while :; do
+    for n in $DEVIN_CFG_DIRS; do
+      if [ -e "$p/$n" ] || [ -L "$p/$n" ]; then echo "Devin の一時フォルダの上（${p}）に ${n}/ がある"; return 0; fi
+    done
+    [ "$p" = "/" ] && break
+    p="$(dirname "$p")"
+  done
+  return 1
+}
+# Devin のコピー（--local）の差分と未追跡のファイルに、秘密情報のファイルが何件あるかを出す（判定できなければ ?）。<コピー>
+devin_copy_secrets() {
+  local j
+  j="$( cd "$1" && "$script_dir/escalation-check.sh" --local --no-size 2>/dev/null )" || { echo "?"; return; }
+  printf '%s' "$j" | "$py" -I -c 'import json, sys
+try:
+    sp = json.load(sys.stdin).get("secret_paths")
+    print(len(sp) if isinstance(sp, list) else "?")
+except Exception:
+    print("?")'
 }
 # レビューする木の .gitattributes に filter= があれば、そのパスを出す（LFS・git-crypt などはコピーにポインタや暗号文しか入らない）。
 # --local は作業ツリーの .gitattributes も見る。名前は -z で読む（core.quotePath で日本語の名前が引用符付きになるのを避ける）
@@ -1024,6 +1056,10 @@ prep_devin() {
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
       elif ! devin_link_creds "$d"; then
         why="Devin にログインしていない（認証のファイル ${devin_data_real}/devin/credentials.toml が無い）"
+      elif c="$(devin_cfg_above "$d")"; then
+        why="$c"   # devin auth status を動かす場所（一時フォルダの HOME）の上にも、プロジェクトの設定を置かせない
+      elif git -C "$d" rev-parse --show-toplevel >/dev/null 2>&1; then
+        why="Devin の一時フォルダが git の作業ツリーの中にある（$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)）"
       elif ! devin_logged_in "$d" "$log"; then
         why="Devin にログインしていない（devin auth login）"
       elif ! devin_make_copy "$d" "$name" "$log" || [ -z "$devin_ws" ]; then
@@ -1060,6 +1096,15 @@ prep_devin() {
       cp "$log" "$out/$name.setup.log" 2>/dev/null
     fi
     devin_fallback_line "$name" "$why"; eval "dvst_$v=fallback"; return
+  fi
+  # --local: 秘密情報の判定の後（認証の確認の待ちの間など）に足された秘密情報のファイルが、コピーに入っていないかを
+  # コピーそのもので確かめる。あるか確かめられなければ、Devin も切り替え先の Codex も起動しない（どちらも外部モデル）
+  if [ "$mode" = "local" ]; then
+    c="$(devin_copy_secrets "$ws")"
+    if [ "$c" != "0" ]; then
+      echo "UNAVAILABLE $name (devin disabled: Devin のコピーに秘密情報のファイルがある、または確かめられない（${c}）。Codex にも切り替えない)" >> "$status"
+      eval "dvst_$v=skip"; return
+    fi
   fi
   cp "$d/config.record.json" "$out/$name.config.json" 2>/dev/null   # 実際に使った設定の控え（組織の ID は伏せる）
   devin_prompt > "$d/$name.prompt.md"
@@ -1111,7 +1156,7 @@ devin_check() {
     changed) echo "作業コピーが Devin の実行の間に変わった（結果を使わない）"; return ;;
     *) echo "作業コピーを確かめられない（普通のファイルとリンク以外ができた）"; return ;;
   esac
-  m="$("$py" -I "$gate_py" devin-models --export "$d/$n.export.json" --creds-name credentials.toml 2>/dev/null)"; rc=$?
+  m="$("$py" -I "$gate_py" devin-models --export "$d/$n.export.json" --creds-name devin/credentials.toml 2>/dev/null)"; rc=$?
   case $rc in
     0) ;;
     4) echo "MODEL $n ${m:-none}" >> "$status"; echo "会話の記録に認証のファイルを開いた跡がある（結果を使わない）"; return ;;
@@ -1212,7 +1257,7 @@ for n in $names; do
   # データのディレクトリ（一時フォルダの data と本物の devin のデータ。リンクを解決した形も）を指す呼び出しと、
   # export のどこか（道具の出力を含む）に認証の値そのものがあることも跡にする（ファイル名を含まない grep などで読ませる経路）
   dreal="$(cd "$dd" 2>/dev/null && pwd -P)"
-  cr=0; "$py" -I "$gate_py" devin-models --export "$dd/$n.export.json" --creds-name credentials.toml \
+  cr=0; "$py" -I "$gate_py" devin-models --export "$dd/$n.export.json" --creds-name devin/credentials.toml \
     --creds-name "$dd/data" --creds-name "${dreal:-$dd}/data" --creds-name "$devin_data_real/devin" \
     --secrets-from "$devin_data_real/devin/credentials.toml" ${redact_opt[@]+"${redact_opt[@]}"} >/dev/null 2>&1 || cr=$?
   if [ $rr -ne 0 ] || [ $cr -ne 0 ]; then
