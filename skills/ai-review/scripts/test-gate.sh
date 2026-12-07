@@ -18,6 +18,8 @@ die(){ echo "準備に失敗: $1" >&2; exit 2; }
 P(){ G push -q --no-verify "$@" 2>/dev/null; }
 unset AI_REVIEW_BYPASS AI_REVIEW_DRY_TABLE_MISSING AI_REVIEW_DRY_VERDICT AI_REVIEW_DRY_CODEX AI_REVIEW_DRY_DEVIN AI_REVIEW_DRY_EMPTY AI_REVIEW_DRY_FAIL AI_REVIEW_DRY_FAIL_RETRY
 export AI_REVIEW_DRY_SLEEP=0
+# Devin の設定と認証は一時フォルダの下を見る（開発者の本物の ~/.config/devin・~/.local/share/devin を読まない）
+export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
 # ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない
 HANG=$((7000000 + $$)); export AI_REVIEW_DRY_HANG=$HANG
 
@@ -1384,7 +1386,7 @@ grep -q '^FALLBACK devin-review -> codex-review (出力に Devin の認証の中
 cp "$T/xdata2/devin/credentials.toml" "$T/xdata2/devin/c.bak"; chmod 000 "$T/xdata2/devin/credentials.toml"
 XDG_DATA_HOME="$T/xdata2" AI_REVIEW_DRY_DEVIN='[High] dv.js:1 x' run --out .review-reports/dvcr2
 chmod 600 "$T/xdata2/devin/credentials.toml"
-grep -q '^FALLBACK devin-review -> codex-review (伏せ字を確かめられない' .review-reports/dvcr2/status.txt && [ ! -e .review-reports/dvcr2/devin-review.failed.md ] && [ ! -s .review-reports/dvcr2/devin-review.md ] && ok "伏せ字を確かめられなければ、出力を残さずに切り替える" || ng "dvcr2: $(cat .review-reports/dvcr2/status.txt) $(ls .review-reports/dvcr2)"
+grep -qE '^FALLBACK devin-review -> codex-review \((伏せ字を確かめられない|認証のファイルから伏せる値を取れない)' .review-reports/dvcr2/status.txt && [ ! -e .review-reports/dvcr2/devin-review.failed.md ] && [ ! -s .review-reports/dvcr2/devin-review.md ] && ok "伏せ字を確かめられなければ、出力を残さずに切り替える" || ng "dvcr2: $(cat .review-reports/dvcr2/status.txt) $(ls .review-reports/dvcr2)"
 # 捨てた Devin の出力の、読めない形の High も BLOCK の自動項目にする
 AI_REVIEW_DRY_DEVIN='See the [High] issue: dv.js:1 SQL injection' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvf-disc2
 python3 "$GP" summary --run .review-reports/dvf-disc2 | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert d["floor"]=="block" and a and a[0]["tier"]=="BLOCK", d' 2>/dev/null && ok "捨てた出力の読めない形の High も BLOCK の自動項目にする" || ng "dvf-disc2: $(python3 "$GP" summary --run .review-reports/dvf-disc2)"
@@ -1468,5 +1470,30 @@ run --local --out .review-reports/dvln
 [ ! -e "$T/outside/x" ] && ok "未追跡の写しは、途中のリンクをたどってコピーの外に書かない" || ng "dvln: コピーの外に書いた"
 rm -rf lnk; G update-index --no-skip-worktree lnk; G checkout -q -- lnk 2>/dev/null; G checkout -q dv1
 
+# ---- 10 周目の指摘 ----
+# 読める段の行の横に、段の無い path:line の行（読み残し）があれば parse の自動項目を付ける
+[ "$(mkdv u1 $'[Low] dv.js:3 typo\n- dv.js:12 command injection')" = "must-address parse:devin-review" ] && ok "読める段の行があっても、段の無い path:line の行には parse の自動項目を付ける" || ng "u1: $(mkdv u1 $'[Low] dv.js:3 typo\n- dv.js:12 x')"
+# 記録: 同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけを吸収する
+AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n[Medium] dv.js:1 権限を確かめていない' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd3
+itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
+bash "$RG" --verdict must-address --items "$itd" --escalate false --escalation-done false --report .review-reports/dvdd3/report.md >"$T/rg.out" 2>&1
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==2, m' "$latest" 2>/dev/null && ok "同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけをまとめる" || ng "dvdd3: $(cat "$T/rg.out") $(jget must_address)"
+# --local: Codex に切り替える前に、作業ツリーの秘密情報を確かめ直す（Devin のコピーを確かめた後に足されたもの）
+AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_BEFORE_FALLBACK="touch .env.late && printf 'K=v\\n' > .env.late" run --local --out .review-reports/dvlate
+rm -f .env.late
+grep -q '^UNAVAILABLE codex-review (秘密情報' .review-reports/dvlate/status.txt && ! grep -q '^started codex-review' .review-reports/dvlate/status.txt && ok "--local で切り替える前に秘密情報が足されていたら、Codex を起動しない" || ng "dvlate: $(cat .review-reports/dvlate/status.txt)"
+# --local: ステージ済みの秘密情報のファイル（作業ツリーは HEAD と同じに戻したもの）も判定する
+G checkout -q -b dvst origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env; printf 'K=2\n' > .env; G add -f .env; printf 'K=1\n' > .env
+run --local --out .review-reports/dvst
+grep -q '^UNAVAILABLE devin-review' .review-reports/dvst/status.txt && ! grep -q '^started codex' .review-reports/dvst/status.txt && ok "--local でステージ済みだけの秘密情報のファイルも判定する" || ng "dvst: $(cat .review-reports/dvst/status.txt)"
+G reset -q --hard; G checkout -q dv1
+# 認証のファイルから伏せる値を取れなければ、起動の前に切り替える
+mkdir -p "$T/xdata3/devin"; echo 'token = "x"' > "$T/xdata3/devin/credentials.toml"
+XDG_DATA_HOME="$T/xdata3" run --out .review-reports/dvcv
+grep -q '^FALLBACK devin-review -> codex-review (認証のファイルから伏せる値を取れない' .review-reports/dvcv/status.txt && ! grep -q '^started devin-review' .review-reports/dvcv/status.txt && ok "伏せる値を取れない認証のファイルなら、起動の前に切り替える" || ng "dvcv: $(cat .review-reports/dvcv/status.txt)"
+
+# 作業コピーと一緒に一覧（manifest）も書き換えられたら、一覧のハッシュの違いで見つけて切り替える
+AI_REVIEW_DRY_FAIL="devin-review:tampermf" run --out .review-reports/dvtm2
+grep -q '^FALLBACK devin-review -> codex-review (作業コピーの一覧（manifest）が Devin の実行の間に変わった' .review-reports/dvtm2/status.txt && ok "作業コピーと一緒に一覧も書き換えられたら切り替える" || ng "dvtm2: $(cat .review-reports/dvtm2/status.txt)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

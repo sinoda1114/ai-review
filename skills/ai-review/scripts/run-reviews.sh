@@ -610,6 +610,8 @@ dry_write() {
   # テスト用: Devin の実行の間に作業コピーを書き換える（読み取り専用を戻してから）
   case "$name:$(dry_fail_mode "$name")" in
     devin-*:tamper) chmod u+w . && echo x > .ai-review-tampered ;;
+    # テスト用: 作業コピーと一緒に一覧（manifest）も書き換える
+    devin-*:tampermf) chmod u+w . && echo x > .ai-review-tampered && "$py" -I "$gate_py" devin-manifest --root "$PWD" --save "${rout:-$out}/manifest.json" >/dev/null 2>&1 ;;
     devin-*:fifo) chmod u+w . && mkfifo .ai-review-fifo ;;
   esac
   # `[ ] && cp` で終えると codex 以外で偽になり、終了コード 1 で「失敗」扱いになるので if で書く
@@ -664,7 +666,7 @@ run_bg() {
         # 上限まで終わらない Devin。SIGTERM を無視する子を持たせ、プロセスグループごと SIGKILL で止まるかを試す
         devin-*:timeout) : > "$rout/$name.md"; h="${AI_REVIEW_DRY_HANG:-6123}"; case "$h" in ''|*[!0-9]*) h=6123 ;; esac
           ( exec "${devin_wrap[@]}" sh -c "trap '' TERM; sleep $h & exec sleep $((h + 1))" ) & ;;
-        devin-*:model|devin-*:tamper|devin-*:fifo|devin-*:noexport) ( dry_write "$name" "$@" ) & ;;
+        devin-*:model|devin-*:tamper|devin-*:tampermf|devin-*:fifo|devin-*:noexport) ( dry_write "$name" "$@" ) & ;;
         *) ( dry_fail "$name" ) & ;;
       esac
     elif [ "${AI_REVIEW_DRY_EMPTY:-0}" = "1" ]; then
@@ -934,6 +936,12 @@ devin_cfg_below() {
   for n in $DEVIN_CFG_DIRS $DEVIN_CFG_FILES; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-iname "$n"); done
   ( cd "$1" && find . -path ./.git -prune -o \( "${args[@]}" \) -print 2>/dev/null ) | sed -n '1s|^\./||p'
 }
+# 認証のファイルから伏せる値を取れるか（取れなければ、Devin が終わった後に必ず出力を捨てることになる）。<一時フォルダ>
+devin_creds_values() {
+  local ro=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && ro=(--allow-missing)
+  : > "$1/redact-probe.txt" || return 1
+  "$py" -I "$gate_py" devin-redact ${ro[@]+"${ro[@]}"} --secrets-from "$devin_data_real/devin/credentials.toml" "$1/redact-probe.txt" >/dev/null 2>&1
+}
 # 一時フォルダから / までのどこかに設定のディレクトリがあれば、その場所を出す（devin auth status を動かす前に見る）。<一時フォルダ>
 devin_cfg_above() {
   local p n
@@ -1027,6 +1035,19 @@ fb_fail=0
 devin_fallback_start() {
   local fb model
   case "$1" in devin-deep) fb=codex-astra; model="$CODEX_DEEP_MODEL" ;; *) fb=codex-review; model="$CODEX_MODEL" ;; esac
+  # --local の Codex は元の作業ツリーを読む。最初の判定の後（Devin の実行の間など）に足された秘密情報のファイルが
+  # ないかを、起動の直前に作業ツリーで確かめ直す。あるか確かめられなければ起動しない
+  if [ "$mode" = "local" ]; then
+    if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ -n "${AI_REVIEW_DRY_BEFORE_FALLBACK:-}" ]; then
+      ( cd "$repo_top" && sh -c "$AI_REVIEW_DRY_BEFORE_FALLBACK" ) 2>/dev/null   # テスト用: 切り替えの直前に作業ツリーを変える
+    fi
+    local c
+    c="$(devin_copy_secrets "$repo_top")"
+    if [ "$c" != "0" ]; then
+      echo "UNAVAILABLE $fb (秘密情報のファイルが作業ツリーにある、または確かめられない（${c}）。切り替え先の Codex を起動しない)" >> "$status"
+      return
+    fi
+  fi
   start_codex "$fb" "$model"
   case " $names " in *" $fb "*) ;; *) fb_fail=1 ;; esac
 }
@@ -1056,6 +1077,8 @@ prep_devin() {
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
       elif ! devin_link_creds "$d"; then
         why="Devin にログインしていない（認証のファイル ${devin_data_real}/devin/credentials.toml が無い）"
+      elif ! devin_creds_values "$d"; then
+        why="認証のファイルから伏せる値を取れない（形式が変わったかもしれない。出力の伏せ字を確かめられない）"
       elif c="$(devin_cfg_above "$d")"; then
         why="$c"   # devin auth status を動かす場所（一時フォルダの HOME）の上にも、プロジェクトの設定を置かせない
       elif git -C "$d" rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -1133,6 +1156,9 @@ launch_devin() {
   if ! "$py" -I "$gate_py" devin-manifest --root "$ws" --save "$d/manifest.json" >/dev/null 2>&1; then
     devin_fallback_line "$name" "作業コピーを確かめられない（普通のファイルとリンク以外がある）"; devin_fallback_start "$name"; return
   fi
+  # 一覧そのもののハッシュは親のシェルに持つ（一覧は Devin と同じユーザーが書ける一時フォルダにあるので、作業コピーと
+  # 一緒に書き換えられても見つけられるように）
+  eval "dvmh_$v=\$(file_sha256 \"\$d/manifest.json\")"
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$d")
   bg_cwd="$dcwd"; bg_out="$d"
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
@@ -1144,13 +1170,20 @@ launch_devin() {
 }
 # 終わった Devin の結果を使えない理由を出す（使えれば何も出さない）。モデルの確認の結果は status に残す
 # （export そのものは出力先に写さない）。$(...) の中で呼ぶので、status への追記はここで行う。<name>
+file_sha256() { "$py" -I -c 'import hashlib, sys
+try:
+    print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+except OSError:
+    print("unreadable")' "$1"; }
 devin_check() {
-  local n="$1" m want d ws rc
+  local n="$1" m want d ws rc mh
   if is_timed_out "$n"; then echo "タイムアウト（$(limit_of "$n") 秒）"; return; fi
   if is_failed "$n"; then echo "非ゼロ終了。$n.failed.err 参照"; return; fi
   grep -q '[^[:space:]]' "$out/$n.md" 2>/dev/null || { echo "空の出力"; return; }
   eval "d=\${dvd_$(vn "$n"):-}"
   eval "ws=\${dvws_$(vn "$n"):-}"
+  eval "mh=\${dvmh_$(vn "$n"):-}"
+  if [ -z "$mh" ] || [ "$(file_sha256 "$d/manifest.json")" != "$mh" ]; then echo "作業コピーの一覧（manifest）が Devin の実行の間に変わった（結果を使わない）"; return; fi
   case "$("$py" -I "$gate_py" devin-manifest --root "$ws" --compare "$d/manifest.json" 2>/dev/null)" in
     match) ;;
     changed) echo "作業コピーが Devin の実行の間に変わった（結果を使わない）"; return ;;

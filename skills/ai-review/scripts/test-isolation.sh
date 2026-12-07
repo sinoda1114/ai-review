@@ -10,6 +10,8 @@ RG="$(dirname "$RR")/record-gate.sh"
 [ -f "$RR" ] && [ -f "$RG" ] || { echo "run-reviews.sh / record-gate.sh が見つからない" >&2; exit 2; }
 # 準備に失敗したらここで止める。続けると、一時リポジトリではなく呼び出し元で git を操作しかねない
 T="$(mktemp -d "${TMPDIR:-/tmp}/rr-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp 失敗" >&2; exit 2; }
+# Devin の設定と認証は一時フォルダの下を見る（開発者の本物の ~/.config/devin・~/.local/share/devin を読まない）
+export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
 # ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない

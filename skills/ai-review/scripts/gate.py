@@ -303,7 +303,13 @@ _DEVIN_CELL = re.compile(r"^\s*\|\s*[*_`\[(]*" + _SEV + r"[*_`\])]*\s*\|", re.I)
 # 段の付け方に見える語（行の途中でも）。これがあるのに上の形の行が 1 つも無ければ、読めない出力にする
 _DEVIN_LOOSE = re.compile(r"\[(?P<a>high|medium|low)\]|\((?P<b>high|medium|low)\)|\*\*(?P<c>high|medium|low)\*\*|"
                           r"severity\s*[:：]\s*\W*(?P<d>high|medium|low)\b|"
-                          r"\b(?P<e>high|medium|low)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b)", re.I)
+                          r"\b(?P<e>high|medium|low)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b)|"
+                          # 表の 2 列目以降のセルの段（| app.py:12 | High | … |）と、コロンの無い「severity High」
+                          r"\|\s*[*_`\[(]*(?P<f>high|medium|low)[*_`\])]*\s*\||"
+                          r"severity\s+[*_`\[(]*(?P<g>high|medium|low)\b|"
+                          # High に寄せる語（Critical・Blocker・P0・P1）
+                          r"(?P<h>\[(?:critical|blocker|p0|p1)\]|\((?:critical|blocker|p0|p1)\)|\*\*(?:critical|blocker|p0|p1)\*\*|"
+                          r"\b(?:critical|blocker)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b))", re.I)
 
 
 # 段の行の後ろ（理由の部分）で数える段の語。散文の「high:」や位置（config/high:12）は数えない
@@ -352,7 +358,8 @@ def _devin_loose(l):
     l = _DEVIN_LOC.sub(" ", _devin_unquote(l))
     for m in _DEVIN_LOOSE.finditer(l):
         found = True
-        if (m.group("a") or m.group("b") or m.group("c") or m.group("d") or m.group("e") or "").lower() == "high":
+        if m.group("h") or (m.group("a") or m.group("b") or m.group("c") or m.group("d") or m.group("e")
+                            or m.group("f") or m.group("g") or "").lower() == "high":
             high = True
     return found, high
 _DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.I)
@@ -397,10 +404,10 @@ def devin_line_severity(l):
 
 
 # パスには括弧を含みうる（src/auth/[id]/page.tsx、app/(group)/page.tsx）。先頭の ( と [ は、位置を括った書き方として外す
-_DEVIN_LOC_HEAD = re.compile(r"^[\s*_`:—–(\[-]*([^\s`*:]+?):(\d+)\b")
+_DEVIN_LOC_HEAD = re.compile(r"^[\s*_`:—–(\[|-]*([^\s`*:|]+?):(\d+)\b")
 # 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
 # （「SQL injection in app.py:11」のような理由の文をパスにしない）
-_DEVIN_LOC_HEAD_SP = re.compile(r"^[\s*_:—–(\[-]*(`?)([^`*:\n]{1,300}?):(\d+)\b")
+_DEVIN_LOC_HEAD_SP = re.compile(r"^[\s*_:—–(\[|-]*(`?)([^`*:|\n]{1,300}?):(\d+)\b")
 
 
 def devin_loc(l, tail=None):
@@ -880,6 +887,12 @@ def summarize(run):
                          "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"]),
                          "concrete_level": "block" if lv["High"] else "must-address"}
         raise_to(v)
+        if v == "must-address" and lv["unlabeled"] and not lv["loose"]:
+            # 読める段の行の横に、段の無い path:line の行がある（段を付け忘れた指摘かもしれない）。読み残しを書き起こさせる
+            auto_items.append({
+                "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                "summary": "%s の出力に、段の無い path:line の行がある。生出力を読んで、指摘なら書き起こす" % name,
+            })
         if lv["loose"]:
             # 段に見える語が読めない形で書かれている（High の語があれば BLOCK）。生出力を読んで書き起こす
             auto_items.append({
@@ -1436,11 +1449,12 @@ def cmd_record(a):
             if str(ai.get("source", "")).startswith("discarded:") and ai.get("file") and ai.get("line") is not None:
                 # 同じ問題かはコードでは決められないので、書き起こした項目が source に discarded:<名前> を挙げて
                 # 「同じ問題」と示したときだけまとめる（同じ行の別の問題を黙って消さない）
-                same = [it for it in items if not str(it.get("id", "")).startswith("auto-")
+                same = [it for it in items if not str(it.get("id", "")).startswith("auto-") and not it.get("_absorbed")
                         and ai["source"] in re.split(r"[+,\s]+", str(it.get("source", "")))
                         and _repo_path(it.get("file")) == _repo_path(ai["file"]) and str(it.get("line")) == str(ai["line"])]
                 if same:
                     it = same[0]
+                    it["_absorbed"] = True   # 1 項目がまとめるのは捨てた指摘 1 件まで（同じ行の別の指摘を一緒に消さない）
                     if TIER_LEVEL[ai["tier"]] > TIER_LEVEL[it["tier"]]:
                         it["tier"] = ai["tier"]
                     continue
@@ -1448,6 +1462,8 @@ def cmd_record(a):
             it = dict(ai)
             it.update({"id": "auto-%d" % n, "category": "", "high_risk": False, "status": "open"})
             items.append(it)
+        for it in items:
+            it.pop("_absorbed", None)
 
     # レビュアーごとの下限を、項目が覆っているかを確かめる（突合で 1 人分の指摘を丸ごと落とさない）
     if s:

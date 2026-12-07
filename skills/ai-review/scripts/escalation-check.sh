@@ -68,7 +68,9 @@ if [ "$mode" = "branch" ]; then
   added_count="$(git diff --numstat "$merge_base" HEAD 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')"
 else
   base="(uncommitted)"
-  tracked="$(git diff --name-only HEAD 2>/dev/null)"
+  # ステージ済み（index と HEAD の差）と未ステージ（作業ツリーと HEAD の差）を別々に取って合わせる。
+  # ステージした後に作業ツリーだけ HEAD に戻したファイルは、作業ツリーと HEAD の差には出ない
+  tracked="$( { git diff --name-only HEAD 2>/dev/null; git diff --cached --name-only HEAD 2>/dev/null; } | awk 'NF && !seen[$0]++')"
   untracked="$(git ls-files --others --exclude-standard 2>/dev/null)"
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
   added_tracked="$(git diff HEAD 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"

@@ -666,5 +666,26 @@ for c in '{"function_name": "grep", "arguments": {"pattern": "credentials.toml",
   python3 -I "$GP" devin-models --export "$T/ex9.json" --creds-name devin/credentials.toml >/dev/null 2>&1; rc=$?
   [ "$rc" = "${c##*:}" ] && ok "認証の名前の照合（${c##*:}）: ${c%%, \"arguments\"*}" || ng "認証の名前の照合: rc=$rc ${c%:*}"
 done
+echo "28. Devin（10 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+r = gate.devin_findings("| Severity: Medium | auth/check.py:10 | x |")
+if not r or r[0][2] != "auth/check.py":
+    bad.append(("table path", r))
+for t, w in [("[Critical] app.py:12 command injection\n[Low] b.py:3 typo", "block"),   # High に寄せる語
+             ("[P0] app.py:12 x\n[Low] b.py:3 typo", "block"),
+             ("**Blocker**: app.py:12 x\n[Low] b.py:3 typo", "block"),
+             ("| app.py:12 | High | x |\n[Low] b.py:3 typo", "block"),                  # 表の 2 列目の段
+             ("Severity High - app.py:12 x\n[Low] b.py:3 typo", "block")]:               # コロンの無い severity High
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 表のセル区切りを外してパスを読み、Critical・P0・Blocker・表の 2 列目・severity High を High の段にする" || ng "gate（10 回目）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
