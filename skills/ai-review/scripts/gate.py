@@ -309,23 +309,42 @@ _DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
 # 1 行の長さの上限（位置の正規表現が長い行で詰まらないように。指摘の行はこれより十分短い）
 _DEVIN_MAX_LINE = 2000
 _DEVIN_LOC = re.compile(r"([\w./@+-]+\.[\w]+|[\w./@+-]+/[\w.@+-]+):(\d+)")
+# 拡張子もスラッシュも無いファイル名（Dockerfile:12、Makefile:3）。上で見つからないときだけ使う
+_DEVIN_LOC_BARE = re.compile(r"(?<![\w./@+-])([A-Za-z_][\w@+-]*):(\d+)\b")
 
 
 def _devin_is_summary(tail):
     return bool(_DEVIN_SUMMARY.fullmatch(tail.strip(_DEVIN_SUMMARY_STRIP)))
 
 
-def devin_line_severity(l):
-    """行頭が段の形なら High / Medium / Low、そうでなければ None（集計の行も None）"""
+def devin_line_info(l):
+    """行頭の段を読む。(段 or None, 集計の行か, 段の後ろの残り) を返す"""
     m = _DEVIN_CELL.match(l)
     if m:
-        return None if _devin_is_summary(l[m.end():]) else m.group("s").capitalize()
+        tail = l[m.end():]
+        if _devin_is_summary(tail):
+            return None, True, tail
+        return m.group("s").capitalize(), False, tail
     rest = l[_DEVIN_PREFIX.match(l).end():]
     for r in _DEVIN_FORMS:
         m = r.match(rest)
         if m:
-            return None if _devin_is_summary(rest[m.end():]) else m.group("s").capitalize()
-    return None
+            tail = rest[m.end():]
+            if _devin_is_summary(tail):
+                return None, True, tail
+            return m.group("s").capitalize(), False, tail
+    return None, False, l
+
+
+def devin_line_severity(l):
+    """行頭が段の形なら High / Medium / Low、そうでなければ None（集計の行も None）"""
+    return devin_line_info(l)[0]
+
+
+def devin_loc(l):
+    """行の中の path:line。見つからなければ ("", None)"""
+    m = _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)
+    return (m.group(1), int(m.group(2))) if m else ("", None)
 
 
 def _devin_lines(text):
@@ -338,8 +357,8 @@ def devin_findings(text):
     for l in _devin_lines(text):
         sev = devin_line_severity(l)
         if sev:
-            m = _DEVIN_LOC.search(l)
-            out.append((sev, l.strip(), m.group(1) if m else "", int(m.group(2)) if m else None))
+            f, ln = devin_loc(l)
+            out.append((sev, l.strip(), f, ln))
     return out
 
 
@@ -348,9 +367,13 @@ def devin_levels(text):
     c = {"High": 0, "Medium": 0, "Low": 0}
     none = loose = False
     for l in _devin_lines(text):
-        sev = devin_line_severity(l)
+        sev, summary, tail = devin_line_info(l)
+        if summary:
+            continue  # 集計の行（段の語があっても指摘ではない）
         if sev:
             c[sev] += 1
+            if _DEVIN_LOOSE.search(tail):
+                loose = True  # 行頭の段の後ろに、別の段の語がある（1 行に複数の指摘をまとめた）
         elif _DEVIN_NONE.match(l):
             none = True
         elif _DEVIN_LOOSE.search(l):
@@ -420,7 +443,13 @@ def cmd_devin_cfg(a):
         if not a.dry:
             sys.exit(1)
         org = "dry-run"
-    deny = ["edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*",
+    # シェルは許可した git の読み取りだけ（normal のモードでは、許可していないシェルは非対話で断られる）。
+    # 書き出し・外部コマンドのオプションは拒む（拒否は許可より強い。門番の git でも拒む）
+    allow = ["read", "grep", "glob"]
+    for sub in DEVIN_GIT_SUBCOMMANDS:
+        allow += ["Exec(git %s)" % sub, "Exec(git %s *)" % sub]
+    deny = ["Exec(*--output*)", "Exec(*--ext-diff*)", "Exec(*--textconv*)", "Exec(*--no-index*)", "Exec(*--contents*)",
+            "edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool", "mcp_read_resource", "browser_preview", "read_page_content",
             "Fetch(https://*)", "Fetch(http://*)", "Fetch(domain:*)"]
     for d in sorted({a.out, os.path.realpath(a.out)}):
@@ -430,7 +459,8 @@ def cmd_devin_cfg(a):
         "devin": {"org_id": org},
         "shell": {"setup_complete": True},
         "read_config_from": {k: False for k in ("agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed")},
-        "permissions": {"allow": ["read", "grep", "glob"], "deny": deny},
+        "permissions": {"allow": allow, "deny": deny},
+        "mcpServers": {},
         "sandbox": {"allowed_domains": ["no-network.invalid"], "denied_domains": ["*"], "network_mode": "limited"},
         # サブエージェントは組織の設定のモデルで動きうる（export のモデルの確認に出てこない）ので止め、
         # 万一動くときも要求したモデルにする
@@ -444,6 +474,122 @@ def cmd_devin_cfg(a):
         rec = dict(cfg, devin={"org_id": "(masked)"})
         with open(a.record, "w", encoding="utf-8") as f:
             json.dump(rec, f, indent=1)
+
+
+# Devin のシェルに許す git のサブコマンド（読み取りだけ）と、拒むオプション
+DEVIN_GIT_SUBCOMMANDS = ("log", "show", "diff", "status", "rev-parse", "ls-files", "blame", "merge-base", "cat-file")
+DEVIN_GIT_BAD_OPTS = ("--output", "--ext-diff", "--textconv", "--no-index", "--contents", "--exec", "--upload-pack",
+                      "--git-dir", "--work-tree", "--open-files-in-pager", "--paginate")
+_GITWRAP = """#!/bin/sh
+# /ai-review が Devin のシェルに置く門番の git（読み取りのサブコマンドだけを通す。書き出し・外部コマンドのオプションは拒む）
+case "$1" in
+  %(subs)s) ;;
+  *) echo "ai-review: git $1 is not allowed in this review" >&2; exit 2 ;;
+esac
+for a in "$@"; do
+  case "$a" in
+    %(bad)s) echo "ai-review: git option $a is not allowed in this review" >&2; exit 2 ;;
+  esac
+done
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_PAGER=cat exec %(git)s -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= "$@"
+"""
+
+
+def _sh_quote(x):
+    return "'" + x.replace("'", "'\\''") + "'"
+
+
+def cmd_devin_gitwrap(a):
+    """門番の git を書く（読み取り専用にする）"""
+    os.makedirs(os.path.dirname(a.dst) or ".", exist_ok=True)
+    body = _GITWRAP % {"subs": "|".join(DEVIN_GIT_SUBCOMMANDS),
+                       "bad": "|".join(o + "|" + o + "=*" for o in DEVIN_GIT_BAD_OPTS),
+                       "git": _sh_quote(a.git)}
+    with open(a.dst, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.chmod(a.dst, 0o555)
+
+
+def _manifest(root):
+    """root の下（.git を含む）の項目を {相対パス: [種類, 中身]} で返す。git は使わない（植えられた設定で動かない）。
+    普通のファイルは sha1、リンクは指す先、ディレクトリはモード。それ以外（FIFO・ソケットなど）は unchecked"""
+    import hashlib, stat
+    out, unchecked = {}, []
+    for dp, dns, fns in os.walk(root, followlinks=False):
+        for n in dns + fns:
+            p = os.path.join(dp, n)
+            rel = os.path.relpath(p, root)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ["link", os.readlink(p)]
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ["dir", oct(st.st_mode & 0o7777)]
+            elif stat.S_ISREG(st.st_mode):
+                h = hashlib.sha1()
+                with open(p, "rb") as f:
+                    for b in iter(lambda: f.read(1 << 20), b""):
+                        h.update(b)
+                out[rel] = ["file", h.hexdigest(), oct(st.st_mode & 0o7777)]
+            else:
+                unchecked.append(rel)
+    return out, unchecked
+
+
+def cmd_devin_manifest(a):
+    """--save: 起動前の一覧を書く。--compare: 起動前と比べ、match / changed / unchecked を出す（終了コード 0 / 1 / 2）"""
+    cur, unchecked = _manifest(a.root)
+    if a.save:
+        if unchecked:
+            print("unchecked")
+            sys.exit(2)
+        with open(a.save, "w", encoding="utf-8") as f:
+            json.dump(cur, f)
+        return
+    try:
+        with open(a.compare, encoding="utf-8") as f:
+            before = json.load(f)
+    except (OSError, ValueError):
+        print("unchecked")
+        sys.exit(2)
+    if unchecked:
+        print("unchecked")
+        sys.exit(2)
+    if cur != before:
+        print("changed")
+        sys.exit(1)
+    print("match")
+
+
+def _secret_values(path):
+    """認証のファイルから、伏せる値（16 文字以上の引用符の中身と、24 文字以上のトークンらしい語）を取る"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except OSError:
+        return []
+    vals = set(re.findall(r"""["']([^"'\n]{16,})["']""", src)) | set(re.findall(r"[A-Za-z0-9._\-+/=]{24,}", src))
+    return sorted(vals, key=len, reverse=True)
+
+
+def cmd_devin_redact(a):
+    """指定したファイルの中の、認証の値を [REDACTED] に置き換える。見つかれば終了コード 3"""
+    vals = _secret_values(a.secrets_from)
+    found = False
+    for p in a.files:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                t = f.read()
+        except OSError:
+            continue
+        n = t
+        for v in vals:
+            n = n.replace(v, "[REDACTED]")
+        if n != t:
+            found = True
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(n)
+    if found:
+        sys.exit(3)
 
 
 def cmd_devin_models(a):
@@ -544,7 +690,8 @@ def summarize(run):
                 if m.group(1) != "started" or m.group(2) not in why:
                     why[m.group(2)] = "空の出力" if m.group(1) == "started" else m.group(1)
     for name, (fb, _) in replaced.items():
-        if fb in seen:
+        # 切り替え先の行があり、かつ出力が空でないか、切り替え先自身が未取得の項目になるときだけ Devin の未取得を消す
+        if fb in seen and (fb in why or read(os.path.join(run, fb + ".md")).strip()):
             why.pop(name, None)
     # 捨てた Devin の出力（<名前>.failed.md）に段の行があれば、黙って消さずに自動の項目にする
     for name in DEVIN_REVIEWERS:
@@ -1396,6 +1543,19 @@ def main():
     pdc.add_argument("--dry", action="store_true")
     pdc.add_argument("--record", default="")
     pdc.set_defaults(fn=cmd_devin_cfg)
+    pgw = sp.add_parser("devin-gitwrap")
+    pgw.add_argument("--dst", required=True)
+    pgw.add_argument("--git", required=True)
+    pgw.set_defaults(fn=cmd_devin_gitwrap)
+    pmf = sp.add_parser("devin-manifest")
+    pmf.add_argument("--root", required=True)
+    pmf.add_argument("--save", default="")
+    pmf.add_argument("--compare", default="")
+    pmf.set_defaults(fn=cmd_devin_manifest)
+    prd = sp.add_parser("devin-redact")
+    prd.add_argument("--secrets-from", required=True)
+    prd.add_argument("files", nargs="*")
+    prd.set_defaults(fn=cmd_devin_redact)
     pdm = sp.add_parser("devin-models")
     pdm.add_argument("--export", required=True)
     pdm.set_defaults(fn=cmd_devin_models)

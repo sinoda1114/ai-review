@@ -422,5 +422,37 @@ PY
 printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high\\u001b[31m x;rm"}, {"source": "agent", "model_name": "%s"}]}\n' "$(printf 'm%.0s' $(seq 1 300))" > "$T/ex.json"
 m="$(python3 -I "$GP" devin-models --export "$T/ex.json")"
 case "$m" in *$'\033'*|*' '*|*';'*) ng "devin-models が制御文字・空白・記号をそのまま出す: $m" ;; *) [ ${#m} -le 220 ] && ok "devin-models はモデル名の文字を絞り、長さも切る" || ng "devin-models の長さ: ${#m}" ;; esac
+echo "21. Devin（4 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+f = gate.devin_findings("[Medium] Dockerfile:12 runs as root")
+if not f or f[0][2] != "Dockerfile" or f[0][3] != 12:
+    bad.append(("loc", f))
+for t, w in [("[Medium] a.py:1 x and also [High] b.py:2 y", None),
+             ("No problems found.\n- [High]: 0\n- [Medium]: 0", "pass"),
+             ("[Low] a.py:3 see (High) risk", None)]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 拡張子の無いパスも位置にする、同じ行の後ろの段の語も見る、段付きの集計の行は読めない扱いにしない" || ng "gate（4 回目）: $out"
+# Devin のシェルの git の門番（読み取りのサブコマンドだけ、書き出し・外部コマンドのオプションは拒む）
+gw="$T/gw/git"; python3 -I "$GP" devin-gitwrap --dst "$gw" --git "$(command -v git)"
+( cd "$T" && rm -rf gwr && git init -q gwr && cd gwr && echo a > a && git add a && git -c user.email=t@t -c user.name=t commit -qm a && "$gw" log -1 --oneline >/dev/null ) && ok "門番の git は log を通す" || ng "門番の git が log を通さない"
+( cd "$T/gwr" && "$gw" diff --output="$T/gw-out.txt" HEAD >/dev/null 2>&1 ); [ ! -e "$T/gw-out.txt" ] && ok "門番の git は --output を拒む" || ng "門番の git が --output を通した"
+for a in "commit -m x" "-c core.pager=cat log" "config user.name x" "log --ext-diff" "diff --no-index a b" "show --textconv HEAD"; do
+  ( cd "$T/gwr" && "$gw" $a >/dev/null 2>&1 ) && ng "門番の git が「${a}」を通した" || ok "門番の git は「${a}」を拒む"
+done
+# 作業コピーの改ざんの検査（git を使わず os.walk と lstat で、.git も含めて種類と sha1 を取る）
+mkdir -p "$T/mf/.git" "$T/mf/d"; echo a > "$T/mf/a"; echo g > "$T/mf/.git/config"; ln -s a "$T/mf/l"
+python3 -I "$GP" devin-manifest --root "$T/mf" --save "$T/mf.json" && [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "match" ] && ok "manifest: 変わっていなければ match" || ng "manifest: match にならない"
+echo b > "$T/mf/.git/config"; [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "changed" ] && ok "manifest: .git の中の変更も changed" || ng "manifest: .git の変更を見落とす"
+echo g > "$T/mf/.git/config"; mkdir -p "$T/mf/.devin"; [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "changed" ] && ok "manifest: 増えたディレクトリも changed" || ng "manifest: 増えたものを見落とす"
+rmdir "$T/mf/.devin"; mkfifo "$T/mf/d/p"; [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "unchecked" ] && ok "manifest: 普通のファイルとリンク以外は unchecked（FIFO を読まない）" || ng "manifest: FIFO の扱い"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

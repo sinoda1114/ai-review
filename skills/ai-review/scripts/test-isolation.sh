@@ -103,6 +103,12 @@ mkdir -p outx/run; echo leak > outx/run/old.txt; echo DIRTY4b > a.txt
 AI_REVIEW_DRY_CAT="outx/run/old.txt a.txt" run --out outx/run --local
 [ -z "$(fieldp "$T/repo/outx/run" devin-review cat:outx/run/old.txt)" ] && [ "$(field "$T/repo/outx/run" devin-review cat:a.txt)" = "DIRTY4b" ] && ok "出力先（解決したパス）の中のファイルはコピーに写さない" || ng "出力先の中身が写った: $(fieldp "$T/repo/outx/run" devin-review cat:outx/run/old.txt)"
 rm -rf outx; git checkout -q -- a.txt
+echo "4c. --local の Devin のコピーに、利用者のグローバルの除外設定で外したファイルを写さない（秘密情報の判定と同じ規則）"
+printf '.gsecret\n' > "$T/gexcl"; printf '[core]\n\texcludesFile = %s\n' "$T/gexcl" > "$T/gcfg4c"
+echo S=1 > .gsecret; echo DIRTY4c > a.txt
+GIT_CONFIG_GLOBAL="$T/gcfg4c" AI_REVIEW_DRY_CAT=".gsecret a.txt" run --out "$T/o4c" --local
+[ -z "$(fieldp "$T/o4c" devin-review cat:.gsecret)" ] && [ "$(fieldp "$T/o4c" devin-review cat:a.txt)" = "DIRTY4c" ] && ok "グローバルの excludesFile で外したファイルはコピーに入らない" || ng "除外したファイルが写った: $(fieldp "$T/o4c" devin-review cat:.gsecret)"
+rm -f .gsecret; git checkout -q -- a.txt
 
 echo "5. --security も隔離する"
 run --out "$T/o5" --security
@@ -145,6 +151,13 @@ sleep 1; kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; sleep 1
 grep -q '^TERM devin-review .*中断' "$T/o8d/status.txt" && grep -q '^KILL devin-review' "$T/o8d/status.txt" && ok "中断のときも SIGTERM の後、待ってから SIGKILL を送る" || ng "中断の止め方: $(cat "$T/o8d/status.txt")"
 pgrep -f 'sleep 6123' >/dev/null && { ng "中断した Devin の子が残った"; pkill -f 'sleep 6123'; } || ok "中断した Devin の子（SIGTERM を無視する）も止まる"
 [ -z "$(ls "$T/tmp8d" | grep '^ai-review-devin\.')" ] && ok "中断の後、読み取り専用にした作業コピーも消せる" || ng "残った: $(ls "$T/tmp8d")"
+
+echo "8e. Devin の後に Codex へ切り替えた後で止められても、切り替え先の Codex を止める（名前と PID の対応を保つ）"
+( AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_SLEEP=15 AI_REVIEW_DRY_FAIL="devin-review:fail" bash "$RR" --out "$T/o8e" >/dev/null 2>&1 ) & rp=$!
+for _ in $(seq 1 300); do grep -q '^started codex-review' "$T/o8e/status.txt" 2>/dev/null && break; sleep 0.2; done
+cpid="$(sed -n 's/^started codex-review pid=\([0-9]*\).*/\1/p' "$T/o8e/status.txt")"
+kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; sleep 1
+[ -n "$cpid" ] && ! kill -0 "$cpid" 2>/dev/null && grep -q "^TERM codex-review pid=$cpid" "$T/o8e/status.txt" && ok "切り替え先の Codex も止まる" || { ng "Codex が止まらない（pid=${cpid:-不明}）: $(cat "$T/o8e/status.txt")"; [ -n "$cpid" ] && kill "$cpid" 2>/dev/null; }
 
 echo "8c. TMPDIR に空白があっても、Devin の一時フォルダを壊さずに片付ける"
 mkdir -p "$T/tmp sp"

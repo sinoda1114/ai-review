@@ -1143,13 +1143,14 @@ run --out .review-reports/dv1; rc=$?
 st=.review-reports/dv1/status.txt
 [ $rc -eq 0 ] && grep -q '^ok devin-review ' "$st" && ! grep -q '^FALLBACK' "$st" && ok "devin-review が起動・完了し、切り替えない" || ng "dv1: rc=$rc $(cat "$st")"
 cmd="$(grep '^cmd:' .review-reports/dv1/devin-review.md)"
-case "$cmd" in *" env -i PATH="*" HOME="*"/ai-review-devin."*"/home XDG_CONFIG_HOME="*"/ai-review-devin."*"/cfg XDG_DATA_HOME="*"/ai-review-devin."*"/data TMPDIR="*"/ai-review-devin."*"/tmp/ LANG=en_US.UTF-8 TERM=dumb "*) ok "env -i で HOME・XDG_CONFIG_HOME・XDG_DATA_HOME・TMPDIR をレビュアーごとの一時フォルダにする" ;; *) ng "環境: $cmd" ;; esac
+case "$cmd" in *" env -i PATH="*"/ai-review-devin."*"/bin:"*" HOME="*"/ai-review-devin."*"/home XDG_CONFIG_HOME="*"/ai-review-devin."*"/cfg XDG_DATA_HOME="*"/ai-review-devin."*"/data TMPDIR="*"/ai-review-devin."*"/tmp/ LANG=en_US.UTF-8 TERM=dumb GIT_PAGER=cat PAGER=cat "*) ok "env -i で HOME・XDG_CONFIG_HOME・XDG_DATA_HOME・TMPDIR をレビュアーごとの一時フォルダにし、PATH の先頭に門番の git を置く" ;; *) ng "環境: $cmd" ;; esac
 case "$cmd" in *" -c import os, sys; os.setsid(); "*" env -i "*) ok "Devin は自分のプロセスグループで起動する（子のシェルもまとめて止められる）" ;; *) ng "プロセスグループ: $cmd" ;; esac
 dcwd="$(sed -n 's/^cwd: //p' .review-reports/dv1/devin-review.md)"
 case "$dcwd" in */ai-review-devin.*/ai-review-copy.*.devin-review) ok "Devin は自分専用の使い捨てのコピーで動く" ;; *) ng "Devin の cwd: $dcwd" ;; esac
 grep -qx 'copy_kind: clone' .review-reports/dv1/devin-review.md && grep -qx 'copy_kind: worktree' .review-reports/dv1/own-review.md && ok "Devin のコピーは worktree ではなく --shared の clone（元の .git の設定を読まず、シェルの git の書き込みも元の .git に届かない）" || ng "コピーの種類: devin=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/devin-review.md) own=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/own-review.md)"
 [ "$dcwd" != "$(sed -n 's/^cwd: //p' .review-reports/dv1/own-review.md)" ] && [ ! -e "$dcwd" ] && ok "Devin の worktree は自前観点のものと別で、終わったら消す" || ng "Devin の worktree: $dcwd"
-case "$cmd" in *" --model swe-2-1-high --process-model in-process --sandbox --permission-mode autonomous --respect-workspace-trust false --export "*"/ai-review-devin."*"/devin-review.export.json --prompt-file "*"/ai-review-devin."*"/devin-review.prompt.md -p") ok "devin は swe-2-1-high・サンドボックス・export・プロンプトのファイル（どちらも一時フォルダ）で起動する" ;; *) ng "引数: $cmd" ;; esac
+case "$cmd" in *" --model swe-2-1-high --process-model in-process --permission-mode normal --respect-workspace-trust false --export "*"/ai-review-devin."*"/devin-review.export.json --prompt-file "*"/ai-review-devin."*"/devin-review.prompt.md -p") ok "devin は swe-2-1-high・normal（許可していないシェルは断る）・export・プロンプトのファイル（どちらも一時フォルダ）で起動する" ;; *) ng "引数: $cmd" ;; esac
+case "$cmd" in *" --sandbox "*|*" autonomous "*) ng "autonomous（シェルを確認なしで通す）で起動した: $cmd" ;; *) ok "autonomous で起動しない（limited のサンドボックスは DNS と生の TCP を止めない）" ;; esac
 [ ! -e .review-reports/dv1/devin-review.export.json ] && grep -qx 'MODEL devin-review swe-2-1-high' "$st" && ok "export は出力先に置かず、モデルの確認の結果だけを status に残す" || ng "export: $(ls .review-reports/dv1) $(grep '^MODEL' "$st")"
 grep -qx 'ws_writable: no' .review-reports/dv1/devin-review.md && ok "Devin の作業コピーは読み取り専用で渡す" || ng "書き込み: devin=$(sed -n 's/^ws_writable: //p' .review-reports/dv1/devin-review.md)"
 dh="$(printf '%s' "$cmd" | sed -n 's/.* HOME=\([^ ]*\)\/home .*/\1/p')"
@@ -1167,9 +1168,12 @@ c = json.load(open(sys.argv[1]))
 assert c["version"] == 1 and c["devin"]["org_id"] and c["shell"] == {"setup_complete": True}
 assert set(c["read_config_from"]) == {"agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed"}
 assert not any(c["read_config_from"].values())
-assert c["permissions"]["allow"] == ["read", "grep", "glob"]
+a = c["permissions"]["allow"]
+assert a[:3] == ["read", "grep", "glob"], a
+assert "Exec(git diff *)" in a and "Exec(git log *)" in a and not any(x in ("Exec(*)", "Exec(git *)") for x in a), a
+assert c["mcpServers"] == {}
 d = c["permissions"]["deny"]
-for k in ("edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*", "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
+for k in ("Exec(*--output*)", "Exec(*--ext-diff*)", "Exec(*--textconv*)", "Exec(*--no-index*)", "edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*", "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
           "mcp_read_resource", "browser_preview", "read_page_content", "Fetch(https://*)", "Fetch(http://*)", "Fetch(domain:*)"):
     assert k in d, k
 assert "Read(%s/**)" % sys.argv[2] in d
@@ -1341,6 +1345,22 @@ case "$(cat "$T/fake-auth.log" 2>/dev/null)" in */ai-review-devin.*/home) ok "de
 grep -q '^ok devin-review' "$st" && grep -qx 'MODEL devin-review swe-2-1-high' "$st" && [ ! -e .review-reports/dvfake/devin-review.export.json ] && ok "偽の devin: export は一時フォルダに書き、モデルの確認が通る" || ng "dvfake: $(cat "$st")"
 touch "$T/fake-notlogged"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake2 >/dev/null 2>&1
 grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvfake2/status.txt && grep -q 'fake-auth-stderr' .review-reports/dvfake2/devin-review.setup.log && grep -q 'Devin にログインしていない' .review-reports/dvfake2/devin-review.setup.log && ok "準備のエラー出力と失敗の理由を同じ記録に追記する（上書きしない）" || ng "dvfake2: $(cat .review-reports/dvfake2/status.txt) / $(cat .review-reports/dvfake2/devin-review.setup.log 2>/dev/null)"
+# Devin の実行の間に作業コピーが変わったら（読み取り専用を戻されても）、結果を使わず切り替える
+AI_REVIEW_DRY_FAIL="devin-review:tamper" run --out .review-reports/dvtm; rct=$?
+grep -q '^FALLBACK devin-review -> codex-review (作業コピーが Devin の実行の間に変わった' .review-reports/dvtm/status.txt && grep -q '^ok codex-review' .review-reports/dvtm/status.txt && [ $rct -eq 0 ] && ok "作業コピーが変わったら Devin の結果を使わず Codex に切り替える" || ng "dvtm: rc=$rct $(cat .review-reports/dvtm/status.txt)"
+AI_REVIEW_DRY_FAIL="devin-review:fifo" run --out .review-reports/dvff
+grep -q '^FALLBACK devin-review -> codex-review (作業コピーを確かめられない' .review-reports/dvff/status.txt && ok "確かめられない項目（FIFO など）ができたら切り替える" || ng "dvff: $(cat .review-reports/dvff/status.txt)"
+# --base origin/HEAD（コピーには無い名前）でも、Devin の指示は解決した SHA で比較させる
+run --out .review-reports/dvb --base origin/HEAD
+grep -qE '^Review the changes between [0-9a-f]{40} and HEAD in this repository \(see `git diff [0-9a-f]{40}\.\.\.HEAD`\)' .review-reports/dvb/devin-review.prompt.md && ok "コピーで比較元の名前が引けなければ、指示に解決した SHA を書く" || ng "dvb: $(cat .review-reports/dvb/devin-review.prompt.md)"
+# 出力に Devin の認証の中身が出たら、伏せて切り替える
+mkdir -p "$T/xdata2/devin"; echo 'token = "tok-ABCDEFGHIJKLMNOPQRSTUV123456"' > "$T/xdata2/devin/credentials.toml"
+XDG_DATA_HOME="$T/xdata2" AI_REVIEW_DRY_DEVIN='[High] dv.js:1 leaked tok-ABCDEFGHIJKLMNOPQRSTUV123456' run --out .review-reports/dvcr
+grep -q '^FALLBACK devin-review -> codex-review (出力に Devin の認証の中身があった' .review-reports/dvcr/status.txt && ! grep -rq 'tok-ABCDEFGHIJKLMNOPQRSTUV123456' .review-reports/dvcr && ok "出力に認証の中身があれば伏せて切り替える（出力先に残さない）" || ng "dvcr: $(cat .review-reports/dvcr/status.txt) $(grep -rl tok-ABC .review-reports/dvcr)"
+# FALLBACK と切り替え先の ok の行があっても、切り替え先の出力が空なら Devin の未取得を消さない
+d="$T/dv-fb3"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; : > "$d/codex-review.md"
+printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"] in ("unavailable:devin-review","unavailable:codex-review") for i in d["auto_items"]), d' 2>/dev/null && ok "切り替え先の出力が空なら、未取得の項目を残す" || ng "fb3: $(python3 "$GP" summary --run "$d")"
 # 記録: Devin の [High] は、source に devin-review を含む BLOCK の項目が無いと拒む
 AI_REVIEW_DRY_DEVIN='[High] dv.js:1 id を SQL に連結している（SQL インジェクション）' run --out .review-reports/dvr
 bash "$RG" --verdict pass --escalate false --escalation-done false --report .review-reports/dvr/report.md >"$T/rg.out" 2>&1 && ng "Devin の [High] を書き起こさずに記録できた" || { grep -q 'devin-review の結論は block' "$T/rg.out" && ok "Devin の [High] を書き起こさなければ記録を拒む" || ng "dvr: $(cat "$T/rg.out")"; }
