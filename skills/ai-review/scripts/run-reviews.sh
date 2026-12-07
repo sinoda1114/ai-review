@@ -235,13 +235,22 @@ cleanup_wt() {
   git worktree remove --force "$wt" >/dev/null 2>&1 || { rm -rf "$wt"; git worktree prune >/dev/null 2>&1; }
   wt=""
 }
-kill_rev() {  # <signal> <pid> <name>。Devin はプロセスグループごと
-  case "$3" in devin-*) kill -s "$1" -- "-$2" 2>/dev/null ;; esac
+in_devin_pgs() { case " ${devin_pgs:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+kill_rev() {  # <signal> <pid> <name>。Devin はプロセスグループごと（まだ止めていないグループだけ）
+  case "$3" in devin-*) in_devin_pgs "$2" && kill -s "$1" -- "-$2" 2>/dev/null ;; esac
   kill -s "$1" "$2" 2>/dev/null
 }
 alive_rev() {  # <pid> <name>
-  case "$2" in devin-*) kill -0 -- "-$1" 2>/dev/null && return 0 ;; esac
+  case "$2" in devin-*) in_devin_pgs "$1" && kill -0 -- "-$1" 2>/dev/null && return 0 ;; esac
   kill -0 "$1" 2>/dev/null
+}
+# Devin の本体が終わったら、すぐにグループの残り（子）を止め、devin_pgs から外す。
+# 残った子が受け継いだ出力に書き足したり、終わったグループの番号を後で別のプロセスに送ったりしないように。<pid>
+reap_devin_pg() {
+  in_devin_pgs "$1" || return 0
+  # グループに生きているメンバーがいる間だけ送る（いなければ番号は空いていて、別のグループに再利用されうる）
+  kill -0 -- "-$1" 2>/dev/null && kill -KILL -- "-$1" 2>/dev/null
+  devin_pgs="$(printf ' %s ' "$devin_pgs" | sed "s/ $1 / /g")"
 }
 on_signal() {
   # 止められたら、再試行中のものも含めてレビュアーを止めてから片付ける。
@@ -586,7 +595,7 @@ dry_write() {
         echo; printf '%s\n' "${AI_REVIEW_DRY_DEVIN:-No problems found.}"
         ;;
     esac
-  } > "$out/$name.md"
+  } > "${rout:-$out}/$name.md"
   # Devin は export（会話の記録）に手ごとのモデルを残す。起動の引数から --model と --export を拾って同じ形で書く
   case "$name" in devin-*)
     local a prev="" m="" e=""
@@ -612,16 +621,17 @@ dry_fail_mode() {
   [ -n "$m" ] && echo "$m"
 }
 dry_fail() {
-  : > "$out/$1.md"
+  local o="${rout:-$out}"
+  : > "$o/$1.md"
   case "$(dry_fail_mode "$1")" in
-    capacity) echo "ERROR: Selected model is at capacity. Please try a different model." >> "$out/$1.err" ;;
-    modelplain) printf 'ERROR: model_not_found\n' >> "$out/$1.err" ;;
-    modeljson) printf 'ERROR: {\n  "error": {\n    "code": "model_not_found"\n  }\n}\n' >> "$out/$1.err" ;;
-    modelcolor) printf '\033[31mERROR:\033[0m {"error":{"code":"model_not_found"}}\n' >> "$out/$1.err" ;;
-    modeltext) echo "ERROR: The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account." >> "$out/$1.err" ;;
-    model) printf 'ERROR: {"type":"error","status":400,"error":{"type":"invalid_request_error","message":"No access to this model.","code":"model_not_found"}}\n' >> "$out/$1.err" ;;
-    mention) printf 'note: the docs say "at capacity" sometimes\nERROR: dry run failure\n' >> "$out/$1.err" ;;
-    *) echo "ERROR: dry run failure" >> "$out/$1.err" ;;
+    capacity) echo "ERROR: Selected model is at capacity. Please try a different model." >> "$o/$1.err" ;;
+    modelplain) printf 'ERROR: model_not_found\n' >> "$o/$1.err" ;;
+    modeljson) printf 'ERROR: {\n  "error": {\n    "code": "model_not_found"\n  }\n}\n' >> "$o/$1.err" ;;
+    modelcolor) printf '\033[31mERROR:\033[0m {"error":{"code":"model_not_found"}}\n' >> "$o/$1.err" ;;
+    modeltext) echo "ERROR: The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account." >> "$o/$1.err" ;;
+    model) printf 'ERROR: {"type":"error","status":400,"error":{"type":"invalid_request_error","message":"No access to this model.","code":"model_not_found"}}\n' >> "$o/$1.err" ;;
+    mention) printf 'note: the docs say "at capacity" sometimes\nERROR: dry run failure\n' >> "$o/$1.err" ;;
+    *) echo "ERROR: dry run failure" >> "$o/$1.err" ;;
   esac
   return 1
 }
@@ -638,23 +648,25 @@ devin_wrap=("${py:-python3}" -I -c 'import os, sys; os.setsid(); os.execvp(sys.a
 
 # run_bg <name> <cmd...> : バックグラウンド起動し pid を返す。stdout は <out>/<name>.md、stderr は <name>.err
 # 動く場所は bg_cwd（空なら run_cwd）。Devin は自分専用の作業コピーで動く
-pids=""; names=""; bg_cwd=""
+pids=""; names=""; bg_cwd=""; bg_out=""
 run_bg() {
   local name="$1"; shift
+  local rout="${bg_out:-$out}"   # 標準出力・標準エラーの置き場（Devin は一時フォルダ。確かめて伏せた後で出力先へ移す）
   set_cmd "$name" "$@"
   if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ]; then
-    : > "$out/$name.err"
+    : > "$rout/$name.err"
     if dry_fail_mode "$name" >/dev/null; then
       case "$name:$(dry_fail_mode "$name")" in
-        devin-*:empty) ( : > "$out/$name.md" ) & ;;
+        devin-*:empty) ( : > "$rout/$name.md" ) & ;;
         # 上限まで終わらない Devin。SIGTERM を無視する子を持たせ、プロセスグループごと SIGKILL で止まるかを試す
-        devin-*:timeout) : > "$out/$name.md"; ( exec "${devin_wrap[@]}" sh -c 'trap "" TERM; sleep 6123 & exec sleep 6124' ) & ;;
+        devin-*:timeout) : > "$rout/$name.md"; h="${AI_REVIEW_DRY_HANG:-6123}"
+          ( exec "${devin_wrap[@]}" sh -c "trap '' TERM; sleep $h & exec sleep $((h + 1))" ) & ;;
         devin-*:model|devin-*:tamper|devin-*:fifo) ( dry_write "$name" "$@" ) & ;;
         *) ( dry_fail "$name" ) & ;;
       esac
     elif [ "${AI_REVIEW_DRY_EMPTY:-0}" = "1" ]; then
       # 空出力を作り、再試行の経路を通す（再試行するコマンドは sleep で代用する）
-      set_cmd "$name" sleep 30; : > "$out/$name.md"
+      set_cmd "$name" sleep 30; : > "$rout/$name.md"
       ( sleep 1 ) &
     else
       ( dry_write "$name" "$@" ) &
@@ -667,7 +679,7 @@ run_bg() {
     # exec でサブシェルを置き換える。こうしないと $! はラッパーのサブシェル PID になり、
     # タイムアウト時に kill してもレビュアー本体が生き残って .md を書き続ける
     # （書きかけの出力を完成品として ok 判定してしまう）。
-    ( cd "${bg_cwd:-$run_cwd}" && exec "$@" < /dev/null > "$out/$name.md" 2> "$out/$name.err" ) &
+    ( cd "${bg_cwd:-$run_cwd}" && exec "$@" < /dev/null > "$rout/$name.md" 2> "$rout/$name.err" ) &
   fi
   pids="$pids $!"; names="$names $name"
   case "$name" in devin-*) devin_pgs="$devin_pgs $!" ;; esac
@@ -779,7 +791,7 @@ devin_prompt() {
 # Devin の設定をレビュアーごとに作る（中身は gate.py devin-cfg。本物の設定からは組織の ID だけを写し、
 # // と /* */ のコメントを許す）。他のツールの指示ファイルを読ませず、編集・書き込み・Web・MCP を拒み、
 # シェルはサンドボックスで通信を止める（存在しないドメインだけを許す）。出力先も読ませない
-# （シェルには効く。Devin 自身の読み取りの道具は Read(...) の拒否を無視するので、そこは限界として残る）。
+# （出力先の Read(...) の拒否は置かない。Devin 自身の読み取りの道具は Read(...) の拒否を無視し、置くと出力先のパスを教えるだけになる）。
 # 出力先に残す控え（--record）は組織の ID を伏せる。<設定> <model> <控え> <記録>
 devin_make_cfg() {
   local dry=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && dry=(--dry)
@@ -806,13 +818,16 @@ devin_logged_in() {
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
   local o e=() a
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$1")
-  o="$("$py" -I -c 'import subprocess, sys
+  # 背景で動かして wait で待つ（前景のコマンドの間は trap が後回しになり、中断の片づけが最大 60 秒遅れる）
+  "$py" -I -c 'import subprocess, sys
 try:
     r = subprocess.run(sys.argv[2:], cwd=sys.argv[1], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     print(r.stdout)
     sys.stderr.write(r.stderr)
 except Exception as e:
-    sys.stderr.write("devin auth status: %s\n" % e)' "$1/home" env -i "${e[@]}" "$devin_bin" auth status --process-model in-process 2>>"$2")"
+    sys.stderr.write("devin auth status: %s\n" % e)' "$1/home" env -i "${e[@]}" "$devin_bin" auth status --process-model in-process > "$1/auth.out" 2>>"$2" &
+  wait "$!"
+  o="$(cat "$1/auth.out" 2>/dev/null)"
   case "$o" in "Logged in"*) return 0 ;; esac
   return 1
 }
@@ -843,6 +858,10 @@ devin_make_copy() {
   "${devin_git[@]}" clone -q --shared --no-checkout "$repo_top" "$ws" >/dev/null 2>>"$log" || return 1
   devin_wts+=("$ws")
   "${devin_git[@]}" -C "$ws" remote remove origin >/dev/null 2>>"$log" || return 1   # 元のリポジトリを指す remote は残さない
+  # clone で写った ref（ブランチ・タグ）を消す。残すのは後で作る比較元の ref だけ（レビューしない履歴を辿らせない）
+  "${devin_git[@]}" -C "$ws" for-each-ref --format='%(refname)' 2>>"$log" | while IFS= read -r f; do
+    "${devin_git[@]}" -C "$ws" update-ref -d "$f" >/dev/null 2>>"$log"
+  done
   # 比較元の参照（origin/main など）を、元のリポジトリで解決した完全な SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動く）
   if [ "$mode" != "local" ] && [ -n "$base" ]; then
     full="$("${devin_git[@]}" -C "$repo_top" rev-parse --symbolic-full-name "$base" 2>>"$log")"
@@ -1039,18 +1058,18 @@ launch_devin() {
     devin_fallback_line "$name" "作業コピーを確かめられない（普通のファイルとリンク以外がある）"; devin_fallback_start "$name"; return
   fi
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$d")
-  bg_cwd="$dcwd"
+  bg_cwd="$dcwd"; bg_out="$d"
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
   # 渡ると、env -i の隔離が効かない
   # --permission-mode normal: 許可した git の読み取り以外のシェルは断る（autonomous にしない。上の説明）
   run_bg "$name" "${devin_wrap[@]}" env -i "${e[@]}" "$devin_bin" --model "$model" --process-model in-process --permission-mode normal \
       --respect-workspace-trust false --export "$d/$name.export.json" --prompt-file "$d/$name.prompt.md" -p
-  bg_cwd=""
+  bg_cwd=""; bg_out=""
 }
 # 終わった Devin の結果を使えない理由を出す（使えれば何も出さない）。モデルの確認の結果は status に残す
 # （export そのものは出力先に写さない）。$(...) の中で呼ぶので、status への追記はここで行う。<name>
 devin_check() {
-  local n="$1" m want d ws
+  local n="$1" m want d ws rc
   if is_timed_out "$n"; then echo "タイムアウト（$(limit_of "$n") 秒）"; return; fi
   if is_failed "$n"; then echo "非ゼロ終了。$n.failed.err 参照"; return; fi
   grep -q '[^[:space:]]' "$out/$n.md" 2>/dev/null || { echo "空の出力"; return; }
@@ -1061,7 +1080,12 @@ devin_check() {
     changed) echo "作業コピーが Devin の実行の間に変わった（結果を使わない）"; return ;;
     *) echo "作業コピーを確かめられない（普通のファイルとリンク以外ができた）"; return ;;
   esac
-  m="$("$py" -I "$gate_py" devin-models --export "$d/$n.export.json" 2>/dev/null)" || { echo "export（$n.export.json）を読めない"; return; }
+  m="$("$py" -I "$gate_py" devin-models --export "$d/$n.export.json" --creds-name credentials.toml 2>/dev/null)"; rc=$?
+  case $rc in
+    0) ;;
+    4) echo "MODEL $n ${m:-none}" >> "$status"; echo "会話の記録に認証のファイルを開いた跡がある（結果を使わない）"; return ;;
+    *) echo "export（$n.export.json）を読めない"; return ;;
+  esac
   echo "MODEL $n ${m:-none}" >> "$status"
   want="$(devin_model_of "$n")"
   [ "$m" = "$want" ] || echo "別のモデルで動いた（要求 ${want}、export: ${m:-なし}）"
@@ -1104,7 +1128,10 @@ wait_group() {
     alive=0; now="$(date +%s)"; set -- $gp; i=1
     for n in $gn; do
       eval "p=\${$i}"; i=$((i + 1)); v="$(vn "$n")"
-      kill -0 "$p" 2>/dev/null || continue
+      if ! kill -0 "$p" 2>/dev/null; then
+        case "$n" in devin-*) reap_devin_pg "$p" ;; esac
+        continue
+      fi
       if is_timed_out "$n"; then
         eval "ta=\${term_$v:-0}"
         if [ $((now - ta)) -ge 2 ]; then
@@ -1144,12 +1171,18 @@ keep=""; keep_p=""; fb_list=""; fb_names=""; set -- $pids
 for n in $names; do
   p="${1:-}"; [ $# -gt 0 ] && shift
   case "$n" in devin-*) ;; *) keep="$keep $n"; keep_p="$keep_p $p"; continue ;; esac
-  # 出力に Devin の認証の中身があれば伏せ、結果を使わない（仕込まれた指示で読ませて書かせる経路）
-  if "$py" -I "$gate_py" devin-redact --secrets-from "$devin_data_real/devin/credentials.toml" "$out/$n.md" "$out/$n.err" 2>/dev/null; then
-    why="$(devin_check "$n")"
+  reap_devin_pg "$p"   # 検査の前に、グループの残りを止める（検査の後に書き足させない）
+  # 生の出力は一時フォルダにある。認証の値を伏せてから出力先へ移す（仕込まれた指示で読ませて書かせる経路）
+  eval "dd=\${dvd_$(vn "$n"):-}"
+  if "$py" -I "$gate_py" devin-redact --secrets-from "$devin_data_real/devin/credentials.toml" "$dd/$n.md" "$dd/$n.err" 2>/dev/null; then
+    red=0
   else
-    why="出力に Devin の認証の中身があった（伏せた）"
+    red=1
   fi
+  for x in md err; do
+    if [ -f "$dd/$n.$x" ]; then mv -f "$dd/$n.$x" "$out/$n.$x" 2>/dev/null || { rm -f "$out/$n.$x"; : > "$out/$n.$x"; }; else : > "$out/$n.$x"; fi
+  done
+  if [ $red -eq 0 ]; then why="$(devin_check "$n")"; else why="出力に Devin の認証の中身があった（伏せた）"; fi
   if [ -z "$why" ]; then keep="$keep $n"; keep_p="$keep_p $p"; continue; fi
   for x in md err; do
     if [ -e "$out/$n.$x" ]; then mv -f "$out/$n.$x" "$out/$n.failed.$x" 2>/dev/null || rm -f "$out/$n.$x"; fi

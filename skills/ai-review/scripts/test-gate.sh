@@ -18,6 +18,8 @@ die(){ echo "準備に失敗: $1" >&2; exit 2; }
 P(){ G push -q --no-verify "$@" 2>/dev/null; }
 unset AI_REVIEW_BYPASS AI_REVIEW_DRY_TABLE_MISSING AI_REVIEW_DRY_VERDICT AI_REVIEW_DRY_CODEX AI_REVIEW_DRY_DEVIN AI_REVIEW_DRY_EMPTY AI_REVIEW_DRY_FAIL AI_REVIEW_DRY_FAIL_RETRY
 export AI_REVIEW_DRY_SLEEP=0
+# ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない
+HANG=$((7000000 + $$)); export AI_REVIEW_DRY_HANG=$HANG
 
 G init -q --bare -b main "$T/origin.git" || die "bare リポジトリ"
 G clone -q "$T/origin.git" "$T/repo" 2>/dev/null || die "clone"
@@ -1176,7 +1178,7 @@ d = c["permissions"]["deny"]
 for k in ("Exec(*--output*)", "Exec(*--ext-diff*)", "Exec(*--textconv*)", "Exec(*--no-index*)", "edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*", "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
           "mcp_read_resource", "browser_preview", "read_page_content", "Fetch(https://*)", "Fetch(http://*)", "Fetch(domain:*)"):
     assert k in d, k
-assert "Read(%s/**)" % sys.argv[2] in d
+assert not any(x.startswith("Read(") for x in d), d   # 出力先のパスを設定に書かない
 assert c["sandbox"] == {"allowed_domains": ["no-network.invalid"], "denied_domains": ["*"], "network_mode": "limited"}
 assert c["subagents_enabled"] is False
 assert c["agent"] == {"subagent_model": "swe-2-1-high"}
@@ -1207,7 +1209,7 @@ fl="$(grep -n '^FALLBACK devin-review' "$st" | cut -d: -f1)"; sl="$(grep -n '^st
 AI_REVIEW_DRY_FAIL="devin-review:unavailable" AI_REVIEW_DRY_NO_CODEX=1 run --out .review-reports/dvf-pre; rcp=$?
 [ $rcp -eq 1 ] && grep -q '^UNAVAILABLE codex-review' .review-reports/dvf-pre/status.txt && ok "起動前に Devin を使えず、切り替え先の Codex も無ければ終了コード 1" || ng "dvf-pre: rc=$rcp $(cat .review-reports/dvf-pre/status.txt)"
 grep -q 'TIMEOUT after 3s: devin-review' .review-reports/dvf-timeout/status.txt && ok "Devin のタイムアウトは --timeout に従う" || ng "dvf-timeout: $(cat .review-reports/dvf-timeout/status.txt)"
-pgrep -f 'sleep 6123' >/dev/null && { ng "タイムアウトした Devin の子のプロセスが残った"; pkill -f 'sleep 6123'; } || ok "タイムアウトした Devin の子のプロセスも止める（プロセスグループごと）"
+pgrep -f "sleep $HANG" >/dev/null && { ng "タイムアウトした Devin の子のプロセスが残った"; pkill -f "sleep $HANG"; } || ok "タイムアウトした Devin の子のプロセスも止める（プロセスグループごと）"
 grep -q "^TERM devin-review" .review-reports/dvf-timeout/status.txt && grep -q "^KILL devin-review" .review-reports/dvf-timeout/status.txt && ok "止めるときは SIGTERM の後、待ってから SIGKILL を送る" || ng "止め方: $(grep 'TERM\|KILL' .review-reports/dvf-timeout/status.txt)"
 AI_REVIEW_DRY_FAIL="devin-deep:fail" run --out .review-reports/dvf-d1 --deep; rcd=$?
 st=.review-reports/dvf-d1/status.txt
@@ -1288,8 +1290,8 @@ mkdv(){ d="$T/dv-$1"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT:
 [ "$(mkdv d 'No problems found.')" = "pass " ] && ok "Devin の「No problems found.」だけ → pass" || ng "none"
 [ "$(mkdv e 'The change looks fine to me.')" = "must-address parse:devin-review" ] && ok "Devin の出力を読めなければ must-address（parse の自動項目）" || ng "unreadable: $(mkdv e 'x')"
 [ "$(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')" = "pass " ] && ok "コードフェンスの中の [High] は数えない" || ng "fence"
-[ "$(mkdv g 'See the [High] item above: dv.js:1')" = "must-address parse:devin-review" ] && ok "行の途中の [High] は数えない（読めない出力として must-address）" || ng "inline"
-[ "$(mkdv g2 $'[Medium] dv.js:2 x\nThis relates to the [High] issue at dv.js:1.')" = "must-address parse:devin-review" ] && ok "読める行があっても、段の語が行の途中にあれば parse の自動項目を付ける" || ng "混在: $(mkdv g2 $'[Medium] dv.js:2 x\nthe [High] issue')"
+[ "$(mkdv g 'See the [High] item above: dv.js:1')" = "block parse:devin-review" ] && ok "行の途中の [High] は読めない出力として parse の自動項目にし、段は BLOCK にする" || ng "inline: $(mkdv g 'See the [High] item above: dv.js:1')"
+[ "$(mkdv g2 $'[Medium] dv.js:2 x\nThis relates to the [High] issue at dv.js:1.')" = "block parse:devin-review" ] && ok "読める行があっても、段の語が行の途中にあれば parse の自動項目を付ける（High なら BLOCK）" || ng "混在: $(mkdv g2 $'[Medium] dv.js:2 x\nthe [High] issue')"
 [ "$(mkdv g3 $'No problems found.\n- High: 0\n- Medium: 0\n- Low: 0')" = "pass " ] && ok "集計の行（- High: 0）は指摘として数えない" || ng "集計: $(mkdv g3 $'No problems found.\n- High: 0')"
 # 切り替えた Codex の結果で終了コードを決める。Codex を起動できなければ 1
 AI_REVIEW_DRY_FAIL="devin-review:fail,codex-review:other" AI_REVIEW_DRY_NO_CODEX=1 run --out .review-reports/dvf-nocx; rcn=$?
@@ -1320,7 +1322,7 @@ for f in '(High) dv.js:1 x' '**High** dv.js:1 x' 'High: dv.js:1 x' 'Severity: Hi
   [ "$(mkdv h2 "$f")" = "block " ] && ok "Devin の段の書き方「${f}」→ block" || ng "形「${f}」: $(mkdv h2 "$f")"
 done
 [ "$(mkdv h3 $'**Medium**: dv.js:2 x\nNo problems found.')" = "must-address " ] && ok "**Medium**: → must-address" || ng "medium 太字"
-[ "$(mkdv h4 $'No problems found.\nThe issue at dv.js:1 is [High] severity.')" = "must-address parse:devin-review" ] && ok "段の語があるのに読める行が無ければ、No problems found. があっても must-address" || ng "段の語だけ: $(mkdv h4 $'No problems found.\nx [High] y')"
+[ "$(mkdv h4 $'No problems found.\nThe issue at dv.js:1 is [High] severity.')" = "block parse:devin-review" ] && ok "段の語があるのに読める行が無ければ、No problems found. があっても must-address" || ng "段の語だけ: $(mkdv h4 $'No problems found.\nx [High] y')"
 [ "$(mkdv h5 $'No problems found.\nHighly unlikely to matter.')" = "pass " ] && ok "High で始まる普通の文は段にしない" || ng "普通の文: $(mkdv h5 $'No problems found.\nHighly unlikely.')"
 d="$T/dv-fb"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
@@ -1345,6 +1347,12 @@ case "$(cat "$T/fake-auth.log" 2>/dev/null)" in */ai-review-devin.*/home) ok "de
 grep -q '^ok devin-review' "$st" && grep -qx 'MODEL devin-review swe-2-1-high' "$st" && [ ! -e .review-reports/dvfake/devin-review.export.json ] && ok "偽の devin: export は一時フォルダに書き、モデルの確認が通る" || ng "dvfake: $(cat "$st")"
 touch "$T/fake-notlogged"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake2 >/dev/null 2>&1
 grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvfake2/status.txt && grep -q 'fake-auth-stderr' .review-reports/dvfake2/devin-review.setup.log && grep -q 'Devin にログインしていない' .review-reports/dvfake2/devin-review.setup.log && ok "準備のエラー出力と失敗の理由を同じ記録に追記する（上書きしない）" || ng "dvfake2: $(cat .review-reports/dvfake2/status.txt) / $(cat .review-reports/dvfake2/devin-review.setup.log 2>/dev/null)"
+# Devin の生の出力は一時フォルダに書き、確かめて伏せた後で出力先へ移す（中断しても出力先に生の出力が残らない）
+mkdir -p "$T/xdata3/devin"; echo 'api_key = "sk-INTERRUPTTOKENABCDEFGHIJ1234"' > "$T/xdata3/devin/credentials.toml"
+( XDG_DATA_HOME="$T/xdata3" AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_SLEEP=30 AI_REVIEW_DRY_DEVIN='[High] dv.js:1 sk-INTERRUPTTOKENABCDEFGHIJ1234' bash "$RR" --out .review-reports/dvint >/dev/null 2>&1 ) & rp=$!
+for _ in $(seq 1 100); do grep -q '^started devin-review' .review-reports/dvint/status.txt 2>/dev/null && break; sleep 0.2; done
+sleep 1; kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null
+[ ! -e .review-reports/dvint/devin-review.md ] && ok "Devin の実行中は出力先に devin-review.md を書かない（中断しても生の出力が残らない）" || ng "dvint: $(ls .review-reports/dvint)"
 # Devin の実行の間に作業コピーが変わったら（読み取り専用を戻されても）、結果を使わず切り替える
 AI_REVIEW_DRY_FAIL="devin-review:tamper" run --out .review-reports/dvtm; rct=$?
 grep -q '^FALLBACK devin-review -> codex-review (作業コピーが Devin の実行の間に変わった' .review-reports/dvtm/status.txt && grep -q '^ok codex-review' .review-reports/dvtm/status.txt && [ $rct -eq 0 ] && ok "作業コピーが変わったら Devin の結果を使わず Codex に切り替える" || ng "dvtm: rc=$rct $(cat .review-reports/dvtm/status.txt)"
@@ -1361,6 +1369,8 @@ grep -q '^FALLBACK devin-review -> codex-review (出力に Devin の認証の中
 d="$T/dv-fb3"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; : > "$d/codex-review.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"] in ("unavailable:devin-review","unavailable:codex-review") for i in d["auto_items"]), d' 2>/dev/null && ok "切り替え先の出力が空なら、未取得の項目を残す" || ng "fb3: $(python3 "$GP" summary --run "$d")"
+# 行の途中の High は BLOCK（parse の自動項目付き）
+[ "$(mkdv g4 '🔴 [High] dv.js:1 SQL injection')" = "block parse:devin-review" ] && ok "読めない形の High は BLOCK の parse の自動項目にする" || ng "g4: $(mkdv g4 '🔴 [High] dv.js:1 x')"
 # 記録: Devin の [High] は、source に devin-review を含む BLOCK の項目が無いと拒む
 AI_REVIEW_DRY_DEVIN='[High] dv.js:1 id を SQL に連結している（SQL インジェクション）' run --out .review-reports/dvr
 bash "$RG" --verdict pass --escalate false --escalation-done false --report .review-reports/dvr/report.md >"$T/rg.out" 2>&1 && ng "Devin の [High] を書き起こさずに記録できた" || { grep -q 'devin-review の結論は block' "$T/rg.out" && ok "Devin の [High] を書き起こさなければ記録を拒む" || ng "dvr: $(cat "$T/rg.out")"; }

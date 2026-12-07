@@ -295,13 +295,24 @@ _DEVIN_FORMS = [
     re.compile(r"^[*_`]*\(" + _SEV + r"\)", re.I),
     re.compile(r"^(?P<d>\*\*|__)" + _SEV + r"(?P=d)", re.I),
     re.compile(r"^[*_`]*" + _SEV + r"[*_`]*\s*[:：]", re.I),
-    re.compile(r"^[*_`]*severity[*_`]*\s*[:：]\s*[*_`\[(]*" + _SEV + r"\b", re.I),
+    re.compile(r"^[*_`]*severity[*_`]*\s*[:：][\s*_`\[(]*" + _SEV + r"\b", re.I),
 ]
 # 表の先頭のセルが段だけ（| High | path | … |）
 _DEVIN_CELL = re.compile(r"^\s*\|\s*[*_`\[(]*" + _SEV + r"[*_`\])]*\s*\|", re.I)
 # 段の付け方に見える語（行の途中でも）。これがあるのに上の形の行が 1 つも無ければ、読めない出力にする
-_DEVIN_LOOSE = re.compile(r"\[(?:high|medium|low)\]|\((?:high|medium|low)\)|\*\*(?:high|medium|low)\*\*|"
-                          r"severity\s*[:：]\s*\W*(?:high|medium|low)\b", re.I)
+_DEVIN_LOOSE = re.compile(r"\[(?P<a>high|medium|low)\]|\((?P<b>high|medium|low)\)|\*\*(?P<c>high|medium|low)\*\*|"
+                          r"severity\s*[:：]\s*\W*(?P<d>high|medium|low)\b|"
+                          r"\b(?P<e>high|medium|low)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b)", re.I)
+
+
+def _devin_loose(l):
+    """行の中の段に見える語。(見つかったか, その中に high があるか)"""
+    found = high = False
+    for m in _DEVIN_LOOSE.finditer(l):
+        found = True
+        if (m.group("a") or m.group("b") or m.group("c") or m.group("d") or m.group("e") or "").lower() == "high":
+            high = True
+    return found, high
 _DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.I)
 # 段の後ろが件数・none だけの行は集計の行で、指摘ではない（- High: 0、**Low:** none、| High | 0 |）
 _DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|no(?:ne)?\s+(?:issues|problems|findings)(?:\s+found)?)\.?", re.I)
@@ -341,8 +352,15 @@ def devin_line_severity(l):
     return devin_line_info(l)[0]
 
 
-def devin_loc(l):
-    """行の中の path:line。見つからなければ ("", None)"""
+_DEVIN_LOC_HEAD = re.compile(r"^[\s*_`:—–-]*([^\s`*_:()\[\]]+):(\d+)\b")
+
+
+def devin_loc(l, tail=None):
+    """行の中の path:line。段の直後（tail の先頭）にあればそれを使う。見つからなければ ("", None)"""
+    if tail is not None:
+        m = _DEVIN_LOC_HEAD.match(tail)
+        if m:
+            return m.group(1), int(m.group(2))
     m = _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)
     return (m.group(1), int(m.group(2))) if m else ("", None)
 
@@ -355,9 +373,9 @@ def devin_findings(text):
     """段の形の行を (段, 行, file, line) で返す（コードフェンスの中は数えない）"""
     out = []
     for l in _devin_lines(text):
-        sev = devin_line_severity(l)
+        sev, _, tail = devin_line_info(l)
         if sev:
-            f, ln = devin_loc(l)
+            f, ln = devin_loc(l, tail)
             out.append((sev, l.strip(), f, ln))
     return out
 
@@ -365,21 +383,31 @@ def devin_findings(text):
 def devin_levels(text):
     """段の形の行を数える。none は「No problems found.」の行があるか、loose は段に見える語が行の途中にあるか"""
     c = {"High": 0, "Medium": 0, "Low": 0}
-    none = loose = False
+    none = loose = loose_high = unlabeled = False
     for l in _devin_lines(text):
         sev, summary, tail = devin_line_info(l)
         if summary:
-            continue  # 集計の行（段の語があっても指摘ではない）
+            # 集計の行。件数が 1 以上なら、その段の指摘がどこかにある（読めない形で書かれている）
+            m = re.search(r"\d+", tail)
+            if m and int(m.group()) > 0:
+                loose = True
+                loose_high = loose_high or bool(re.search(r"high", l, re.I))
+            continue
         if sev:
             c[sev] += 1
-            if _DEVIN_LOOSE.search(tail):
-                loose = True  # 行頭の段の後ろに、別の段の語がある（1 行に複数の指摘をまとめた）
+            f, h = _devin_loose(tail)  # 行頭の段の後ろに、別の段の語がある（1 行に複数の指摘をまとめた）
+            loose, loose_high = loose or f, loose_high or h
         elif _DEVIN_NONE.match(l):
             none = True
-        elif _DEVIN_LOOSE.search(l):
-            loose = True
+        else:
+            f, h = _devin_loose(l)
+            loose, loose_high = loose or f, loose_high or h
+            if _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l):
+                unlabeled = True  # 段の無い path:line の行（段を付け忘れた指摘かもしれない）
     c["none"] = none
     c["loose"] = loose
+    c["loose_high"] = loose_high
+    c["unlabeled"] = unlabeled
     return c
 
 
@@ -388,13 +416,13 @@ def devin_verdict(text):
     High の行があれば block。段に見える語が行の途中にあれば、読める行や「No problems found.」があっても
     読めないものとする（[Medium] の行と、行の途中の [High] が混ざった出力を must-address だけで済ませない）"""
     lv = devin_levels(text)
-    if lv["High"]:
-        return "block", lv
+    if lv["High"] or lv["loose_high"]:
+        return "block", lv  # 読めない形でも High の語があれば BLOCK（呼び出し側が parse の自動項目も付ける）
     if lv["loose"]:
         return None, lv
     if lv["Medium"] or lv["Low"]:
         return "must-address", lv
-    if lv["none"]:
+    if lv["none"] and not lv["unlabeled"]:
         return "pass", lv
     return None, lv
 
@@ -452,8 +480,7 @@ def cmd_devin_cfg(a):
             "edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool", "mcp_read_resource", "browser_preview", "read_page_content",
             "Fetch(https://*)", "Fetch(http://*)", "Fetch(domain:*)"]
-    for d in sorted({a.out, os.path.realpath(a.out)}):
-        deny.append("Read(%s/**)" % d)
+    # 出力先の Read(...) の拒否は置かない（Devin の読み取りの道具は Read(...) を守らず、置くと出力先のパスを教えるだけになる）
     cfg = {
         "version": 1,
         "devin": {"org_id": org},
@@ -480,7 +507,12 @@ def cmd_devin_cfg(a):
 # Devin のシェルに許す git のサブコマンド（読み取りだけ）と、拒むオプション
 DEVIN_GIT_SUBCOMMANDS = ("log", "show", "diff", "status", "rev-parse", "ls-files", "blame", "merge-base", "cat-file")
 DEVIN_GIT_BAD_OPTS = ("--output", "--ext-diff", "--textconv", "--no-index", "--contents", "--exec", "--upload-pack",
-                      "--git-dir", "--work-tree", "--open-files-in-pager", "--paginate")
+                      "--git-dir", "--work-tree", "--open-files-in-pager", "--paginate",
+                      # 全オブジェクト・全 ref の列挙（alternates の先の、レビューしないブランチや stash まで読める）
+                      "--batch-all-objects", "--all", "--reflog", "--branches", "--tags", "--remotes", "--glob", "--unpacked",
+                      "--stdin", "--alternate-refs",
+                      # 署名の検証（gpg を呼ぶ）
+                      "--show-signature")
 _GITWRAP = """#!/bin/sh
 # /ai-review が Devin のシェルに置く門番の git（読み取りのサブコマンドだけを通す。書き出し・外部コマンドのオプションは拒む）
 case "$1" in
@@ -490,9 +522,11 @@ esac
 for a in "$@"; do
   case "$a" in
     %(bad)s) echo "ai-review: git option $a is not allowed in this review" >&2; exit 2 ;;
+    *%%G*) echo "ai-review: signature formats are not allowed in this review" >&2; exit 2 ;;
   esac
 done
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_PAGER=cat exec %(git)s -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= "$@"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_PAGER=cat exec %(git)s -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= \\
+  -c gpg.program=false -c gpg.x509.program=false -c gpg.ssh.program=false -c log.showSignature=false "$@"
 """
 
 
@@ -568,7 +602,9 @@ def _secret_values(path):
             src = f.read()
     except OSError:
         return []
-    vals = set(re.findall(r"""["']([^"'\n]{16,})["']""", src)) | set(re.findall(r"[A-Za-z0-9._\-+/=]{24,}", src))
+    # キーの名前に key・token・secret・password を含むものの値だけ（URL などの秘密でない値で切り替えない）
+    vals = set(m.group(2) for m in re.finditer(
+        r"""^\s*([\w.-]*(?:key|token|secret|password)[\w.-]*)\s*=\s*["']([^"'\n]{8,})["']""", src, re.I | re.M))
     return sorted(vals, key=len, reverse=True)
 
 
@@ -604,6 +640,10 @@ def cmd_devin_models(a):
         sys.exit(1)
     # status.txt に書く値なので、モデル名に使う文字だけに絞り、長さも切る（制御文字・空白・記号は ? にする）
     names = {re.sub(r"[^\w.-]", "?", n)[:100] for n in names}
+    if a.creds_name and a.creds_name in json.dumps(d):
+        # 会話の記録に認証のファイルの名前がある（道具で開いた）。結果を使わない
+        print(",".join(sorted(names)))
+        sys.exit(4)
     print(",".join(sorted(names)))
 
 
@@ -669,6 +709,14 @@ def summarize(run):
             continue
         sources[name] = {"level": v, "detail": "High=%d Medium=%d Low=%d" % (lv["High"], lv["Medium"], lv["Low"])}
         raise_to(v)
+        if lv["loose"]:
+            # 段に見える語が読めない形で書かれている（High の語があれば BLOCK）。生出力を読んで書き起こす
+            auto_items.append({
+                "source": "parse:" + name, "file": "", "line": None,
+                "tier": "BLOCK" if lv["loose_high"] else "MUST-ADDRESS",
+                "severity": "High" if lv["loose_high"] else "Medium",
+                "summary": "%s の出力に、決めた形ではない段の書き方がある。生出力を読んで指摘を書き起こす" % name,
+            })
 
     # 起動した（または失敗・未導入と記録された）のに出力を読めないレビュアー。残った側だけで PASS にさせず、
     # 未取得の項目にする。出力を読めたレビュアーには、古い status の行から付けない
@@ -1559,6 +1607,7 @@ def main():
     prd.set_defaults(fn=cmd_devin_redact)
     pdm = sp.add_parser("devin-models")
     pdm.add_argument("--export", required=True)
+    pdm.add_argument("--creds-name", default="")
     pdm.set_defaults(fn=cmd_devin_models)
 
     t = sp.add_parser("table-check")

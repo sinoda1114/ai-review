@@ -12,6 +12,8 @@ RG="$(dirname "$RR")/record-gate.sh"
 T="$(mktemp -d "${TMPDIR:-/tmp}/rr-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp 失敗" >&2; exit 2; }
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
+# ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない
+HANG=$((8000000 + $$)); export AI_REVIEW_DRY_HANG=$HANG
 ok(){ echo "  PASS $1"; pass=$((pass+1)); }
 ng(){ echo "  FAIL $1"; fail=$((fail+1)); }
 G(){ git -c user.email=t@t -c user.name=t "$@"; }
@@ -149,7 +151,7 @@ mkdir -p "$T/tmp8d"
 for _ in $(seq 1 50); do grep -q '^started devin-review' "$T/o8d/status.txt" 2>/dev/null && break; sleep 0.2; done
 sleep 1; kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; sleep 1
 grep -q '^TERM devin-review .*中断' "$T/o8d/status.txt" && grep -q '^KILL devin-review' "$T/o8d/status.txt" && ok "中断のときも SIGTERM の後、待ってから SIGKILL を送る" || ng "中断の止め方: $(cat "$T/o8d/status.txt")"
-pgrep -f 'sleep 6123' >/dev/null && { ng "中断した Devin の子が残った"; pkill -f 'sleep 6123'; } || ok "中断した Devin の子（SIGTERM を無視する）も止まる"
+pgrep -f "sleep $HANG" >/dev/null && { ng "中断した Devin の子が残った"; pkill -f "sleep $HANG"; } || ok "中断した Devin の子（SIGTERM を無視する）も止まる"
 [ -z "$(ls "$T/tmp8d" | grep '^ai-review-devin\.')" ] && ok "中断の後、読み取り専用にした作業コピーも消せる" || ng "残った: $(ls "$T/tmp8d")"
 
 echo "8e. Devin の後に Codex へ切り替えた後で止められても、切り替え先の Codex を止める（名前と PID の対応を保つ）"

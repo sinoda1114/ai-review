@@ -402,7 +402,7 @@ sys.path.insert(0, sys.argv[1])
 import gate
 cases = [
     # 行頭の段の行があっても、段に見える語が行の途中にあれば読めない出力にする（High の行があれば block）
-    ("[Medium] a.py:1 x\nThis relates to the [High] issue at a.py:2.", None),
+    ("[Medium] a.py:1 x\nThis relates to the [High] issue at a.py:2.", "block"),
     ("[High] a.py:1 x\nSee also the [Medium] note.", "block"),
     # 集計の行（件数・none）は指摘として数えない
     ("No problems found.\n- High: 0\n- Medium: 0\n**Low:** none", "pass"),
@@ -418,7 +418,7 @@ slow = time.time() - t0
 print("ok" if not bad and slow < 2 else (bad, slow))
 PY
 )"
-[ "$out" = "ok" ] && ok "gate.devin_verdict: 行の途中の段の語は読めない扱い、集計の行は数えない、長い行でも詰まらない" || ng "devin_verdict（3 回目）: $out"
+[ "$out" = "ok" ] && ok "gate.devin_verdict: 行の途中の段の語は読めない扱い（High なら block）、集計の行は数えない、長い行でも詰まらない" || ng "devin_verdict（3 回目）: $out"
 printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high\\u001b[31m x;rm"}, {"source": "agent", "model_name": "%s"}]}\n' "$(printf 'm%.0s' $(seq 1 300))" > "$T/ex.json"
 m="$(python3 -I "$GP" devin-models --export "$T/ex.json")"
 case "$m" in *$'\033'*|*' '*|*';'*) ng "devin-models が制御文字・空白・記号をそのまま出す: $m" ;; *) [ ${#m} -le 220 ] && ok "devin-models はモデル名の文字を絞り、長さも切る" || ng "devin-models の長さ: ${#m}" ;; esac
@@ -431,9 +431,9 @@ bad = []
 f = gate.devin_findings("[Medium] Dockerfile:12 runs as root")
 if not f or f[0][2] != "Dockerfile" or f[0][3] != 12:
     bad.append(("loc", f))
-for t, w in [("[Medium] a.py:1 x and also [High] b.py:2 y", None),
+for t, w in [("[Medium] a.py:1 x and also [High] b.py:2 y", "block"),
              ("No problems found.\n- [High]: 0\n- [Medium]: 0", "pass"),
-             ("[Low] a.py:3 see (High) risk", None)]:
+             ("[Low] a.py:3 see (High) risk", "block")]:
     v = gate.devin_verdict(t)[0]
     if v != w:
         bad.append((t, v, w))
@@ -457,5 +457,45 @@ rmdir "$T/mf/.devin"; mkfifo "$T/mf/d/p"; [ "$(python3 -I "$GP" devin-manifest -
 echo "22. Devin Cloud の設定を読ませない"
 echo '{"devin": {"org_id": "o"}}' > "$T/dcsrc.json"
 python3 -I "$GP" devin-cfg --src "$T/dcsrc.json" --dst "$T/dc.json" --out "$T" --model m && python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["read_config_from"]["cloud"] is False' "$T/dc.json" 2>/dev/null && ok "devin-cfg は read_config_from の cloud も false にする" || ng "devin-cfg の cloud: $(cat "$T/dc.json")"
+echo "23. Devin（5 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [
+    ("No problems found.\nexample.py:12 — High: init fails", "block"),           # 行の途中の High:
+    ("- **Severity:** High a.py:3 x", "block"),                                 # 装飾と空白の後の段
+    ("🔴 [High] a.py:3 x", "block"),                                             # 行頭の絵文字の後の段（読めない形でも High は block）
+    ("**1. [High]** a.py:3 x", "block"),
+    ("See the [High] item above: a.py:1", "block"),                              # 行の途中の High は block（parse の項目付き）
+    ("No problems found.\n- High: 1", "block"),                                  # 集計の行の件数が 1 以上
+    ("No problems found.\n1. a.py:3 SQL injection", None),                       # 段の無い指摘の行
+    ("No problems found.\n- High: 0", "pass"),
+]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+f = gate.devin_findings("[Medium] Dockerfile:12 runs as root, see README.md:4")
+if not f or (f[0][2], f[0][3]) != ("Dockerfile", 12):
+    bad.append(("loc-first", f))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 行の途中の High: を見る、装飾のずれた High は block、段の無い指摘の行は読めない扱い、位置は段の直後を使う" || ng "gate（5 回目）: $out"
+# 門番の git: 全オブジェクトの列挙と署名の検証（gpg を呼ぶ）を拒む
+for a in "cat-file --batch-all-objects --batch-check" "log --all" "log --reflog" "log --show-signature -1" "log --format=%G? -1" "log --branches" "log --glob=refs/*"; do
+  ( cd "$T/gwr" && "$gw" $a >/dev/null 2>&1 ) && ng "門番の git が「${a}」を通した" || ok "門番の git は「${a}」を拒む"
+done
+grep -q 'gpg.program=false' "$gw" && ok "門番の git は gpg を呼ばない設定で本物の git を動かす" || ng "門番の git の gpg の設定"
+# 伏せるのは、認証のファイルのうちキー・トークンの値だけ（URL などは伏せない）
+printf 'windsurf_api_key = "sk-ABCDEFGHIJKLMNOPQRSTUVWX"\napi_server_url = "https://server.example.invalid/api/v1"\n' > "$T/cr.toml"
+printf 'see https://server.example.invalid/api/v1\n' > "$T/cr1.txt"; printf 'leak sk-ABCDEFGHIJKLMNOPQRSTUVWX\n' > "$T/cr2.txt"
+python3 -I "$GP" devin-redact --secrets-from "$T/cr.toml" "$T/cr1.txt"; r1=$?
+python3 -I "$GP" devin-redact --secrets-from "$T/cr.toml" "$T/cr2.txt"; r2=$?
+[ $r1 -eq 0 ] && [ $r2 -eq 3 ] && ! grep -q sk-ABC "$T/cr2.txt" && ok "devin-redact はキーの値だけを伏せる（URL では切り替えない）" || ng "devin-redact: r1=$r1 r2=$r2 $(cat "$T/cr2.txt")"
+# export に認証のファイルを読んだ記録があれば見つける
+printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"name": "read", "args": {"path": "/x/data/devin/credentials.toml"}}]}]}\n' > "$T/ex2.json"
+python3 -I "$GP" devin-models --export "$T/ex2.json" --creds-name credentials.toml >/dev/null 2>&1; [ $? -eq 4 ] && ok "export に認証のファイルを読んだ記録があれば終了コード 4" || ng "export の認証の読み取り"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -89,7 +89,7 @@ if [ "$mode" = "branch" ]; then
       exit 1
     fi
   else
-    # push の根拠には通常の 2 本（own-review ‖ codex-review）の reviewed_sha.review が要る。
+    # push の根拠には通常の 2 本（own-review ‖ devin-review。使えなければ codex-review）の reviewed_sha.review が要る。
     # --security 単独の run は追加の深掘りで、それだけでは二重のレビューを経ていないので記録しない
     if [ -z "$report_dir" ] || [ ! -f "$report_dir/reviewed_sha.review" ]; then
       echo "レビューした SHA の記録（reviewed_sha.review）が見つかりません。--security 単独の実行は push の根拠になりません。" >&2
