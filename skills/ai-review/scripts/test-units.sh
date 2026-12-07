@@ -687,5 +687,48 @@ print("ok" if not bad else bad)
 PY
 )"
 [ "$out" = "ok" ] && ok "gate: 表のセル区切りを外してパスを読み、Critical・P0・Blocker・表の 2 列目・severity High を High の段にする" || ng "gate（10 回目）: $out"
+echo "29. Devin（11 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+# ファイル名の一部の _ や [ を削らない（対になった装飾だけを外す）
+for t, f in [("[Medium] _config.py:12 x", "_config.py"),
+             ("[Medium] `[slug]/page.tsx:12` x", "[slug]/page.tsx"),
+             ("[Medium] __init__.py:3 x", "__init__.py"),
+             ("[Medium] **app.py:3** x", "app.py"),
+             ("[Medium] (app.py:3) x", "app.py"),
+             ("[Medium] [app.py:3] x", "app.py"),
+             ("| Severity: Medium | auth/check.py:10 | x |", "auth/check.py"),
+             ("[High] src/auth/role checks.py:42 — x", "src/auth/role checks.py")]:
+    r = gate.devin_findings(t)
+    if not r or r[0][2] != f:
+        bad.append((t, r))
+# フェンスの外に読める指摘があっても、フェンスの中の path:line を伴う段の行は数える（High なら BLOCK）
+for t, w in [("[Medium] a.py:1 x\n```\n[High] b.py:2 SQL injection\n```", "block"),
+             ("No problems found.\n```\n[High] a.js:1 例\n```", "pass")]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: パスの先頭の _ や [ を残し、フェンスの中の指摘の行も数える" || ng "gate（11 回目）: $out"
+# 作業コピーの一覧は sha256
+mkdir -p "$T/mf2"; echo a > "$T/mf2/a"; python3 -I "$GP" devin-manifest --root "$T/mf2" --save "$T/mf2.json"
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert len(d["a"][1])==64, d' "$T/mf2.json" 2>/dev/null && ok "作業コピーの一覧は sha256 で比べる" || ng "manifest のハッシュ: $(cat "$T/mf2.json")"
+# 伏せ字・認証の確認: 認証のファイルを複数（更新の前の写しと今のもの）渡せる
+printf 'api_key = "OldOldOldOldOldOldOld0123"\n' > "$T/cr12.toml"; printf 'api_key = "NewNewNewNewNewNewNew0123"\n' > "$T/cr13.toml"
+printf 'x OldOldOldOldOldOldOld0123\n' > "$T/cr14.txt"
+python3 -I "$GP" devin-redact --secrets-from "$T/cr13.toml" --secrets-from "$T/cr12.toml" "$T/cr14.txt"; [ $? -eq 3 ] && ! grep -q OldOld "$T/cr14.txt" && ok "伏せ字: 更新の前の認証の値も伏せる" || ng "伏せ字（更新前）: $(cat "$T/cr14.txt")"
+printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git log"}}], "observation": "OldOldOldOldOldOldOld0123"}]}\n' > "$T/ex10.json"
+python3 -I "$GP" devin-models --export "$T/ex10.json" --creds-name x --secrets-from "$T/cr13.toml" --secrets-from "$T/cr12.toml" >/dev/null 2>&1; [ $? -eq 4 ] && ok "export に更新の前の認証の値があっても跡にする" || ng "export: 更新の前の値を見落とす"
+# 認証の名前の照合: data/devin/credentials.toml だけ（tools/devin/credentials.toml では捨てない）
+printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git diff -- tools/devin/credentials.toml"}}]}]}\n' > "$T/ex11.json"
+python3 -I "$GP" devin-models --export "$T/ex11.json" --creds-name data/devin/credentials.toml >/dev/null 2>&1; [ $? -eq 0 ] && ok "別の場所の devin/credentials.toml では捨てない" || ng "export: tools/devin/credentials.toml で捨てた"
+# escalation-check --local: ステージ済みだけの追加行も内容の判定に入れる
+r29="$T/r29"; mkdir -p "$r29" && ( cd "$r29" && git init -q -b main && echo x > a.js && G add . && G commit -qm init && echo 'eval(input)' >> a.js && G add a.js && git checkout -- a.js 2>/dev/null; echo x > a.js ) >/dev/null 2>&1
+( cd "$r29" && bash "$ESC" --local 2>/dev/null ) | grep -q 'eval' && ok "--local の判定は、ステージ済みだけの追加行も内容の判定に入れる" || ng "ステージ済みの追加行: $( cd "$r29" && bash "$ESC" --local 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

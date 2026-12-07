@@ -1479,9 +1479,9 @@ itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":
 bash "$RG" --verdict must-address --items "$itd" --escalate false --escalation-done false --report .review-reports/dvdd3/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==2, m' "$latest" 2>/dev/null && ok "同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけをまとめる" || ng "dvdd3: $(cat "$T/rg.out") $(jget must_address)"
 # --local: Codex に切り替える前に、作業ツリーの秘密情報を確かめ直す（Devin のコピーを確かめた後に足されたもの）
-AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_BEFORE_FALLBACK="touch .env.late && printf 'K=v\\n' > .env.late" run --local --out .review-reports/dvlate
+AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_BEFORE_FALLBACK="touch .env.late && printf 'K=v\\n' > .env.late" run --local --out .review-reports/dvlate; rcl=$?
 rm -f .env.late
-grep -q '^UNAVAILABLE codex-review (秘密情報' .review-reports/dvlate/status.txt && ! grep -q '^started codex-review' .review-reports/dvlate/status.txt && ok "--local で切り替える前に秘密情報が足されていたら、Codex を起動しない" || ng "dvlate: $(cat .review-reports/dvlate/status.txt)"
+[ $rcl -eq 1 ] && grep -q '^UNAVAILABLE codex-review (秘密情報' .review-reports/dvlate/status.txt && ! grep -q '^started codex-review' .review-reports/dvlate/status.txt && ok "--local で切り替える前に秘密情報が足されていたら、Codex を起動しない" || ng "dvlate: $(cat .review-reports/dvlate/status.txt)"
 # --local: ステージ済みの秘密情報のファイル（作業ツリーは HEAD と同じに戻したもの）も判定する
 G checkout -q -b dvst origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env; printf 'K=2\n' > .env; G add -f .env; printf 'K=1\n' > .env
 run --local --out .review-reports/dvst
@@ -1495,5 +1495,21 @@ grep -q '^FALLBACK devin-review -> codex-review (認証のファイルから伏�
 # 作業コピーと一緒に一覧（manifest）も書き換えられたら、一覧のハッシュの違いで見つけて切り替える
 AI_REVIEW_DRY_FAIL="devin-review:tampermf" run --out .review-reports/dvtm2
 grep -q '^FALLBACK devin-review -> codex-review (作業コピーの一覧（manifest）が Devin の実行の間に変わった' .review-reports/dvtm2/status.txt && ok "作業コピーと一緒に一覧も書き換えられたら切り替える" || ng "dvtm2: $(cat .review-reports/dvtm2/status.txt)"
+# ---- 11 周目の指摘 ----
+# --local: コピーの再判定にも、元の作業ツリーのプロジェクトの秘密情報のルールを当てる（ルールのファイルが ignore されていても）
+mkdir -p .ai-review; printf 'secret (^|/)mykey\\.cfg$\n' > .ai-review/escalation-rules.local.txt
+echo '.ai-review/' >> "$(git rev-parse --git-path info/exclude)"; echo 'k' > mykey.cfg
+run --local --out .review-reports/dvlr
+rm -rf .ai-review mykey.cfg; sed -i.bak '/^\.ai-review\/$/d' "$(git rev-parse --git-path info/exclude)"; rm -f "$(git rev-parse --git-path info/exclude).bak"
+grep -q '^UNAVAILABLE devin-review (devin disabled: Devin のコピーに秘密情報' .review-reports/dvlr/status.txt && ok "コピーの再判定にも、元のプロジェクトの秘密情報のルールを当てる" || ng "dvlr: $(cat .review-reports/dvlr/status.txt)"
+# --local: 未追跡のリンクは、リポジトリの中を指す相対リンクなら写し、外を指すなら切り替える
+ln -s /etc/hosts lnk-out
+run --local --out .review-reports/dvlo
+rm -f lnk-out
+grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvlo/status.txt && ok "--local の未追跡のリンクがリポジトリの外を指せば切り替える" || ng "dvlo: $(cat .review-reports/dvlo/status.txt)"
+ln -s dv.js lnk-in
+run --local --out .review-reports/dvli
+rm -f lnk-in
+! grep -q '^FALLBACK devin-review' .review-reports/dvli/status.txt && grep -q '^ok devin-review' .review-reports/dvli/status.txt && ok "--local の未追跡のリンクがリポジトリの中を指せば、リンクのまま写す" || ng "dvli: $(cat .review-reports/dvli/status.txt)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

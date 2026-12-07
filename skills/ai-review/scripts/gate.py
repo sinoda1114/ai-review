@@ -326,9 +326,9 @@ def _devin_unquote(t):
 
 def _devin_loose_tag(tail):
     """段の行の後ろの部分から、先頭の位置（path:line）と引用を外して、括弧・太字の段の語を探す"""
-    m = _DEVIN_LOC_HEAD.match(tail)
-    if m:
-        tail = tail[m.end():]
+    r = _devin_head_loc(tail)
+    if r:
+        tail = tail[r[2]:]
     tail = _devin_unquote(tail)
     found = high = False
     for mm in _DEVIN_LOOSE_TAG.finditer(tail):
@@ -404,21 +404,42 @@ def devin_line_severity(l):
 
 
 # パスには括弧を含みうる（src/auth/[id]/page.tsx、app/(group)/page.tsx）。先頭の ( と [ は、位置を括った書き方として外す
-_DEVIN_LOC_HEAD = re.compile(r"^[\s*_`:—–(\[|-]*([^\s`*:|]+?):(\d+)\b")
+_DEVIN_LOC_AT = re.compile(r"([^\s`*:|]+?):(\d+)\b")
 # 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
 # （「SQL injection in app.py:11」のような理由の文をパスにしない）
-_DEVIN_LOC_HEAD_SP = re.compile(r"^[\s*_:—–(\[|-]*(`?)([^`*:|\n]{1,300}?):(\d+)\b")
+_DEVIN_LOC_AT_SP = re.compile(r"([^`*:|\n]{1,300}?):(\d+)\b")
+_DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*")
+# 位置を囲む装飾（開きと閉じ）。対になっているときだけ外す（_config.py の _ や [slug] の [ はファイル名の一部）
+_DEVIN_LOC_WRAP = (("**", "**"), ("__", "__"), ("`", "`"), ("*", "*"), ("_", "_"), ("(", ")"), ("[", "]"))
+
+
+def _devin_loc_at(t, i):
+    """t[i:] の先頭の path:line。(path, line, 終わりの位置) か None。空白を含むパスはスラッシュを含むときだけ"""
+    m = _DEVIN_LOC_AT_SP.match(t, i)
+    if m and re.search(r"\s", m.group(1).strip()) and "/" in m.group(1):
+        return m.group(1).strip(), int(m.group(2)), m.end()
+    m = _DEVIN_LOC_AT.match(t, i)
+    return (m.group(1), int(m.group(2)), m.end()) if m else None
+
+
+def _devin_head_loc(tail):
+    """段の直後（tail の先頭）の path:line。(path, line, 終わりの位置) か None"""
+    i = _DEVIN_LOC_LEAD.match(tail).end()
+    for op, cl in _DEVIN_LOC_WRAP:
+        if tail.startswith(op, i):
+            r = _devin_loc_at(tail, i + len(op))
+            if r and tail.startswith(cl, r[2]):
+                return r[0], r[1], r[2] + len(cl)
+            break
+    return _devin_loc_at(tail, i)
 
 
 def devin_loc(l, tail=None):
     """行の中の path:line。段の直後（tail の先頭）にあればそれを使う。見つからなければ ("", None)"""
     if tail is not None:
-        m = _DEVIN_LOC_HEAD_SP.match(tail)
-        if m and re.search(r"\s", m.group(2).strip()) and "/" in m.group(2):
-            return m.group(2).strip(), int(m.group(3))
-        m = _DEVIN_LOC_HEAD.match(tail)
-        if m:
-            return m.group(1), int(m.group(2))
+        r = _devin_head_loc(tail)
+        if r:
+            return r[0], r[1]
     m = _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)
     return (m.group(1), int(m.group(2))) if m else ("", None)
 
@@ -447,10 +468,31 @@ def devin_findings(text):
     return out
 
 
+def _devin_fenced(text):
+    """コードフェンスの中の行"""
+    out, inside = [], False
+    for l in text.splitlines():
+        if _DEVIN_FENCE.match(l):
+            inside = not inside
+            continue
+        if inside:
+            out.append(l[:_DEVIN_MAX_LINE])
+    return out
+
+
 def devin_levels(text):
     """段の形の行を数える。none は「No problems found.」の行があるか、loose は段に見える語が行の途中にあるか"""
     c = {"High": 0, "Medium": 0, "Low": 0}
     none = loose = loose_high = unlabeled = False
+    # フェンスの外に指摘（段の行）があるときは、フェンスの中の path:line を伴う段の行も、読めない形の指摘として数える
+    # （指摘の一覧の一部をフェンスで囲んだ形。外が「No problems found.」だけなら、中は例のコードとして数えない）
+    outer = _devin_lines(text)
+    if any(devin_line_info(l)[0] for l in outer) and len(outer) < len(text.splitlines()):
+        for l in _devin_fenced(text):
+            sev, _, tail = devin_line_info(l)
+            if sev and devin_loc(l, tail)[1] is not None:
+                loose = True
+                loose_high = loose_high or sev == "High"
     for l in _devin_lines(text):
         sev, summary, tail = devin_line_info(l)
         if summary:
@@ -649,7 +691,7 @@ def cmd_devin_gitwrap(a):
 
 def _manifest(root):
     """root の下（.git を含む）の項目を {相対パス: [種類, 中身]} で返す。git は使わない（植えられた設定で動かない）。
-    普通のファイルは sha1、リンクは指す先、ディレクトリはモード。それ以外（FIFO・ソケットなど）は unchecked"""
+    普通のファイルは sha256、リンクは指す先、ディレクトリはモード。それ以外（FIFO・ソケットなど）は unchecked"""
     import hashlib, stat
     out, unchecked = {}, []
     for dp, dns, fns in os.walk(root, followlinks=False):
@@ -662,7 +704,7 @@ def _manifest(root):
             elif stat.S_ISDIR(st.st_mode):
                 out[rel] = ["dir", oct(st.st_mode & 0o7777)]
             elif stat.S_ISREG(st.st_mode):
-                h = hashlib.sha1()
+                h = hashlib.sha256()
                 with open(p, "rb") as f:
                     for b in iter(lambda: f.read(1 << 20), b""):
                         h.update(b)
@@ -716,17 +758,27 @@ def _secret_values(path):
     return sorted(vals, key=len, reverse=True)
 
 
+def _secret_values_all(paths, allow_missing):
+    """複数の認証のファイル（更新の前の写しと今のもの）から伏せる値を集める。読めなければ OSError"""
+    vals = set()
+    for p in paths:
+        try:
+            vals |= set(_secret_values(p))
+        except (OSError, UnicodeDecodeError):
+            if allow_missing and not os.path.lexists(p):
+                continue
+            raise OSError(p)
+    return sorted(vals, key=len, reverse=True)
+
+
 def cmd_devin_redact(a):
     """指定したファイルの中の、認証の値を [REDACTED] に置き換える。
     終了コード: 0 = 確かめて何も無い、3 = 見つけて伏せた、5 = 確かめられない（認証のファイルや対象を読み書きできない）。
     --allow-missing のときだけ、認証のファイルが無いことを「伏せる値が無い」とみなす（ダミー実行のテスト用）"""
     try:
-        vals = _secret_values(a.secrets_from)
-    except (OSError, UnicodeDecodeError):
-        if a.allow_missing and not os.path.lexists(a.secrets_from):
-            vals = []
-        else:
-            sys.exit(5)
+        vals = _secret_values_all(a.secrets_from, a.allow_missing)
+    except OSError:
+        sys.exit(5)
     found = False
     for p in a.files:
         if not os.path.exists(p):
@@ -799,12 +851,9 @@ def cmd_devin_models(a):
     if a.secrets_from and not touched:
         # export のどこか（道具の出力を含む）に認証の値そのものがある（回答で形を変えても、道具の出力には生の値が残る）
         try:
-            vals = _secret_values(a.secrets_from)
-        except (OSError, UnicodeDecodeError):
-            if a.allow_missing and not os.path.lexists(a.secrets_from):
-                vals = []
-            else:
-                sys.exit(1)
+            vals = _secret_values_all(a.secrets_from, a.allow_missing)
+        except OSError:
+            sys.exit(1)
         text = raw + "\n" + json.dumps(d, ensure_ascii=False)
         touched = any(v in text for v in vals)
     print(",".join(sorted(names)))
@@ -1839,14 +1888,14 @@ def main():
     pmf.add_argument("--compare", default="")
     pmf.set_defaults(fn=cmd_devin_manifest)
     prd = sp.add_parser("devin-redact")
-    prd.add_argument("--secrets-from", required=True)
+    prd.add_argument("--secrets-from", action="append", required=True)
     prd.add_argument("--allow-missing", action="store_true")
     prd.add_argument("files", nargs="*")
     prd.set_defaults(fn=cmd_devin_redact)
     pdm = sp.add_parser("devin-models")
     pdm.add_argument("--export", required=True)
     pdm.add_argument("--creds-name", action="append", default=[])
-    pdm.add_argument("--secrets-from", default="")
+    pdm.add_argument("--secrets-from", action="append", default=[])
     pdm.add_argument("--allow-missing", action="store_true")
     pdm.set_defaults(fn=cmd_devin_models)
     pdn = sp.add_parser("devin-count")
