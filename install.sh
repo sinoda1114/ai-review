@@ -46,7 +46,8 @@ check() {  # <コマンド> <必須|任意> <説明>
 check git 必須 "git"
 check python3 必須 "記録と判定に使う。標準ライブラリだけで動く"
 check claude 必須 "Claude Code CLI。自前観点のレビュアーを動かす"
-check codex 任意 "Codex CLI。無いと Claude 側だけになり、毎回「未取得」の項目が付く"
+check devin 任意 "Devin CLI（SWE-2.1）。二重レビューのもう一方。無いと Codex に切り替える。devin auth login でログインしておく"
+check codex 任意 "Codex CLI。Devin を使えないときの切り替え先。Devin も Codex も無いと Claude 側だけになり、毎回「未取得」の項目が付く"
 [ $missing -eq 0 ] || { echo "必須のコマンドが足りないため中断します" >&2; exit 1; }
 
 case "$HOME" in

@@ -448,6 +448,7 @@ PATH="$T/bin-noclaude" HOME="$T/home11" GIT_CONFIG_GLOBAL="$T/home11/.gitconfig"
 
 echo "5. 前提の確認"
 grep -q "python3" "$T/out" && grep -qi "codex" "$T/out" && ok "python3 と Codex CLI の有無を表示する" || ng "前提の表示: $(head -5 "$T/out")"
+grep -qi "devin" "$T/out" && ok "Devin CLI の有無も表示する" || ng "Devin の表示: $(head -6 "$T/out")"
 
 [ ! -e "$root/skills/ai-review/ai-review" ] && ok "テストの後、リポジトリの中にスキルの複製ができていない" || ng "skills/ai-review/ai-review ができた"
 echo "== PASS $pass / FAIL $fail =="
