@@ -80,7 +80,7 @@ Claude 側の道具は `Read,Grep,Glob,読み取り系の git サブコマンド
 
 未コミットの変更はレビューされず、push にも含まれない。開始時の件数が `status.txt` の `uncommitted=N` に残るので、N > 0 なら結論に「未コミット N 件はレビュー対象外で、この push にも含まれない」と書く。
 
-`--local` のとき、自前観点は自分で `git diff --cached`・`git diff`・未追跡ファイルを読み、Devin は未コミットの状態を写した使い捨てのコピー（HEAD のコピーに `git diff --binary HEAD` を当て、未追跡のファイルを写したもの。ステージ済みの変更も未ステージとして見える）で同じように読み、Codex（切り替えたとき）は `--uncommitted` で全部を見る。v2 のように index へ `git add -A` する必要はない（**index に触れない**）。
+`--local` のとき、自前観点は自分で `git diff --cached`・`git diff`・未追跡ファイルを読み、Devin は未コミットの状態を写した使い捨てのコピー（HEAD のコピーに、ステージ済みの差分を `git apply --index` で index と作業ツリーに、未ステージの差分を作業ツリーに当て、未追跡のファイルを写したもの。未追跡の一覧は秘密情報の判定と同じ除外規則で取る）で同じように読み、Codex（切り替えたとき）は `--uncommitted` で全部を見る。v2 のように index へ `git add -A` する必要はない（**index に触れない**）。
 
 ## 3. 実行フロー
 
