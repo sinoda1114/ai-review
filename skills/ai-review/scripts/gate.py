@@ -458,7 +458,8 @@ def cmd_devin_cfg(a):
         "version": 1,
         "devin": {"org_id": org},
         "shell": {"setup_complete": True},
-        "read_config_from": {k: False for k in ("agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed")},
+        # cloud: Devin Cloud（組織）の設定も読ませない
+        "read_config_from": {k: False for k in ("agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed", "cloud")},
         "permissions": {"allow": allow, "deny": deny},
         "mcpServers": {},
         "sandbox": {"allowed_domains": ["no-network.invalid"], "denied_domains": ["*"], "network_mode": "limited"},

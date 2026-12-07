@@ -1166,7 +1166,7 @@ python3 - .review-reports/dv1/devin-review.config.json "$(pwd -P)/.review-report
 import json, sys
 c = json.load(open(sys.argv[1]))
 assert c["version"] == 1 and c["devin"]["org_id"] and c["shell"] == {"setup_complete": True}
-assert set(c["read_config_from"]) == {"agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed"}
+assert set(c["read_config_from"]) == {"agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed", "cloud"}
 assert not any(c["read_config_from"].values())
 a = c["permissions"]["allow"]
 assert a[:3] == ["read", "grep", "glob"], a

@@ -454,5 +454,8 @@ python3 -I "$GP" devin-manifest --root "$T/mf" --save "$T/mf.json" && [ "$(pytho
 echo b > "$T/mf/.git/config"; [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "changed" ] && ok "manifest: .git の中の変更も changed" || ng "manifest: .git の変更を見落とす"
 echo g > "$T/mf/.git/config"; mkdir -p "$T/mf/.devin"; [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "changed" ] && ok "manifest: 増えたディレクトリも changed" || ng "manifest: 増えたものを見落とす"
 rmdir "$T/mf/.devin"; mkfifo "$T/mf/d/p"; [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "unchecked" ] && ok "manifest: 普通のファイルとリンク以外は unchecked（FIFO を読まない）" || ng "manifest: FIFO の扱い"
+echo "22. Devin Cloud の設定を読ませない"
+echo '{"devin": {"org_id": "o"}}' > "$T/dcsrc.json"
+python3 -I "$GP" devin-cfg --src "$T/dcsrc.json" --dst "$T/dc.json" --out "$T" --model m && python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["read_config_from"]["cloud"] is False' "$T/dc.json" 2>/dev/null && ok "devin-cfg は read_config_from の cloud も false にする" || ng "devin-cfg の cloud: $(cat "$T/dc.json")"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
