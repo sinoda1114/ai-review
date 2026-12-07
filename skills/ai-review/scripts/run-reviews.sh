@@ -68,6 +68,8 @@ DEVIN_DEEP_MODEL="swe-2-1-max"
 DEVIN_DEEP_TIMEOUT=1800
 # レビュー対象の木にあれば Devin を起動しない設定のディレクトリ（Devin や同系統のツールが読みうる指示・設定）
 DEVIN_CFG_DIRS=".devin .cognition .agents .windsurf"
+# 同じく、作業コピーの中にあれば Devin を起動しないファイル（MCP のサーバーの定義。.vscode/mcp.json なども名前で拾う）
+DEVIN_CFG_FILES=".mcp.json mcp.json"
 # 自前観点に許す道具（読み取り + 読み取り系の git サブコマンドのみ）と、明示的に禁じる道具。
 # Bash(git:*) にしない: `git -c core.fsmonitor=<cmd> status` などで任意のコマンドを実行でき、
 # git config で共有の .git/config（ai-review.skip、core.hooksPath）も書き換えられる（2026-09-23 に実測）。
@@ -659,7 +661,7 @@ run_bg() {
       case "$name:$(dry_fail_mode "$name")" in
         devin-*:empty) ( : > "$rout/$name.md" ) & ;;
         # 上限まで終わらない Devin。SIGTERM を無視する子を持たせ、プロセスグループごと SIGKILL で止まるかを試す
-        devin-*:timeout) : > "$rout/$name.md"; h="${AI_REVIEW_DRY_HANG:-6123}"
+        devin-*:timeout) : > "$rout/$name.md"; h="${AI_REVIEW_DRY_HANG:-6123}"; case "$h" in ''|*[!0-9]*) h=6123 ;; esac
           ( exec "${devin_wrap[@]}" sh -c "trap '' TERM; sleep $h & exec sleep $((h + 1))" ) & ;;
         devin-*:model|devin-*:tamper|devin-*:fifo) ( dry_write "$name" "$@" ) & ;;
         *) ( dry_fail "$name" ) & ;;
@@ -816,17 +818,21 @@ devin_env() {
 # 動く場所は一時フォルダの空の HOME（利用者の作業ツリーで動かすと、その場所のプロジェクトの設定を読みうる）
 devin_logged_in() {
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
-  local o e=() a
+  local o e=() a ap
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$1")
   # 背景で動かして wait で待つ（前景のコマンドの間は trap が後回しになり、中断の片づけが最大 60 秒遅れる）
-  "$py" -I -c 'import subprocess, sys
+  # setsid したグループで動かし、devin_pgs に入れる（中断のときに後片づけが止める）
+  "${devin_wrap[@]}" "$py" -I -c 'import subprocess, sys
 try:
     r = subprocess.run(sys.argv[2:], cwd=sys.argv[1], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     print(r.stdout)
     sys.stderr.write(r.stderr)
 except Exception as e:
     sys.stderr.write("devin auth status: %s\n" % e)' "$1/home" env -i "${e[@]}" "$devin_bin" auth status --process-model in-process > "$1/auth.out" 2>>"$2" &
-  wait "$!"
+  local ap=$!
+  devin_pgs="$devin_pgs $ap"
+  wait "$ap"
+  reap_devin_pg "$ap"
   o="$(cat "$1/auth.out" 2>/dev/null)"
   case "$o" in "Logged in"*) return 0 ;; esac
   return 1
@@ -911,7 +917,7 @@ devin_cfg_near() {
 # 作業コピーの中（動く場所より下も含む。.git は除く）の、設定のディレクトリの名前の項目（リンクも数える）を 1 つ出す。<作業コピー>
 devin_cfg_below() {
   local n args=()
-  for n in $DEVIN_CFG_DIRS; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-name "$n"); done
+  for n in $DEVIN_CFG_DIRS $DEVIN_CFG_FILES; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-name "$n"); done
   ( cd "$1" && find . -path ./.git -prune -o \( "${args[@]}" \) -print 2>/dev/null ) | sed -n '1s|^\./||p'
 }
 # レビューする木の .gitattributes に filter= があれば、そのパスを出す（LFS・git-crypt などはコピーにポインタや暗号文しか入らない）。
@@ -1027,6 +1033,10 @@ prep_devin() {
   fi
   if [ -n "$why" ]; then
     echo "理由: $why" >> "$log"   # エラー出力の後ろに追記する（上書きしない）
+    # エラー出力（devin auth status など）にも認証の値を伏せる。確かめられなければ理由だけを残す
+    local ro=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && ro=(--allow-missing)
+    "$py" -I "$gate_py" devin-redact ${ro[@]+"${ro[@]}"} --secrets-from "$devin_data_real/devin/credentials.toml" "$log" >/dev/null 2>&1
+    case $? in 0|3) ;; *) printf '理由: %s\n（エラー出力は、認証の値を伏せたことを確かめられないので残さない）\n' "$why" > "$log" ;; esac
     devin_fallback_line "$name" "$why"; eval "dvst_$v=fallback"; return
   fi
   rm -f "$log"
@@ -1167,6 +1177,7 @@ wait_group "$pids" "$names"
 # （<名前>.failed.* に移す。gate.py は <名前>.md を結果として読み、FALLBACK の行で切り替え先の Codex を数える。
 # <名前>.failed.md に段の行があれば、捨てた実行の指摘として自動の項目にする）
 # 名前と PID は同じ位置で詰める（中断の処理が位置で対応させるため）
+redact_opt=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && redact_opt=(--allow-missing)   # ダミー実行では認証のファイルが無くてよい
 keep=""; keep_p=""; fb_list=""; fb_names=""; set -- $pids
 for n in $names; do
   p="${1:-}"; [ $# -gt 0 ] && shift
@@ -1174,15 +1185,21 @@ for n in $names; do
   reap_devin_pg "$p"   # 検査の前に、グループの残りを止める（検査の後に書き足させない）
   # 生の出力は一時フォルダにある。認証の値を伏せてから出力先へ移す（仕込まれた指示で読ませて書かせる経路）
   eval "dd=\${dvd_$(vn "$n"):-}"
-  if "$py" -I "$gate_py" devin-redact --secrets-from "$devin_data_real/devin/credentials.toml" "$dd/$n.md" "$dd/$n.err" 2>/dev/null; then
-    red=0
+  rr=0; "$py" -I "$gate_py" devin-redact ${redact_opt[@]+"${redact_opt[@]}"} --secrets-from "$devin_data_real/devin/credentials.toml" "$dd/$n.md" "$dd/$n.err" 2>/dev/null || rr=$?
+  # 道具の呼び出しで認証のファイルを開こうとした跡（伏せ字は完全一致だけなので、base64 などの形は見つけられない）
+  cr=0; [ -f "$dd/$n.export.json" ] && { "$py" -I "$gate_py" devin-models --export "$dd/$n.export.json" --creds-name credentials.toml >/dev/null 2>&1 || cr=$?; }
+  if [ $rr -ne 0 ] || [ $cr -eq 4 ]; then
+    # 認証に触れたか、伏せたことを確かめられない出力は、出力先に移さずに消す（.failed.md も作らない）。status には理由だけ
+    rm -f "$dd/$n.md" "$dd/$n.err"; rm -f "$out/$n.md" "$out/$n.err"
+    if [ $rr -eq 3 ]; then why="出力に Devin の認証の中身があった（出力は残さない）"
+    elif [ $rr -ne 0 ]; then why="伏せ字を確かめられない（出力は残さない）"
+    else why="会話の記録に認証のファイルを開こうとした跡がある（出力は残さない）"; fi
   else
-    red=1
+    for x in md err; do
+      if [ -f "$dd/$n.$x" ]; then mv -f "$dd/$n.$x" "$out/$n.$x" 2>/dev/null || { rm -f "$out/$n.$x"; : > "$out/$n.$x"; }; else : > "$out/$n.$x"; fi
+    done
+    why="$(devin_check "$n")"
   fi
-  for x in md err; do
-    if [ -f "$dd/$n.$x" ]; then mv -f "$dd/$n.$x" "$out/$n.$x" 2>/dev/null || { rm -f "$out/$n.$x"; : > "$out/$n.$x"; }; else : > "$out/$n.$x"; fi
-  done
-  if [ $red -eq 0 ]; then why="$(devin_check "$n")"; else why="出力に Devin の認証の中身があった（伏せた）"; fi
   if [ -z "$why" ]; then keep="$keep $n"; keep_p="$keep_p $p"; continue; fi
   for x in md err; do
     if [ -e "$out/$n.$x" ]; then mv -f "$out/$n.$x" "$out/$n.failed.$x" 2>/dev/null || rm -f "$out/$n.$x"; fi

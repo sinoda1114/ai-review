@@ -305,6 +305,23 @@ _DEVIN_LOOSE = re.compile(r"\[(?P<a>high|medium|low)\]|\((?P<b>high|medium|low)\
                           r"\b(?P<e>high|medium|low)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b)", re.I)
 
 
+# 段の行の後ろ（理由の部分）で数える段の語。散文の「high:」や位置（config/high:12）は数えない
+_DEVIN_LOOSE_TAG = re.compile(r"\[(high|medium|low)\]|\((high|medium|low)\)|\*\*(high|medium|low)\*\*", re.I)
+
+
+def _devin_loose_tag(tail):
+    """段の行の後ろの部分から、先頭の位置（path:line）を外して、括弧・太字の段の語を探す"""
+    m = _DEVIN_LOC_HEAD.match(tail)
+    if m:
+        tail = tail[m.end():]
+    found = high = False
+    for mm in _DEVIN_LOOSE_TAG.finditer(tail):
+        found = True
+        if (mm.group(1) or mm.group(2) or mm.group(3)).lower() == "high":
+            high = True
+    return found, high
+
+
 def _devin_loose(l):
     """行の中の段に見える語。(見つかったか, その中に high があるか)"""
     found = high = False
@@ -395,7 +412,7 @@ def devin_levels(text):
             continue
         if sev:
             c[sev] += 1
-            f, h = _devin_loose(tail)  # 行頭の段の後ろに、別の段の語がある（1 行に複数の指摘をまとめた）
+            f, h = _devin_loose_tag(tail)  # 行頭の段の後ろに、別の段の語がある（1 行に複数の指摘をまとめた）
             loose, loose_high = loose or f, loose_high or h
         elif _DEVIN_NONE.match(l):
             none = True
@@ -514,18 +531,26 @@ DEVIN_GIT_BAD_OPTS = ("--output", "--ext-diff", "--textconv", "--no-index", "--c
                       # 署名の検証（gpg を呼ぶ）
                       "--show-signature")
 _GITWRAP = """#!/bin/sh
-# /ai-review が Devin のシェルに置く門番の git（読み取りのサブコマンドだけを通す。書き出し・外部コマンドのオプションは拒む）
+# /ai-review が Devin のシェルに置く門番の git（読み取りのサブコマンドだけを通す。書き出し・外部コマンド・全 ref の列挙の
+# オプションは、省略形（git の parse-options は一意な先頭部分を受け付ける）も含めて拒む）
 case "$1" in
   %(subs)s) ;;
   *) echo "ai-review: git $1 is not allowed in this review" >&2; exit 2 ;;
 esac
+sub="$1"
 for a in "$@"; do
   case "$a" in
     %(bad)s) echo "ai-review: git option $a is not allowed in this review" >&2; exit 2 ;;
     *%%G*) echo "ai-review: signature formats are not allowed in this review" >&2; exit 2 ;;
   esac
+  # cat-file はオブジェクトを 1 つ読む形（-p・-t・-s・-e）だけ（--batch 系は全オブジェクトを読める）
+  if [ "$sub" = cat-file ]; then
+    case "$a" in cat-file|-p|-t|-s|-e) ;; -*) echo "ai-review: git cat-file $a is not allowed in this review" >&2; exit 2 ;; esac
+  fi
 done
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_PAGER=cat exec %(git)s -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= \\
+# 呼び出し元の環境（GIT_EXTERNAL_DIFF・GIT_DIR・GIT_CONFIG_COUNT など）は渡さない
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:-/nonexistent}" LANG=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_PAGER=cat \\
+  %(git)s -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= \\
   -c gpg.program=false -c gpg.x509.program=false -c gpg.ssh.program=false -c log.showSignature=false "$@"
 """
 
@@ -537,8 +562,15 @@ def _sh_quote(x):
 def cmd_devin_gitwrap(a):
     """門番の git を書く（読み取り専用にする）"""
     os.makedirs(os.path.dirname(a.dst) or ".", exist_ok=True)
+    # 禁止するオプションの、3 文字目以降のすべての先頭部分（--b・--ba・…・--batch-all-objects）と、その =値 の形
+    pats = []
+    for o in DEVIN_GIT_BAD_OPTS:
+        for k in range(3, len(o) + 1):
+            for x in (o[:k], o[:k] + "=*"):
+                if x not in pats:
+                    pats.append(x)
     body = _GITWRAP % {"subs": "|".join(DEVIN_GIT_SUBCOMMANDS),
-                       "bad": "|".join(o + "|" + o + "=*" for o in DEVIN_GIT_BAD_OPTS),
+                       "bad": "|".join(pats),
                        "git": _sh_quote(a.git)}
     with open(a.dst, "w", encoding="utf-8") as f:
         f.write(body)
@@ -596,37 +628,66 @@ def cmd_devin_manifest(a):
 
 
 def _secret_values(path):
-    """認証のファイルから、伏せる値（16 文字以上の引用符の中身と、24 文字以上のトークンらしい語）を取る"""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            src = f.read()
-    except OSError:
-        return []
-    # キーの名前に key・token・secret・password を含むものの値だけ（URL などの秘密でない値で切り替えない）
+    """認証のファイルから、伏せる値を取る。読めなければ OSError を上げる（伏せたことを確かめられないので）。
+    キーの名前に key・token・secret・password を含む 8 文字以上の値と、キーに関係なく 16 文字以上の値
+    （URL（:// を含むもの）は除く。秘密でない値で切り替えない）"""
+    with open(path, encoding="utf-8", errors="strict") as f:
+        src = f.read()
     vals = set(m.group(2) for m in re.finditer(
         r"""^\s*([\w.-]*(?:key|token|secret|password)[\w.-]*)\s*=\s*["']([^"'\n]{8,})["']""", src, re.I | re.M))
+    vals |= {v for v in re.findall(r"""=\s*["']([^"'\n]{16,})["']""", src) if "://" not in v}
     return sorted(vals, key=len, reverse=True)
 
 
 def cmd_devin_redact(a):
-    """指定したファイルの中の、認証の値を [REDACTED] に置き換える。見つかれば終了コード 3"""
-    vals = _secret_values(a.secrets_from)
+    """指定したファイルの中の、認証の値を [REDACTED] に置き換える。
+    終了コード: 0 = 確かめて何も無い、3 = 見つけて伏せた、5 = 確かめられない（認証のファイルや対象を読み書きできない）。
+    --allow-missing のときだけ、認証のファイルが無いことを「伏せる値が無い」とみなす（ダミー実行のテスト用）"""
+    try:
+        vals = _secret_values(a.secrets_from)
+    except (OSError, UnicodeDecodeError):
+        if a.allow_missing and not os.path.lexists(a.secrets_from):
+            vals = []
+        else:
+            sys.exit(5)
     found = False
     for p in a.files:
+        if not os.path.exists(p):
+            continue
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
                 t = f.read()
+            n = t
+            for v in vals:
+                n = n.replace(v, "[REDACTED]")
+            if n != t:
+                found = True
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(n)
         except OSError:
-            continue
-        n = t
-        for v in vals:
-            n = n.replace(v, "[REDACTED]")
-        if n != t:
-            found = True
-            with open(p, "w", encoding="utf-8") as f:
-                f.write(n)
+            sys.exit(5)
     if found:
         sys.exit(3)
+
+
+def _tool_args_mention(steps, name):
+    """エージェントの手の道具の呼び出し（tool_calls[].arguments）の文字列に name があるか"""
+    def strings(x):
+        if isinstance(x, str):
+            yield x
+        elif isinstance(x, dict):
+            for v in x.values():
+                yield from strings(v)
+        elif isinstance(x, list):
+            for v in x:
+                yield from strings(v)
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        for tc in st.get("tool_calls") or []:
+            if isinstance(tc, dict) and any(name in v for v in strings(tc.get("arguments", tc.get("args")))):
+                return True
+    return False
 
 
 def cmd_devin_models(a):
@@ -640,8 +701,9 @@ def cmd_devin_models(a):
         sys.exit(1)
     # status.txt に書く値なので、モデル名に使う文字だけに絞り、長さも切る（制御文字・空白・記号は ? にする）
     names = {re.sub(r"[^\w.-]", "?", n)[:100] for n in names}
-    if a.creds_name and a.creds_name in json.dumps(d):
-        # 会話の記録に認証のファイルの名前がある（道具で開いた）。結果を使わない
+    if a.creds_name and _tool_args_mention(steps, a.creds_name):
+        # 道具の呼び出しの引数に認証のファイルの名前がある（道具で開こうとした）。結果を使わない
+        # （道具の出力・本文・指示は見ない。差分に名前が出てくるだけのリポジトリで毎回捨てないように）
         print(",".join(sorted(names)))
         sys.exit(4)
     print(",".join(sorted(names)))
@@ -748,12 +810,23 @@ def summarize(run):
         if not text.strip():
             continue
         reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
-        for sev, line, f, ln in devin_findings(text):
+        found = devin_findings(text)
+        for sev, line, f, ln in found:
             tier = "BLOCK" if sev == "High" else "MUST-ADDRESS"
             raise_to("block" if tier == "BLOCK" else "must-address")
             auto_items.append({
                 "source": "discarded:" + name, "file": f, "line": ln, "tier": tier, "severity": sev,
                 "summary": "捨てた %s の実行（%s）の指摘: %s。切り替え先の結果と突き合わせ、コードで確かめる" % (name, reason, line[:300]),
+            })
+        lv = devin_levels(text)
+        if lv["loose"] and not (lv["loose_high"] and any(x[0] == "High" for x in found)):
+            # 決めた形ではない段の書き方（行の途中の [High] など）。通常の結果と同じく High の語があれば BLOCK
+            tier = "BLOCK" if lv["loose_high"] else "MUST-ADDRESS"
+            raise_to("block" if tier == "BLOCK" else "must-address")
+            auto_items.append({
+                "source": "discarded:" + name, "file": "", "line": None, "tier": tier,
+                "severity": "High" if lv["loose_high"] else "Medium",
+                "summary": "捨てた %s の実行（%s）の出力に、決めた形ではない段の書き方がある。生出力（%s.failed.md）を読んで書き起こす" % (name, reason, name),
             })
     for name, w in why.items():
         if read(os.path.join(run, name + ".md")).strip():
@@ -1603,6 +1676,7 @@ def main():
     pmf.set_defaults(fn=cmd_devin_manifest)
     prd = sp.add_parser("devin-redact")
     prd.add_argument("--secrets-from", required=True)
+    prd.add_argument("--allow-missing", action="store_true")
     prd.add_argument("files", nargs="*")
     prd.set_defaults(fn=cmd_devin_redact)
     pdm = sp.add_parser("devin-models")

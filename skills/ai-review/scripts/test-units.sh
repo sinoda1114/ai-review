@@ -497,5 +497,41 @@ python3 -I "$GP" devin-redact --secrets-from "$T/cr.toml" "$T/cr2.txt"; r2=$?
 # export に認証のファイルを読んだ記録があれば見つける
 printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"name": "read", "args": {"path": "/x/data/devin/credentials.toml"}}]}]}\n' > "$T/ex2.json"
 python3 -I "$GP" devin-models --export "$T/ex2.json" --creds-name credentials.toml >/dev/null 2>&1; [ $? -eq 4 ] && ok "export に認証のファイルを読んだ記録があれば終了コード 4" || ng "export の認証の読み取り"
+echo "24. Devin（6 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("[Low] config/high:12 Fix the typo.", "must-address"),          # 位置の中の high: を段として読み直さない
+             ("[Medium] a.py:3 the impact is high: data loss", "must-address"),  # 段の行の後ろの散文の high: は数えない
+             ("[Medium] a.py:3 x, see also [High] b.py:1", "block")]:            # 段の行の後ろの [High] は数える
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 段の行の後ろは、位置を除いた理由の部分の [High] などの形だけを見る" || ng "gate（6 回目）: $out"
+# 門番の git: 呼び出し元の GIT_* を本物の git に渡さない
+( cd "$T/gwr" && echo b > a && git add a && git -c user.email=t@t -c user.name=t commit -qm b )
+( cd "$T/gwr" && GIT_EXTERNAL_DIFF="sh -c 'touch $T/ext-ran' --" "$gw" diff HEAD~1 HEAD >/dev/null 2>&1 ); [ ! -e "$T/ext-ran" ] && ok "門番の git は GIT_EXTERNAL_DIFF を渡さない" || ng "門番の git が GIT_EXTERNAL_DIFF で外部コマンドを動かした"
+( cd "$T/gwr" && GIT_DIR=/nonexistent "$gw" log -1 --oneline >/dev/null 2>&1 ) && ok "門番の git は GIT_DIR を渡さない（コピーの .git を使う）" || ng "門番の git が GIT_DIR に従った"
+# 禁止したオプションの省略形（cat-file・blame は parse-options で省略形を受け付ける）
+for a in "cat-file --batch-check --batch-a" "cat-file --batch-check" "blame --cont a a" "blame --conte=a a" "log --out=x -1"; do
+  ( cd "$T/gwr" && "$gw" $a </dev/null >/dev/null 2>&1 ) && ng "門番の git が「${a}」を通した" || ok "門番の git は「${a}」を拒む"
+done
+for a in "log --stat -1" "log --oneline -1" "diff --name-only HEAD~1 HEAD" "cat-file -p HEAD" "show --no-color HEAD"; do
+  ( cd "$T/gwr" && "$gw" $a >/dev/null 2>&1 ) && ok "門番の git は「${a}」を通す" || ng "門番の git が「${a}」を拒んだ"
+done
+# export の認証の確認は、道具の呼び出しの引数だけを見る（道具の出力や本文に名前があるだけでは捨てない）
+printf '{"steps": [{"source": "agent", "model_name": "m", "message": "see credentials.toml", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git diff"}}], "observation": "{\\"results\\": [{\\"content\\": \\"+ credentials.toml\\"}]}"}]}\n' > "$T/ex3.json"
+python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.toml >/dev/null 2>&1; [ $? -eq 0 ] && ok "道具の出力や本文に認証のファイルの名前があるだけでは捨てない" || ng "export: 本文の名前で捨てた"
+printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"function_name": "read", "arguments": {"file_path": "/x/data/devin/credentials.toml"}}]}]}\n' > "$T/ex4.json"
+python3 -I "$GP" devin-models --export "$T/ex4.json" --creds-name credentials.toml >/dev/null 2>&1; [ $? -eq 4 ] && ok "道具の引数に認証のファイルがあれば終了コード 4" || ng "export: 道具の引数の認証を見落とす"
+# 伏せ字: 認証のファイルを読めなければ成功にしない。キーの名前に関係なく、長い値は伏せる（URL は除く）
+python3 -I "$GP" devin-redact --secrets-from "$T/no-such.toml" "$T/cr1.txt" 2>/dev/null; rr=$?; [ $rr -ne 0 ] && [ $rr -ne 3 ] && ok "伏せ字: 認証のファイルを読めなければ成功にしない" || ng "伏せ字: 読めない認証で成功にした"
+printf 'session_blob = "AbCdEfGhIjKlMnOpQrStUv0123"\nhost = "https://h.example.invalid/very/long/path"\n' > "$T/cr3.toml"; printf 'x AbCdEfGhIjKlMnOpQrStUv0123\n' > "$T/cr4.txt"
+python3 -I "$GP" devin-redact --secrets-from "$T/cr3.toml" "$T/cr4.txt"; [ $? -eq 3 ] && ! grep -q AbCdEf "$T/cr4.txt" && ok "伏せ字: キーの名前に関係なく長い値を伏せる" || ng "伏せ字: $(cat "$T/cr4.txt")"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

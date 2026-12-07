@@ -1333,6 +1333,7 @@ python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.s
 mkdir -p "$T/fb"
 cat > "$T/fb/devin" <<'SH'
 #!/bin/sh
+if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-hang ]; then echo $$ > FAKE_DIR/fake-auth.pid; exec sleep 40; fi
 if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; fi; exit 0; fi
 e=""; while [ $# -gt 0 ]; do [ "$1" = --export ] && e="$2"; shift; done
 printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high"}]}\n' > "$e"
@@ -1347,6 +1348,15 @@ case "$(cat "$T/fake-auth.log" 2>/dev/null)" in */ai-review-devin.*/home) ok "de
 grep -q '^ok devin-review' "$st" && grep -qx 'MODEL devin-review swe-2-1-high' "$st" && [ ! -e .review-reports/dvfake/devin-review.export.json ] && ok "偽の devin: export は一時フォルダに書き、モデルの確認が通る" || ng "dvfake: $(cat "$st")"
 touch "$T/fake-notlogged"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake2 >/dev/null 2>&1
 grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvfake2/status.txt && grep -q 'fake-auth-stderr' .review-reports/dvfake2/devin-review.setup.log && grep -q 'Devin にログインしていない' .review-reports/dvfake2/devin-review.setup.log && ok "準備のエラー出力と失敗の理由を同じ記録に追記する（上書きしない）" || ng "dvfake2: $(cat .review-reports/dvfake2/status.txt) / $(cat .review-reports/dvfake2/devin-review.setup.log 2>/dev/null)"
+rm -f "$T/fake-notlogged"
+# 準備中（devin auth status の待ち）に止められたら、認証の確認も止めてすぐ終わる
+touch "$T/fake-auth-hang"; rm -f "$T/fake-auth.pid"
+( XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake3 >/dev/null 2>&1 ) & rp=$!
+for _ in $(seq 1 100); do [ -s "$T/fake-auth.pid" ] && break; sleep 0.2; done
+t0=$(date +%s); kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; dt=$(( $(date +%s) - t0 )); sleep 1
+ap="$(cat "$T/fake-auth.pid" 2>/dev/null)"
+[ -n "$ap" ] && ! kill -0 "$ap" 2>/dev/null && [ $dt -lt 10 ] && ok "準備中に止められたら、devin auth status も止めてすぐ終わる（${dt} 秒）" || { ng "auth status が残る（pid=${ap:-不明}、${dt} 秒）"; [ -n "$ap" ] && kill "$ap" 2>/dev/null; }
+rm -f "$T/fake-auth-hang"
 # Devin の生の出力は一時フォルダに書き、確かめて伏せた後で出力先へ移す（中断しても出力先に生の出力が残らない）
 # （timeout のダミーは起動した時点で出力のファイルを作るので、実行中の置き場を確かめられる）
 ( AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_FAIL="devin-review:timeout" bash "$RR" --out .review-reports/dvint --timeout 60 >/dev/null 2>&1 ) & rp=$!
@@ -1365,7 +1375,20 @@ grep -qE '^Review the changes between [0-9a-f]{40} and HEAD in this repository \
 # 出力に Devin の認証の中身が出たら、伏せて切り替える
 mkdir -p "$T/xdata2/devin"; echo 'token = "tok-ABCDEFGHIJKLMNOPQRSTUV123456"' > "$T/xdata2/devin/credentials.toml"
 XDG_DATA_HOME="$T/xdata2" AI_REVIEW_DRY_DEVIN='[High] dv.js:1 leaked tok-ABCDEFGHIJKLMNOPQRSTUV123456' run --out .review-reports/dvcr
-grep -q '^FALLBACK devin-review -> codex-review (出力に Devin の認証の中身があった' .review-reports/dvcr/status.txt && ! grep -rq 'tok-ABCDEFGHIJKLMNOPQRSTUV123456' .review-reports/dvcr && ok "出力に認証の中身があれば伏せて切り替える（出力先に残さない）" || ng "dvcr: $(cat .review-reports/dvcr/status.txt) $(grep -rl tok-ABC .review-reports/dvcr)"
+grep -q '^FALLBACK devin-review -> codex-review (出力に Devin の認証の中身があった' .review-reports/dvcr/status.txt && ! grep -rq 'tok-ABCDEFGHIJKLMNOPQRSTUV123456' .review-reports/dvcr && [ ! -e .review-reports/dvcr/devin-review.failed.md ] && [ ! -s .review-reports/dvcr/devin-review.md ] && ok "出力に認証の中身があれば、出力そのものを残さずに切り替える（base64 などの残りも残さない）" || ng "dvcr: $(cat .review-reports/dvcr/status.txt) $(grep -rl tok-ABC .review-reports/dvcr)"
+# 伏せ字を確かめられない（認証のファイルを読めない）ときは、出力を残さずに切り替える
+cp "$T/xdata2/devin/credentials.toml" "$T/xdata2/devin/c.bak"; chmod 000 "$T/xdata2/devin/credentials.toml"
+XDG_DATA_HOME="$T/xdata2" AI_REVIEW_DRY_DEVIN='[High] dv.js:1 x' run --out .review-reports/dvcr2
+chmod 600 "$T/xdata2/devin/credentials.toml"
+grep -q '^FALLBACK devin-review -> codex-review (伏せ字を確かめられない' .review-reports/dvcr2/status.txt && [ ! -e .review-reports/dvcr2/devin-review.failed.md ] && [ ! -s .review-reports/dvcr2/devin-review.md ] && ok "伏せ字を確かめられなければ、出力を残さずに切り替える" || ng "dvcr2: $(cat .review-reports/dvcr2/status.txt) $(ls .review-reports/dvcr2)"
+# 捨てた Devin の出力の、読めない形の High も BLOCK の自動項目にする
+AI_REVIEW_DRY_DEVIN='See the [High] issue: dv.js:1 SQL injection' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvf-disc2
+python3 "$GP" summary --run .review-reports/dvf-disc2 | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert d["floor"]=="block" and a and a[0]["tier"]=="BLOCK", d' 2>/dev/null && ok "捨てた出力の読めない形の High も BLOCK の自動項目にする" || ng "dvf-disc2: $(python3 "$GP" summary --run .review-reports/dvf-disc2)"
+# MCP の定義ファイル（.mcp.json・mcp.json）がレビュー対象にあれば Devin を起動しない
+G checkout -q -b dvmcp origin/main; mkdir -p .vscode; echo '{}' > .vscode/mcp.json; G add -A; G commit -qm mcp
+run --out .review-reports/dvmcp
+grep -q '^FALLBACK devin-review -> codex-review (レビュー対象に .vscode/mcp.json がある' .review-reports/dvmcp/status.txt && ok "MCP の定義ファイルがあれば Codex に切り替える" || ng "dvmcp: $(cat .review-reports/dvmcp/status.txt)"
+G checkout -q dv1
 # FALLBACK と切り替え先の ok の行があっても、切り替え先の出力が空なら Devin の未取得を消さない
 d="$T/dv-fb3"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; : > "$d/codex-review.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
