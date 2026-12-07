@@ -74,6 +74,9 @@ run --out "$T/o2"
 [ "$(field "$T/o2" devin-review uncommitted)" = "0" ] && [ "$(field "$T/o2" devin-review head)" = "$HEADSHA" ] && ok "Devin も HEAD の clean な worktree を見る" || ng "devin: head=$(field "$T/o2" devin-review head) 未コミット=$(field "$T/o2" devin-review uncommitted)"
 dh="$(sed -n 's/^cmd:.* HOME=\([^ ]*\)\/home .*/\1/p' "$T/o2/devin-review.md")"
 case "$dh" in "$(pwd -P)"/*|"$(field "$T/o2" devin-review cwd)"/*|"") ng "Devin の HOME がリポジトリか worktree の中にある（${dh}）" ;; *) ok "Devin の HOME はリポジトリ・worktree の外の一時フォルダ" ;; esac
+[ "$(field "$T/o2" devin-review cwd)" != "$(field "$T/o2" own-review cwd)" ] && ok "Devin は自前観点と別の、自分専用の worktree で動く（シェルの書き込みが他のレビュアーに届かない）" || ng "Devin と自前観点が同じ worktree"
+[ "$(field "$T/o2" devin-review node_modules)" = "no" ] && [ "$(field "$T/o2" devin-review dotenv)" = "no" ] && ok "Devin の worktree には ignore 済みの項目（node_modules・.env）へのリンクを置かない" || ng "Devin の worktree: node_modules=$(field "$T/o2" devin-review node_modules) dotenv=$(field "$T/o2" devin-review dotenv)"
+[ "$(field "$T/o2" devin-review out_leak)" = "0" ] && ok "Devin の worktree から出力先へ届くリンクが無い" || ng "out_leak=$(field "$T/o2" devin-review out_leak)"
 [ "$(field "$T/o2" own-review head)" = "$HEADSHA" ] && ok "HEAD を見る" || ng "head=$(field "$T/o2" own-review head)"
 [ "$(field "$T/o2" own-review uncommitted)" = "0" ] && ok "未コミットの変更・未追跡が見えない（0 件）" || ng "未コミット=$(field "$T/o2" own-review uncommitted)"
 grep -q '^uncommitted=2$' "$T/o2/status.txt" && ok "対象外になった未コミットの件数を status.txt に残す" || ng "件数の記録なし"
@@ -81,8 +84,16 @@ grep -q '^uncommitted=2$' "$T/o2/status.txt" && ok "対象外になった未コ�
 git checkout -q -- a.txt; rm -f untracked.txt
 
 echo "4. --local（未コミットを見るモード）は隔離しない"
-run --out "$T/o4" --local
+echo DIRTY4 > a.txt; echo st > staged4.txt; G add staged4.txt; echo un > untracked4.txt
+AI_REVIEW_DRY_CAT="a.txt staged4.txt" run --out "$T/o4" --local
 [ "$(field "$T/o4" own-review cwd)" = "$(pwd -P)" ] && ok "元のリポジトリで動く" || ng "cwd=$(field "$T/o4" own-review cwd)"
+dc4="$(field "$T/o4" devin-review cwd)"
+case "$dc4" in "$(pwd -P)"|"$(pwd -P)"/*|"") ng "--local の Devin が元のリポジトリで動いた（${dc4}）" ;; *) ok "--local の Devin は、未コミットの状態を写した使い捨てのコピーで動く" ;; esac
+[ "$(field "$T/o4" devin-review uncommitted)" = "$(git status --porcelain | wc -l | tr -d ' ')" ] && ok "コピーにも未コミットの変更（ステージ済み・未ステージ・未追跡）が同じ件数ある" || ng "コピーの未コミット=$(field "$T/o4" devin-review uncommitted) 元=$(git status --porcelain | wc -l | tr -d ' ')"
+[ "$(field "$T/o4" devin-review cat:a.txt)" = "DIRTY4" ] && [ "$(field "$T/o4" devin-review cat:staged4.txt)" = "st" ] && ok "コピーの中身は作業ツリーと同じ（未ステージ・ステージ済み）" || ng "コピーの中身: a=$(field "$T/o4" devin-review cat:a.txt) staged=$(field "$T/o4" devin-review cat:staged4.txt)"
+[ -n "$dc4" ] && [ ! -e "$dc4" ] && ok "--local の Devin のコピーは終わったら消す" || ng "コピーが残る: $dc4"
+[ "$(cat a.txt)" = "DIRTY4" ] && git diff --cached --name-only | grep -qx staged4.txt && ok "元の作業ツリーと index は変わらない" || ng "元の作業ツリーか index が変わった"
+G reset -q staged4.txt; rm -f staged4.txt untracked4.txt; git checkout -q -- a.txt
 
 echo "5. --security も隔離する"
 run --out "$T/o5" --security
@@ -116,6 +127,12 @@ kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; sleep 1
 alive=""; for p in $(sed -n 's/^started .* pid=\([0-9]*\).*/\1/p' "$T/o8/status.txt"); do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
 [ -z "$alive" ] && ok "レビュアーも止まる" || { ng "生き残った:$alive"; for p in $alive; do kill "$p" 2>/dev/null; done; }
 grep -q '^started devin-review' "$T/o8/status.txt" && [ -z "$(ls "$T/tmp8" | grep '^ai-review-devin\.')" ] && ok "止められたら Devin の一時フォルダも消す" || ng "Devin の一時フォルダ: $(ls "$T/tmp8")"
+! git worktree list | grep -q 'devin-review' && ok "止められたら Devin の worktree の登録も消す" || ng "Devin の worktree が残る: $(git worktree list)"
+
+echo "8c. TMPDIR に空白があっても、Devin の一時フォルダを壊さずに片付ける"
+mkdir -p "$T/tmp sp"
+TMPDIR="$T/tmp sp" AI_REVIEW_DRY_RUN=1 bash "$RR" --out "$T/o8c" >/dev/null 2>&1; rc8c=$?
+[ $rc8c -eq 0 ] && grep -q '^ok devin-review' "$T/o8c/status.txt" && [ -z "$(ls "$T/tmp sp")" ] && [ -d "$T/tmp sp" ] && ok "空白を含む TMPDIR でも動き、一時フォルダは残らない" || ng "空白の TMPDIR: rc=$rc8c $(ls "$T/tmp sp") $(cat "$T/o8c/status.txt")"
 ( AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_EMPTY=1 bash "$RR" --out "$T/o8b" >/dev/null 2>&1 ) & rp=$!
 for _ in $(seq 1 100); do grep -q '^retry .* pid=' "$T/o8b/status.txt" 2>/dev/null && break; sleep 0.2; done
 rpid="$(sed -n 's/^retry .* pid=\([0-9]*\).*/\1/p' "$T/o8b/status.txt" | head -1)"
@@ -150,6 +167,8 @@ G init -q --bare -b main "$T/sub.git"; G clone -q "$T/sub.git" "$T/subsrc" 2>/de
 ( cd "$T/subsrc" && echo s > s.txt && G add -A && G commit -qm s && P origin HEAD:main )
 if G -c protocol.file.allow=always submodule add -q "$T/sub.git" vendor/sub >/dev/null 2>&1 && G commit -qm sub; then
   [ -f .gitmodules ] && git submodule status | grep -q '^[^-]' || ng "準備: submodule が初期化されていない"
+  run --out "$T/o11d"
+  grep -q '^FALLBACK devin-review -> codex-review (隔離した worktree が無い' "$T/o11d/status.txt" && ! grep -q '^started devin' "$T/o11d/status.txt" && ok "隔離しない（元の作業ツリーで動く）ときは Devin を起動せず Codex に切り替える" || ng "o11d: $(cat "$T/o11d/status.txt")"
 run --out "$T/o11"
 [ "$(field "$T/o11" own-review cwd)" = "$(pwd -P)" ] && ok "元の作業ツリーで動く" || ng "隔離してしまった"
 grep -q '^WARN: 初期化済みの submodule' "$T/o11/status.txt" && ok "WARN で残す" || ng "WARN なし"

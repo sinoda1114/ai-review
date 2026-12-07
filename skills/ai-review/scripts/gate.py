@@ -286,35 +286,153 @@ def codex_levels(text):
 
 
 # Devin には出力の形だけを指定している（行頭に [High] / [Medium] / [Low]、無ければ「No problems found.」の 1 行）。
-# 箇条書き・番号・装飾の後ろでも数える。大文字小文字は問わない（形がずれても軽い側に落とさない）
-_DEVIN_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)]|#{1,6})?\s*[*_`]*\[(high|medium|low)\]", re.I)
+# 形がずれても軽い側に落とさないよう、行頭（表の先頭のセル・引用の > ・箇条書き・番号・見出しの後ろを含む）の
+# [High]、(High)、**High**、High:、Severity: High を数える。大文字小文字は問わない
+_SEV = r"(?P<s>high|medium|low)"
+_DEVIN_PREFIX = re.compile(r"^\s*(?:\|\s*)?(?:>\s*)*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?")
+_DEVIN_FORMS = [
+    re.compile(r"^[*_`]*\[" + _SEV + r"\]", re.I),
+    re.compile(r"^[*_`]*\(" + _SEV + r"\)", re.I),
+    re.compile(r"^(?P<d>\*\*|__)" + _SEV + r"(?P=d)", re.I),
+    re.compile(r"^[*_`]*" + _SEV + r"[*_`]*\s*[:：]", re.I),
+    re.compile(r"^[*_`]*severity[*_`]*\s*[:：]\s*[*_`\[(]*" + _SEV + r"\b", re.I),
+]
+# 表の先頭のセルが段だけ（| High | path | … |）
+_DEVIN_CELL = re.compile(r"^\s*\|\s*[*_`\[(]*" + _SEV + r"[*_`\])]*\s*\|", re.I)
+# 段の付け方に見える語（行の途中でも）。これがあるのに上の形の行が 1 つも無ければ、読めない出力にする
+_DEVIN_LOOSE = re.compile(r"\[(?:high|medium|low)\]|\((?:high|medium|low)\)|\*\*(?:high|medium|low)\*\*|"
+                          r"severity\s*[:：]\s*\W*(?:high|medium|low)\b", re.I)
 _DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.I)
+_DEVIN_LOC = re.compile(r"([\w./@+-]+\.[\w]+|[\w./@+-]+/[\w.@+-]+):(\d+)")
+
+
+def devin_line_severity(l):
+    """行頭が段の形なら High / Medium / Low、そうでなければ None"""
+    m = _DEVIN_CELL.match(l)
+    if m:
+        return m.group("s").capitalize()
+    rest = l[_DEVIN_PREFIX.match(l).end():]
+    for r in _DEVIN_FORMS:
+        m = r.match(rest)
+        if m:
+            return m.group("s").capitalize()
+    return None
+
+
+def devin_findings(text):
+    """段の形の行を (段, 行, file, line) で返す（コードフェンスの中は数えない）"""
+    out = []
+    for l in _strip_fences(text.splitlines()):
+        sev = devin_line_severity(l)
+        if sev:
+            m = _DEVIN_LOC.search(l)
+            out.append((sev, l.strip(), m.group(1) if m else "", int(m.group(2)) if m else None))
+    return out
 
 
 def devin_levels(text):
-    """行頭の [High] / [Medium] / [Low] を数える。none は「No problems found.」の行があるか。"""
+    """段の形の行を数える。none は「No problems found.」の行があるか、loose は段に見える語が行の途中にあるか"""
     c = {"High": 0, "Medium": 0, "Low": 0}
-    none = False
+    none = loose = False
     for l in _strip_fences(text.splitlines()):
-        m = _DEVIN_ITEM.match(l)
-        if m:
-            c[m.group(1).capitalize()] += 1
+        sev = devin_line_severity(l)
+        if sev:
+            c[sev] += 1
         elif _DEVIN_NONE.match(l):
             none = True
+        elif _DEVIN_LOOSE.search(l):
+            loose = True
     c["none"] = none
+    c["loose"] = loose
     return c
 
 
 def devin_verdict(text):
-    """Devin の出力の段。読めなければ None（呼び出し側が must-address にする）"""
+    """Devin の出力の段。読めなければ None（呼び出し側が must-address にする）。
+    段に見える語があるのに読める行が無いときは、「No problems found.」があっても読めないものとする"""
     lv = devin_levels(text)
     if lv["High"]:
         return "block", lv
     if lv["Medium"] or lv["Low"]:
         return "must-address", lv
+    if lv["loose"]:
+        return None, lv
     if lv["none"]:
         return "pass", lv
     return None, lv
+
+
+def strip_json_comments(src):
+    """JSON の文字列の外にある // と /* */ のコメントを外す（Devin の設定はコメントを書ける）"""
+    out, i, n, in_str = [], 0, len(src), False
+    while i < n:
+        ch = src[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def cmd_devin_cfg(a):
+    """Devin の設定をレビュアーごとに作る。本物の設定からは組織の ID（devin.org_id）だけを写す。
+    読めなければ終了コード 1（run-reviews.sh は Codex に切り替える）"""
+    org = None
+    try:
+        with open(a.src, encoding="utf-8") as f:
+            org = json.loads(strip_json_comments(f.read()))["devin"]["org_id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        org = None
+    if not (isinstance(org, str) and org):
+        if not a.dry:
+            sys.exit(1)
+        org = "dry-run"
+    deny = ["edit", "write", "notebook_edit", "web_search", "webfetch", "mcp__*",
+            "mcp_list_servers", "mcp_list_tools", "mcp_call_tool", "mcp_read_resource", "browser_preview", "read_page_content",
+            "Fetch(https://*)", "Fetch(http://*)", "Fetch(domain:*)"]
+    for d in sorted({a.out, os.path.realpath(a.out)}):
+        deny.append("Read(%s/**)" % d)
+    cfg = {
+        "version": 1,
+        "devin": {"org_id": org},
+        "shell": {"setup_complete": True},
+        "read_config_from": {k: False for k in ("agents_standard", "cursor", "windsurf", "claude", "copilot", "codex", "kiro", "opencode", "zed")},
+        "permissions": {"allow": ["read", "grep", "glob"], "deny": deny},
+        "sandbox": {"allowed_domains": ["no-network.invalid"], "network_mode": "limited"},
+    }
+    with open(a.dst, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+
+
+def cmd_devin_models(a):
+    """export に残った、エージェントの手のモデル名（重複を除いて , でつなぐ）。読めなければ終了コード 1"""
+    try:
+        with open(a.export, encoding="utf-8") as f:
+            d = json.load(f)
+        steps = d.get("steps", [])
+        names = {str(x.get("model_name")) for x in steps if isinstance(x, dict) and x.get("source") == "agent"}
+    except (OSError, ValueError, AttributeError, TypeError):
+        sys.exit(1)
+    print(",".join(sorted(names)))
 
 
 def summarize(run):
@@ -382,21 +500,40 @@ def summarize(run):
 
     # 起動した（または失敗・未導入と記録された）のに出力を読めないレビュアー。残った側だけで PASS にさせず、
     # 未取得の項目にする。出力を読めたレビュアーには、古い status の行から付けない
-    # Devin から Codex に切り替えたレビュアー（FALLBACK の行）は、切り替え先の Codex で数える
+    # Devin から Codex に切り替えたレビュアー（FALLBACK の行）は、切り替え先の Codex で数える。
+    # ただし切り替え先の Codex 自身の行（started / UNAVAILABLE / FAILED / ok など）があるときだけ（FALLBACK の行だけで消さない）
     why = {}
-    replaced = set()
+    replaced = {}
+    seen = set()
     for st in ("status.txt", "status-security.txt"):
         for l in read(os.path.join(run, st)).splitlines():
-            m = re.match(r"^FALLBACK (\S+) -> (\S+)", l)
+            m = re.match(r"^FALLBACK (\S+) -> (\S+) \((.*)\)\s*$", l) or re.match(r"^FALLBACK (\S+) -> (\S+)()", l)
             if m and m.group(1) in DEVIN_REVIEWERS and m.group(2) in CODEX_REVIEWERS:
-                replaced.add(m.group(1))
+                replaced[m.group(1)] = (m.group(2), m.group(3))
                 continue
-            m = re.match(r"^(started|FAILED|TIMEOUT|EMPTY|UNAVAILABLE) (\S+)", l)
+            m = re.match(r"^(started|FAILED|TIMEOUT|EMPTY|UNAVAILABLE|ok) (\S+)", l)
             if m and m.group(2) in ALL_REVIEWERS:
+                seen.add(m.group(2))
+                if m.group(1) == "ok":
+                    continue
                 if m.group(1) != "started" or m.group(2) not in why:
                     why[m.group(2)] = "空の出力" if m.group(1) == "started" else m.group(1)
-    for name in replaced:
-        why.pop(name, None)
+    for name, (fb, _) in replaced.items():
+        if fb in seen:
+            why.pop(name, None)
+    # 捨てた Devin の出力（<名前>.failed.md）に段の行があれば、黙って消さずに自動の項目にする
+    for name in DEVIN_REVIEWERS:
+        text = read(os.path.join(run, name + ".failed.md"))
+        if not text.strip():
+            continue
+        reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
+        for sev, line, f, ln in devin_findings(text):
+            tier = "BLOCK" if sev == "High" else "MUST-ADDRESS"
+            raise_to("block" if tier == "BLOCK" else "must-address")
+            auto_items.append({
+                "source": "discarded:" + name, "file": f, "line": ln, "tier": tier, "severity": sev,
+                "summary": "捨てた %s の実行（%s）の指摘: %s。切り替え先の結果と突き合わせ、コードで確かめる" % (name, reason, line[:300]),
+            })
     for name, w in why.items():
         if read(os.path.join(run, name + ".md")).strip():
             continue
@@ -1226,6 +1363,15 @@ def cmd_resolve(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
+    pdc = sp.add_parser("devin-cfg")
+    pdc.add_argument("--src", required=True)
+    pdc.add_argument("--dst", required=True)
+    pdc.add_argument("--out", required=True)
+    pdc.add_argument("--dry", action="store_true")
+    pdc.set_defaults(fn=cmd_devin_cfg)
+    pdm = sp.add_parser("devin-models")
+    pdm.add_argument("--export", required=True)
+    pdm.set_defaults(fn=cmd_devin_models)
 
     t = sp.add_parser("table-check")
     t.add_argument("--output", required=True)

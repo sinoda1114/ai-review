@@ -1143,7 +1143,12 @@ run --out .review-reports/dv1; rc=$?
 st=.review-reports/dv1/status.txt
 [ $rc -eq 0 ] && grep -q '^ok devin-review ' "$st" && ! grep -q '^FALLBACK' "$st" && ok "devin-review が起動・完了し、切り替えない" || ng "dv1: rc=$rc $(cat "$st")"
 cmd="$(grep '^cmd:' .review-reports/dv1/devin-review.md)"
-case "$cmd" in *" env -i PATH="*" HOME="*"/ai-review-devin."*"/home XDG_CONFIG_HOME="*"/cfg XDG_DATA_HOME="*" TMPDIR="*"/tmp/ LANG=en_US.UTF-8 TERM=dumb "*) ok "env -i で HOME・XDG_CONFIG_HOME・TMPDIR をレビュアーごとの一時フォルダにする" ;; *) ng "環境: $cmd" ;; esac
+case "$cmd" in *" env -i PATH="*" HOME="*"/ai-review-devin."*"/home XDG_CONFIG_HOME="*"/ai-review-devin."*"/cfg XDG_DATA_HOME="*"/ai-review-devin."*"/data TMPDIR="*"/ai-review-devin."*"/tmp/ LANG=en_US.UTF-8 TERM=dumb "*) ok "env -i で HOME・XDG_CONFIG_HOME・XDG_DATA_HOME・TMPDIR をレビュアーごとの一時フォルダにする" ;; *) ng "環境: $cmd" ;; esac
+case "$cmd" in *" -c import os, sys; os.setsid(); "*" env -i "*) ok "Devin は自分のプロセスグループで起動する（子のシェルもまとめて止められる）" ;; *) ng "プロセスグループ: $cmd" ;; esac
+dcwd="$(sed -n 's/^cwd: //p' .review-reports/dv1/devin-review.md)"
+case "$dcwd" in */ai-review-devin.*/ai-review-wt.*.devin-review) ok "Devin は自分専用の使い捨ての worktree で動く" ;; *) ng "Devin の cwd: $dcwd" ;; esac
+[ "$dcwd" != "$(sed -n 's/^cwd: //p' .review-reports/dv1/own-review.md)" ] && [ ! -e "$dcwd" ] && ok "Devin の worktree は自前観点のものと別で、終わったら消す" || ng "Devin の worktree: $dcwd"
+! git worktree list | grep -q 'devin-review' && ok "Devin の worktree の登録も消す（prune）" || ng "worktree の登録が残る: $(git worktree list)"
 case "$cmd" in *" --model swe-2-1-high --sandbox --permission-mode autonomous --respect-workspace-trust false --export $(pwd -P)/.review-reports/dv1/devin-review.export.json --prompt-file $(pwd -P)/.review-reports/dv1/devin-review.prompt.md -p") ok "devin は swe-2-1-high・サンドボックス・export・プロンプトのファイルで起動する" ;; *) ng "引数: $cmd" ;; esac
 dh="$(printf '%s' "$cmd" | sed -n 's/.* HOME=\([^ ]*\)\/home .*/\1/p')"
 [ -n "$dh" ] && [ ! -e "$dh" ] && ok "Devin の一時フォルダは終わったら消す" || ng "一時フォルダが残る: $dh"
@@ -1174,29 +1179,32 @@ st=.review-reports/dv2/status.txt
 grep -q '^ok devin-deep ' "$st" && grep -q -- '--model swe-2-1-max ' .review-reports/dv2/devin-deep.md && ! grep -q '^started codex' "$st" && ok "--deep は devin-deep（swe-2-1-max）を足す（Codex は起動しない）" || ng "dv2: $(cat "$st")"
 grep -q '^DEVIN_DEEP_TIMEOUT=1800$' "$RR" && ok "devin-deep の上限は既定 1800 秒" || ng "DEVIN_DEEP_TIMEOUT"
 # 切り替えの理由ごとに、対応する Codex を起動し、FALLBACK の行を残す。Devin の出力は結果に数えない
-for kw in "unavailable:devin not found" "notlogged:Devin にログインしていない（devin auth login）" "fail:非ゼロ終了" "empty:空の出力" "timeout:タイムアウト（3 秒）" "model:別のモデルで動いた（要求 swe-2-1-high、export: swe-1-5）"; do
+for kw in "unavailable:devin not found" "notlogged:Devin にログインしていない（devin auth login）" "copyfail:Devin 用の作業コピーを作れない" "fail:非ゼロ終了" "empty:空の出力" "timeout:タイムアウト（3 秒）" "model:別のモデルで動いた（要求 swe-2-1-high、export: swe-1-5）"; do
   k="${kw%%:*}"; w="${kw#*:}"
   AI_REVIEW_DRY_FAIL="devin-review:$k" run --out ".review-reports/dvf-$k" --timeout 3
   st=".review-reports/dvf-$k/status.txt"
-  if grep -qF "FALLBACK devin-review -> codex-review ($w" "$st" && grep -q '^started codex-review ' "$st" && grep -q '^ok codex-review ' "$st" \
+  rcf=$?
+  if [ $rcf -eq 0 ] && grep -qF "FALLBACK devin-review -> codex-review ($w" "$st" && grep -q '^started codex-review ' "$st" && grep -q '^ok codex-review ' "$st" \
      && grep -q -- '-m gpt-6.2-sol ' ".review-reports/dvf-$k/codex-review.log" && [ ! -s ".review-reports/dvf-$k/devin-review.md" ]; then
-    ok "Devin が $k なら codex-review（gpt-6.2-sol）に切り替え、FALLBACK の行を残す"
+    ok "Devin が $k なら codex-review（gpt-6.2-sol）に切り替え、FALLBACK の行を残す（終了コード 0）"
   else
-    ng "$k: $(cat "$st")"
+    ng "$k: rc=$rcf $(cat "$st")"
   fi
   python3 "$GP" summary --run ".review-reports/dvf-$k" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="pass" and "devin-review" not in d["sources"] and not d["auto_items"], d' 2>/dev/null && ok "$k: gate は切り替え先の Codex だけを数え、Devin を未取得にしない" || ng "$k の summary: $(python3 "$GP" summary --run ".review-reports/dvf-$k")"
 done
 [ -s .review-reports/dvf-model/devin-review.failed.md ] && [ -s .review-reports/dvf-model/devin-review.failed.export.json ] && ok "使わなかった Devin の出力は *.failed.* に残す" || ng "failed の控え: $(ls .review-reports/dvf-model)"
 grep -q 'TIMEOUT after 3s: devin-review' .review-reports/dvf-timeout/status.txt && ok "Devin のタイムアウトは --timeout に従う" || ng "dvf-timeout: $(cat .review-reports/dvf-timeout/status.txt)"
-AI_REVIEW_DRY_FAIL="devin-deep:fail" run --out .review-reports/dvf-d1 --deep
+pgrep -f 'sleep 6123' >/dev/null && { ng "タイムアウトした Devin の子のプロセスが残った"; pkill -f 'sleep 6123'; } || ok "タイムアウトした Devin の子のプロセスも止める（プロセスグループごと）"
+grep -q "^TERM devin-review" .review-reports/dvf-timeout/status.txt && grep -q "^KILL devin-review" .review-reports/dvf-timeout/status.txt && ok "止めるときは SIGTERM の後、待ってから SIGKILL を送る" || ng "止め方: $(grep 'TERM\|KILL' .review-reports/dvf-timeout/status.txt)"
+AI_REVIEW_DRY_FAIL="devin-deep:fail" run --out .review-reports/dvf-d1 --deep; rcd=$?
 st=.review-reports/dvf-d1/status.txt
-grep -q '^FALLBACK devin-deep -> codex-astra (' "$st" && grep -q '^ok codex-astra ' "$st" && grep -q -- '-m gpt-6.2-astra ' .review-reports/dvf-d1/codex-astra.log && grep -q '^ok devin-review ' "$st" && ok "devin-deep が失敗したら codex-astra（gpt-6.2-astra）に切り替える（devin-review はそのまま）" || ng "dvf-d1: $(cat "$st")"
+[ $rcd -eq 0 ] && grep -q '^FALLBACK devin-deep -> codex-astra (' "$st" && grep -q '^ok codex-astra ' "$st" && grep -q -- '-m gpt-6.2-astra ' .review-reports/dvf-d1/codex-astra.log && grep -q '^ok devin-review ' "$st" && ok "devin-deep が失敗したら codex-astra（gpt-6.2-astra）に切り替える（devin-review はそのまま）" || ng "dvf-d1: $(cat "$st")"
 AI_REVIEW_DRY_FAIL="devin-deep:timeout" run --out .review-reports/dvf-d2 --deep --timeout 60 --deep-timeout 3
 st=.review-reports/dvf-d2/status.txt
 grep -q 'TIMEOUT after 3s: devin-deep' "$st" && grep -q '^FALLBACK devin-deep -> codex-astra (タイムアウト（3 秒）)' "$st" && ! grep -q 'TIMEOUT.*devin-review' "$st" && ok "devin-deep は --deep-timeout の上限で切り替える" || ng "dvf-d2: $(cat "$st")"
-AI_REVIEW_DRY_FAIL="devin-review:fail,codex-review:other" run --out .review-reports/dvf-both
+AI_REVIEW_DRY_FAIL="devin-review:fail,codex-review:other" run --out .review-reports/dvf-both; rcb=$?
 st=.review-reports/dvf-both/status.txt
-grep -q '^FAILED codex-review' "$st" && python3 "$GP" summary --run .review-reports/dvf-both | python3 -c 'import json,sys;d=json.load(sys.stdin);s=[i["source"] for i in d["auto_items"]];assert d["floor"]=="must-address" and "unavailable:codex-review" in s and "unavailable:devin-review" not in s, d' 2>/dev/null && ok "切り替え先の Codex も失敗したら、Codex を未取得の項目にする" || ng "dvf-both: $(cat "$st")"
+[ $rcb -eq 1 ] && grep -q '^FAILED codex-review' "$st" && python3 "$GP" summary --run .review-reports/dvf-both | python3 -c 'import json,sys;d=json.load(sys.stdin);s=[i["source"] for i in d["auto_items"]];assert d["floor"]=="must-address" and "unavailable:codex-review" in s and "unavailable:devin-review" not in s, d' 2>/dev/null && ok "切り替え先の Codex も失敗したら、Codex を未取得の項目にする" || ng "dvf-both: $(cat "$st")"
 run --out .review-reports/dvf-off --no-devin
 grep -q '^FALLBACK devin-review -> codex-review (--no-devin)' .review-reports/dvf-off/status.txt && ! grep -q '^started devin' .review-reports/dvf-off/status.txt && ok "--no-devin は最初から Codex で回す" || ng "dvf-off: $(cat .review-reports/dvf-off/status.txt)"
 run --out .review-reports/dvf-ext --no-external
@@ -1227,6 +1235,36 @@ mkdv(){ d="$T/dv-$1"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT:
 [ "$(mkdv e 'The change looks fine to me.')" = "must-address parse:devin-review" ] && ok "Devin の出力を読めなければ must-address（parse の自動項目）" || ng "unreadable: $(mkdv e 'x')"
 [ "$(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')" = "pass " ] && ok "コードフェンスの中の [High] は数えない" || ng "fence"
 [ "$(mkdv g 'See the [High] item above: dv.js:1')" = "must-address parse:devin-review" ] && ok "行の途中の [High] は数えない（読めない出力として must-address）" || ng "inline"
+# 切り替えた Codex の結果で終了コードを決める。Codex を起動できなければ 1
+AI_REVIEW_DRY_FAIL="devin-review:fail,codex-review:other" AI_REVIEW_DRY_NO_CODEX=1 run --out .review-reports/dvf-nocx; rcn=$?
+[ $rcn -eq 1 ] && grep -q '^UNAVAILABLE codex-review' .review-reports/dvf-nocx/status.txt && ok "Devin が失敗し、切り替え先の Codex も無ければ終了コード 1" || ng "dvf-nocx: rc=$rcn $(cat .review-reports/dvf-nocx/status.txt)"
+# 捨てた Devin の出力に段の行があれば、自動の項目にする（黙って消さない）
+AI_REVIEW_DRY_DEVIN='[High] dv.js:1 id を SQL に連結している' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvf-disc
+python3 "$GP" summary --run .review-reports/dvf-disc | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert d["floor"]=="block" and a and a[0]["tier"]=="BLOCK" and a[0]["file"]=="dv.js" and a[0]["line"]==1 and "捨てた" in a[0]["summary"], d' 2>/dev/null && ok "捨てた Devin の出力の [High] は BLOCK の自動の項目にする" || ng "dvf-disc: $(python3 "$GP" summary --run .review-reports/dvf-disc)"
+# Devin の設定は、// と /* */ のコメントがあっても org_id を読む
+mkdir -p "$T/xcfg/devin" "$T/xdata/devin"; echo 'token = "x"' > "$T/xdata/devin/credentials.toml"
+printf '{\n  // コメント\n  "version": 1, /* 複数行\n  のコメント */\n  "devin": {"org_id": "org-test-123", "url": "https://example.invalid/a//b"}\n}\n' > "$T/xcfg/devin/config.json"
+XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" run --out .review-reports/dvx
+python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["devin"]["org_id"]=="org-test-123"' .review-reports/dvx/devin-review.config.json 2>/dev/null && ok "Devin の本物の設定のコメント（// と /* */）を外して org_id を読む" || ng "dvx の設定: $(cat .review-reports/dvx/devin-review.config.json)"
+grep -qx "creds_link: $T/xdata/devin/credentials.toml" .review-reports/dvx/devin-review.md && grep -qx "data_entries: devin/credentials.toml" .review-reports/dvx/devin-review.md && ok "XDG_DATA_HOME は一時フォルダにし、本物の認証のファイルへのリンクだけを置く" || ng "dvx の data: $(grep 'creds_link\|data_entries' .review-reports/dvx/devin-review.md)"
+# Devin の作業コピーやその親に設定のディレクトリがある、別の作業ツリーの中にある → 起動しない
+mkdir -p "$T/withag/.agents" "$T/withag/tmp"
+TMPDIR="$T/withag/tmp" run --out .review-reports/dvp
+grep -q '^FALLBACK devin-review -> codex-review (Devin の作業コピーかその親に .agents/ がある' .review-reports/dvp/status.txt && ok "Devin の作業コピーの親（/ まで）に .agents/ があれば Codex に切り替える" || ng "dvp: $(cat .review-reports/dvp/status.txt)"
+G init -q "$T/outer"; mkdir -p "$T/outer/tmp"
+TMPDIR="$T/outer/tmp" run --out .review-reports/dvn
+grep -q '^FALLBACK devin-review -> codex-review (Devin の作業コピーが別の git の作業ツリーの中にある' .review-reports/dvn/status.txt && ok "Devin の作業コピーが別の git の作業ツリーの中にあれば Codex に切り替える" || ng "dvn: $(cat .review-reports/dvn/status.txt)"
+# FALLBACK の行だけでは Devin の未取得を消さない（切り替え先の Codex の行が要る）
+d="$T/dv-fb2"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"
+printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\n' > "$d/status.txt"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"]=="unavailable:devin-review" for i in d["auto_items"]), d' 2>/dev/null && ok "切り替え先の Codex の行が無い FALLBACK では、Devin を未取得の項目のまま残す" || ng "fb2 の summary"
+# 段の書き方の揺れ
+for f in '(High) dv.js:1 x' '**High** dv.js:1 x' 'High: dv.js:1 x' 'Severity: High — dv.js:1 x' '> [High] dv.js:1 x' '| [High] | dv.js:1 | x |' '- **[High]** dv.js:1 x' '| High | dv.js:1 | x |'; do
+  [ "$(mkdv h2 "$f")" = "block " ] && ok "Devin の段の書き方「${f}」→ block" || ng "形「${f}」: $(mkdv h2 "$f")"
+done
+[ "$(mkdv h3 $'**Medium**: dv.js:2 x\nNo problems found.')" = "must-address " ] && ok "**Medium**: → must-address" || ng "medium 太字"
+[ "$(mkdv h4 $'No problems found.\nThe issue at dv.js:1 is [High] severity.')" = "must-address parse:devin-review" ] && ok "段の語があるのに読める行が無ければ、No problems found. があっても must-address" || ng "段の語だけ: $(mkdv h4 $'No problems found.\nx [High] y')"
+[ "$(mkdv h5 $'No problems found.\nHighly unlikely to matter.')" = "pass " ] && ok "High で始まる普通の文は段にしない" || ng "普通の文: $(mkdv h5 $'No problems found.\nHighly unlikely.')"
 d="$T/dv-fb"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="pass" and not d["auto_items"], d' 2>/dev/null && ok "FALLBACK の行があれば、起動した Devin を未取得にしない" || ng "fallback の summary"

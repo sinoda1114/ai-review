@@ -383,5 +383,17 @@ PY
 )"
 [ "$out" = "ok" ] && ok "gate.devin_verdict: 行頭の [High]/[Medium]/[Low]（大文字小文字・装飾を問わない）と「No problems found.」を読む" || ng "devin_verdict: $out"
 grep -q '"devin-review", "devin-deep"' "$GP" && ok "gate.py は devin-review / devin-deep を読む" || ng "gate.py の DEVIN_REVIEWERS"
+echo "19. Devin（2 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import gate
+src = '{\n // c1\n "a": "x//y /* no */", /* c2\n more */ "b": "q\\"//r", "c": 1 // tail\n}'
+d = json.loads(gate.strip_json_comments(src))
+print("ok" if d == {"a": "x//y /* no */", "b": 'q"//r', "c": 1} else d)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate.strip_json_comments: 文字列の外の // と /* */ だけを外す" || ng "strip_json_comments: $out"
+! grep -nE '< "\$out/\$n\.cmd"|< "\$out/\$\{?n\}?\.cmd"' "$RR" | grep -q . && ! grep -n 'retry_cmd+=' "$RR" | grep -q 'cmd"' && ok "再実行は出力先の .cmd を読み戻さない（シェルの変数に持つ）" || ng ".cmd の読み戻し: $(grep -n '\.cmd' "$RR")"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
