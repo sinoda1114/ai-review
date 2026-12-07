@@ -357,5 +357,31 @@ for f in .env.sample .env.template .env.dist config/.env.local.example; do
   out17d="$(cd "$r17d" && bash "$ESC" --base main 2>/dev/null)"
   printf '%s' "$out17d" | grep -q '"escalate":true' && printf '%s' "$out17d" | grep -qF "A:path:$f" && ok "$f だけの差分でも昇格する" || ng "$f だけの差分で昇格しない: $out17d"
 done
+echo "18. Devin（SWE-2.1）"
+# モデル名は定数 1 か所だけで決める（起動の行に書き込まない）
+[ "$(grep -c '^DEVIN_MODEL="swe-2-1-high"$' "$RR")" = "1" ] && [ "$(grep -c '^DEVIN_DEEP_MODEL="swe-2-1-max"$' "$RR")" = "1" ] && ok "Devin のモデルは DEVIN_MODEL / DEVIN_DEEP_MODEL の定数 1 か所" || ng "Devin のモデルの定数"
+! grep -nE -- '--model "?swe-' "$RR" | grep -q . && ok "起動の行にモデル名を直に書かない" || ng "モデル名の直書き: $(grep -nE -- '--model "?swe-' "$RR")"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("[High] a.py:1 x", "block"),
+    ("  * [high] a.py:1 x", "block"),
+    ("## [High] a.py:1 x", "block"),
+    ("`[Medium]` a.py:1 x", "must-address"),
+    ("2) [LOW] a.py:1 x", "must-address"),
+    ("**No problems found.**", "pass"),
+    ("No problems found", "pass"),
+    ("Nothing to report.", None),
+    ("No problems found. But see below.", None),
+    ("", None),
+]
+bad = [(t, gate.devin_verdict(t)[0], w) for t, w in cases if gate.devin_verdict(t)[0] != w]
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate.devin_verdict: 行頭の [High]/[Medium]/[Low]（大文字小文字・装飾を問わない）と「No problems found.」を読む" || ng "devin_verdict: $out"
+grep -q '"devin-review", "devin-deep"' "$GP" && ok "gate.py は devin-review / devin-deep を読む" || ng "gate.py の DEVIN_REVIEWERS"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

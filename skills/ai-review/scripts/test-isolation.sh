@@ -70,7 +70,10 @@ rm -f linkout; rm -rf "$T/elsewhere"
 echo "2-3. 未コミットの変更あり（変更 + 未追跡）"
 echo DIRTY > a.txt; echo junk > untracked.txt
 run --out "$T/o2"
-[ "$(field "$T/o2" own-review cwd)" != "$(pwd -P)" ] && [ "$(field "$T/o2" codex-review cwd)" != "$(pwd -P)" ] && ok "両レビュアーとも worktree で動く" || ng "cwd がずれた"
+[ "$(field "$T/o2" own-review cwd)" != "$(pwd -P)" ] && [ "$(field "$T/o2" devin-review cwd)" != "$(pwd -P)" ] && ok "両レビュアーとも worktree で動く" || ng "cwd がずれた"
+[ "$(field "$T/o2" devin-review uncommitted)" = "0" ] && [ "$(field "$T/o2" devin-review head)" = "$HEADSHA" ] && ok "Devin も HEAD の clean な worktree を見る" || ng "devin: head=$(field "$T/o2" devin-review head) 未コミット=$(field "$T/o2" devin-review uncommitted)"
+dh="$(sed -n 's/^cmd:.* HOME=\([^ ]*\)\/home .*/\1/p' "$T/o2/devin-review.md")"
+case "$dh" in "$(pwd -P)"/*|"$(field "$T/o2" devin-review cwd)"/*|"") ng "Devin の HOME がリポジトリか worktree の中にある（${dh}）" ;; *) ok "Devin の HOME はリポジトリ・worktree の外の一時フォルダ" ;; esac
 [ "$(field "$T/o2" own-review head)" = "$HEADSHA" ] && ok "HEAD を見る" || ng "head=$(field "$T/o2" own-review head)"
 [ "$(field "$T/o2" own-review uncommitted)" = "0" ] && ok "未コミットの変更・未追跡が見えない（0 件）" || ng "未コミット=$(field "$T/o2" own-review uncommitted)"
 grep -q '^uncommitted=2$' "$T/o2/status.txt" && ok "対象外になった未コミットの件数を status.txt に残す" || ng "件数の記録なし"
@@ -104,12 +107,15 @@ wait "$rp"
 git checkout -q -- a.txt; rm -f late.txt
 
 echo "8. 止められた場合"
-( AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_SLEEP=30 bash "$RR" --out "$T/o8" >/dev/null 2>&1 ) & rp=$!
+mkdir -p "$T/tmp8"
+( TMPDIR="$T/tmp8" AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_SLEEP=30 bash "$RR" --out "$T/o8" >/dev/null 2>&1 ) & rp=$!
+for _ in $(seq 1 50); do grep -q '^started devin-review' "$T/o8/status.txt" 2>/dev/null && break; sleep 0.2; done
 for _ in $(seq 1 50); do grep -q '^isolated:' "$T/o8/status.txt" 2>/dev/null && break; sleep 0.2; done
 kill -TERM "$rp" 2>/dev/null; wait "$rp" 2>/dev/null; sleep 1
 [ "$(wt_count)" = "1" ] && ok "worktree が消える" || ng "残った: $(wt_count)"
 alive=""; for p in $(sed -n 's/^started .* pid=\([0-9]*\).*/\1/p' "$T/o8/status.txt"); do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
 [ -z "$alive" ] && ok "レビュアーも止まる" || { ng "生き残った:$alive"; for p in $alive; do kill "$p" 2>/dev/null; done; }
+grep -q '^started devin-review' "$T/o8/status.txt" && [ -z "$(ls "$T/tmp8" | grep '^ai-review-devin\.')" ] && ok "止められたら Devin の一時フォルダも消す" || ng "Devin の一時フォルダ: $(ls "$T/tmp8")"
 ( AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_EMPTY=1 bash "$RR" --out "$T/o8b" >/dev/null 2>&1 ) & rp=$!
 for _ in $(seq 1 100); do grep -q '^retry .* pid=' "$T/o8b/status.txt" 2>/dev/null && break; sleep 0.2; done
 rpid="$(sed -n 's/^retry .* pid=\([0-9]*\).*/\1/p' "$T/o8b/status.txt" | head -1)"

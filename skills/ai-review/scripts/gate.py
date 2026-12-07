@@ -18,6 +18,8 @@
 結論の段（DESIGN-v3.md §4）:
   own-review / own-security の結論行 BLOCK / MUST-ADDRESS / PASS をそのまま使う。
   Codex の [P1] は BLOCK 相当、[P2] / [P3] は MUST-ADDRESS 相当。
+  Devin の行頭の [High] は BLOCK 相当、[Medium] / [Low] は MUST-ADDRESS 相当。どちらも無く
+  「No problems found.」の行があれば PASS、どちらも無い出力は読めないものとして MUST-ADDRESS。
   判定表の欠け（再実行しても埋まらない）と、結論行を読めない出力は MUST-ADDRESS。
   レビュー結果が 1 つも無ければ block。
 """
@@ -37,6 +39,9 @@ SEVERITIES = ("High", "Medium", "Low")
 # 出力ファイル名（拡張子なし）= レビュアー名。項目の source はこの名前を "+" でつなぐ。
 OWN_REVIEWERS = ("own-review", "own-security", "own-review-fable")
 CODEX_REVIEWERS = ("codex-review", "codex-astra")
+# Devin CLI（SWE-2.1）。失敗したときは run-reviews.sh が Codex に切り替え、status に FALLBACK の行を残す
+DEVIN_REVIEWERS = ("devin-review", "devin-deep")
+ALL_REVIEWERS = OWN_REVIEWERS + CODEX_REVIEWERS + DEVIN_REVIEWERS
 
 # 注入型の指摘（外部入力がコマンド・SQL・パス・LDAP・XPath・テンプレート・リダイレクト・
 # デシリアライズに届く）を summary から拾う語。人の承認が要る高リスクの判定を、エージェントの
@@ -280,6 +285,38 @@ def codex_levels(text):
     return {"P1": p[0] + p[1], "P2": p[2], "P3": p[3]}
 
 
+# Devin には出力の形だけを指定している（行頭に [High] / [Medium] / [Low]、無ければ「No problems found.」の 1 行）。
+# 箇条書き・番号・装飾の後ろでも数える。大文字小文字は問わない（形がずれても軽い側に落とさない）
+_DEVIN_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)]|#{1,6})?\s*[*_`]*\[(high|medium|low)\]", re.I)
+_DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.I)
+
+
+def devin_levels(text):
+    """行頭の [High] / [Medium] / [Low] を数える。none は「No problems found.」の行があるか。"""
+    c = {"High": 0, "Medium": 0, "Low": 0}
+    none = False
+    for l in _strip_fences(text.splitlines()):
+        m = _DEVIN_ITEM.match(l)
+        if m:
+            c[m.group(1).capitalize()] += 1
+        elif _DEVIN_NONE.match(l):
+            none = True
+    c["none"] = none
+    return c
+
+
+def devin_verdict(text):
+    """Devin の出力の段。読めなければ None（呼び出し側が must-address にする）"""
+    lv = devin_levels(text)
+    if lv["High"]:
+        return "block", lv
+    if lv["Medium"] or lv["Low"]:
+        return "must-address", lv
+    if lv["none"]:
+        return "pass", lv
+    return None, lv
+
+
 def summarize(run):
     sources = {}
     floor = None  # None = レビュー結果なし
@@ -326,16 +363,40 @@ def summarize(run):
         v = "block" if lv["P1"] else ("must-address" if lv["P2"] or lv["P3"] else "pass")
         sources[name] = {"level": v, "detail": "P1=%d P2=%d P3=%d" % (lv["P1"], lv["P2"], lv["P3"])}
         raise_to(v)
+    for name in DEVIN_REVIEWERS:
+        text = read(os.path.join(run, name + ".md"))
+        if not text.strip():
+            continue
+        v, lv = devin_verdict(text)
+        if v is None:
+            sources[name] = {"level": "must-address", "detail": "[High] / [Medium] / [Low] の行も「No problems found.」の行も無い"}
+            raise_to("must-address")
+            auto_items.append({
+                "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS",
+                "severity": "Medium",
+                "summary": "%s の出力を読み取れない（[High] / [Medium] / [Low] の行も「No problems found.」の行も無い）。生出力を読んで確かめる" % name,
+            })
+            continue
+        sources[name] = {"level": v, "detail": "High=%d Medium=%d Low=%d" % (lv["High"], lv["Medium"], lv["Low"])}
+        raise_to(v)
 
     # 起動した（または失敗・未導入と記録された）のに出力を読めないレビュアー。残った側だけで PASS にさせず、
     # 未取得の項目にする。出力を読めたレビュアーには、古い status の行から付けない
+    # Devin から Codex に切り替えたレビュアー（FALLBACK の行）は、切り替え先の Codex で数える
     why = {}
+    replaced = set()
     for st in ("status.txt", "status-security.txt"):
         for l in read(os.path.join(run, st)).splitlines():
+            m = re.match(r"^FALLBACK (\S+) -> (\S+)", l)
+            if m and m.group(1) in DEVIN_REVIEWERS and m.group(2) in CODEX_REVIEWERS:
+                replaced.add(m.group(1))
+                continue
             m = re.match(r"^(started|FAILED|TIMEOUT|EMPTY|UNAVAILABLE) (\S+)", l)
-            if m and m.group(2) in OWN_REVIEWERS + CODEX_REVIEWERS:
+            if m and m.group(2) in ALL_REVIEWERS:
                 if m.group(1) != "started" or m.group(2) not in why:
                     why[m.group(2)] = "空の出力" if m.group(1) == "started" else m.group(1)
+    for name in replaced:
+        why.pop(name, None)
     for name, w in why.items():
         if read(os.path.join(run, name + ".md")).strip():
             continue
