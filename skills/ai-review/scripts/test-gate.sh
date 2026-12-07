@@ -1422,5 +1422,24 @@ G checkout -q dv1
 AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n- Medium: 1' run --out .review-reports/dvpa
 bash "$RG" --verdict must-address --escalate false --escalation-done false --report .review-reports/dvpa/report.md >"$T/rg.out" 2>&1 && ng "Devin の [Medium] を書き起こさずに parse の項目だけで記録できた" || { grep -q 'devin-review の結論は' "$T/rg.out" && ok "Devin の読める指摘は、parse の自動項目とは別に書き起こさせる" || ng "dvpa: $(cat "$T/rg.out")"; }
 
+# ---- 8 周目の指摘 ----
+# 出力を残さずに捨てても、段の数（High を見つけたこと）はゲートに残す
+python3 "$GP" summary --run .review-reports/dvnx | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert d["floor"]=="block" and a and a[0]["tier"]=="BLOCK", d' 2>/dev/null && grep -q '^DISCARDED devin-review high=1 ' .review-reports/dvnx/status.txt && ! grep -rq 'dv.js:1 x' .review-reports/dvnx && ok "出力を残さずに捨てても、High を見つけたことは BLOCK の自動項目に残す（本文は残さない）" || ng "dvnx の summary: $(python3 "$GP" summary --run .review-reports/dvnx | head -c 600) / $(cat .review-reports/dvnx/status.txt)"
+# --local で GIT_INDEX_FILE が指定されていれば、Devin のコピーに同じ index を写せないので Codex に切り替える
+echo 'x' > dvidx.txt
+GIT_INDEX_FILE="$T/alt.idx" run --local --out .review-reports/dvidx
+rm -f dvidx.txt
+grep -q '^FALLBACK devin-review -> codex-review (GIT_INDEX_FILE' .review-reports/dvidx/status.txt && ok "--local で GIT_INDEX_FILE があれば Codex に切り替える" || ng "dvidx: $(cat .review-reports/dvidx/status.txt)"
+# 記録: 読める [Medium] と、位置の分からない High の集計（High: 1 issue）。BLOCK の parse の項目は残し、
+# 具体的な指摘の照合は読めた段（Medium）で行う
+AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n- High: 1 issue' run --out .review-reports/dvpb
+itd="$(items '[{"id":"P1","source":"devin-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
+bash "$RG" --verdict block --items "$itd" --escalate false --escalation-done false --report .review-reports/dvpb/report.md >"$T/rg.out" 2>&1 && [ "$(jget verdict)" = "block" ] && ok "読める Medium を書き起こせば、位置の分からない High の集計があっても記録できる（BLOCK のまま）" || ng "dvpb: $(cat "$T/rg.out")"
+# 記録: 捨てた Devin の指摘と、切り替え先の指摘が同じ位置なら 1 件にまとめる
+AI_REVIEW_DRY_DEVIN='[Medium] dv.js:1 入力を検証していない' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd
+itd="$(items '[{"id":"C1","source":"codex-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
+bash "$RG" --verdict must-address --items "$itd" --escalate false --escalation-done false --report .review-reports/dvdd/report.md >"$T/rg.out" 2>&1
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==1 and "discarded:devin-review" in m[0]["source"], m' "$latest" 2>/dev/null && ok "捨てた Devin の指摘と同じ位置の項目は 1 件にまとめる" || ng "dvdd: $(cat "$T/rg.out") $(jget must_address)"
+
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

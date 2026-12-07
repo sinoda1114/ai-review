@@ -664,7 +664,7 @@ run_bg() {
         # 上限まで終わらない Devin。SIGTERM を無視する子を持たせ、プロセスグループごと SIGKILL で止まるかを試す
         devin-*:timeout) : > "$rout/$name.md"; h="${AI_REVIEW_DRY_HANG:-6123}"; case "$h" in ''|*[!0-9]*) h=6123 ;; esac
           ( exec "${devin_wrap[@]}" sh -c "trap '' TERM; sleep $h & exec sleep $((h + 1))" ) & ;;
-        devin-*:model|devin-*:tamper|devin-*:fifo) ( dry_write "$name" "$@" ) & ;;
+        devin-*:model|devin-*:tamper|devin-*:fifo|devin-*:noexport) ( dry_write "$name" "$@" ) & ;;
         *) ( dry_fail "$name" ) & ;;
       esac
     elif [ "${AI_REVIEW_DRY_EMPTY:-0}" = "1" ]; then
@@ -969,6 +969,8 @@ devin_unavailable() {
     if [ -z "$f" ] || [ -e "$f/git" ]; then echo "devin の実体のフォルダ（${f:-不明}）に git がある（門番の git を通らないおそれ）"; return; fi
   fi
   [ "$mode" = "local" ] || [ -n "$base" ] || { echo "比較元が見つからない"; return; }
+  # 呼び出し元が別の index（GIT_INDEX_FILE）を使っていると、Devin のコピーにステージ済みの変更を同じ形で写せない
+  if [ "$mode" = "local" ] && [ -n "${GIT_INDEX_FILE:-}" ]; then echo "GIT_INDEX_FILE が指定されている（Devin のコピーに同じ index を写せない）"; return; fi
   # 隔離しない（submodule などで元の作業ツリーで動く）ときは、Devin のシェルを利用者の木に近づけない
   [ "$mode" = "local" ] || [ -n "$wt" ] || { echo "隔離した worktree が無い（元の作業ツリーでは Devin を動かさない）"; return; }
   [ -n "$(devin_head)" ] || { echo "レビューする SHA を決められない"; return; }
@@ -1207,10 +1209,17 @@ for n in $names; do
   rr=0; "$py" -I "$gate_py" devin-redact ${redact_opt[@]+"${redact_opt[@]}"} --secrets-from "$devin_data_real/devin/credentials.toml" "$dd/$n.md" "$dd/$n.err" 2>/dev/null || rr=$?
   # 道具の呼び出しで認証のファイルを開こうとした跡（伏せ字は完全一致だけなので、base64 などの形は見つけられない）。
   # export が無い・読めない・道具の呼び出しが見つからない（タイムアウトや異常終了で途中で切れた）ときは確かめられない
-  cr=0; "$py" -I "$gate_py" devin-models --export "$dd/$n.export.json" --creds-name credentials.toml >/dev/null 2>&1 || cr=$?
+  # データのディレクトリ（一時フォルダの data と本物の devin のデータ。リンクを解決した形も）を指す呼び出しと、
+  # export のどこか（道具の出力を含む）に認証の値そのものがあることも跡にする（ファイル名を含まない grep などで読ませる経路）
+  dreal="$(cd "$dd" 2>/dev/null && pwd -P)"
+  cr=0; "$py" -I "$gate_py" devin-models --export "$dd/$n.export.json" --creds-name credentials.toml \
+    --creds-name "$dd/data" --creds-name "${dreal:-$dd}/data" --creds-name "$devin_data_real/devin" \
+    --secrets-from "$devin_data_real/devin/credentials.toml" ${redact_opt[@]+"${redact_opt[@]}"} >/dev/null 2>&1 || cr=$?
   if [ $rr -ne 0 ] || [ $cr -ne 0 ]; then
     # 認証に触れたか、伏せたことを確かめられない出力は、出力先に移さずに消す（.failed.md も作らない）。status には理由だけ
     empty=0; grep -q '[^[:space:]]' "$dd/$n.md" 2>/dev/null || empty=1
+    # 本文は残さないが、段の数（High を見つけたこと）は status に残す（gate.py が discarded: の自動の項目にする）
+    [ $empty -eq 0 ] && echo "DISCARDED $n $("$py" -I "$gate_py" devin-count --file "$dd/$n.md" 2>/dev/null || echo 'high=0 medium=0 low=0 loose=1 loose_high=1')" >> "$status"
     rm -f "$dd/$n.md" "$dd/$n.err"; rm -f "$out/$n.md" "$out/$n.err"
     if [ $rr -eq 3 ]; then why="出力に Devin の認証の中身があった（出力は残さない）"
     elif [ $rr -ne 0 ]; then why="伏せ字を確かめられない（出力は残さない）"
@@ -1227,6 +1236,7 @@ for n in $names; do
     done
     why="$(devin_check "$n")"
   fi
+  rm -f "$dd/$n.export.json"   # 会話の記録（木の外のファイルの中身も入りうる）は読み終えたらすぐ消す
   if [ -z "$why" ]; then keep="$keep $n"; keep_p="$keep_p $p"; continue; fi
   for x in md err; do
     if [ -e "$out/$n.$x" ]; then mv -f "$out/$n.$x" "$out/$n.failed.$x" 2>/dev/null || rm -f "$out/$n.$x"; fi

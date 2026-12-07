@@ -331,6 +331,19 @@ def _devin_loose_tag(tail):
     return found, high
 
 
+# 見出しで段を分けた形（### High、### High Severity Issues）と、行頭の「High severity: …」。
+# 読める段の行ではないが、段の付け方なので読めない形の段として数える（High なら BLOCK）
+_DEVIN_HEADING = re.compile(r"^\s*#{1,6}\s+[*_`\[(]*(high|medium|low)(?![-\w])", re.I)
+_DEVIN_SEV_WORD = re.compile(r"^[*_`\[(]*(high|medium|low)[*_`\])]*\s+severity\b", re.I)
+
+
+def _devin_heading_sev(l):
+    m = _DEVIN_HEADING.match(l)
+    if not m:
+        m = _DEVIN_SEV_WORD.match(l[_DEVIN_PREFIX.match(l).end():])
+    return m.group(1).lower() if m else None
+
+
 def _devin_loose(l):
     """行の中の段に見える語。(見つかったか, その中に high があるか)。
     引用（`…`）と位置（levels/high:12 のような path:line）は外してから見る"""
@@ -382,10 +395,11 @@ def devin_line_severity(l):
     return devin_line_info(l)[0]
 
 
-_DEVIN_LOC_HEAD = re.compile(r"^[\s*_`:—–-]*([^\s`*_:()\[\]]+):(\d+)\b")
+# パスには括弧を含みうる（src/auth/[id]/page.tsx、app/(group)/page.tsx）。先頭の ( と [ は、位置を括った書き方として外す
+_DEVIN_LOC_HEAD = re.compile(r"^[\s*_`:—–(\[-]*([^\s`*:]+?):(\d+)\b")
 # 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
 # （「SQL injection in app.py:11」のような理由の文をパスにしない）
-_DEVIN_LOC_HEAD_SP = re.compile(r"^[\s*_:—–-]*(`?)([^`*:()\[\]\n]{1,300}?):(\d+)\b")
+_DEVIN_LOC_HEAD_SP = re.compile(r"^[\s*_:—–(\[-]*(`?)([^`*:\n]{1,300}?):(\d+)\b")
 
 
 def devin_loc(l, tail=None):
@@ -437,6 +451,9 @@ def devin_levels(text):
             none = True
         else:
             f, h = _devin_loose(l)
+            hs = _devin_heading_sev(l)
+            if hs:
+                f, h = True, h or hs == "high"
             loose, loose_high = loose or f, loose_high or h
             if _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l):
                 unlabeled = True  # 段の無い path:line の行（段を付け忘れた指摘かもしれない）
@@ -710,8 +727,9 @@ def cmd_devin_redact(a):
         sys.exit(3)
 
 
-def _tool_args_mention(steps, name):
-    """エージェントの手の道具の呼び出し（tool_calls[].arguments）の文字列に name があるか"""
+def _tool_args_mention(steps, names):
+    """エージェントの手の道具の呼び出し（tool_calls[].arguments）の文字列に names のどれかがあるか。
+    引数（arguments / args）を持たない呼び出しがあれば None（形が分からず、確かめられない）"""
     def strings(x):
         if isinstance(x, str):
             yield x
@@ -725,7 +743,10 @@ def _tool_args_mention(steps, name):
         if not isinstance(st, dict):
             continue
         for tc in st.get("tool_calls") or []:
-            if isinstance(tc, dict) and any(name in v for v in strings(tc.get("arguments", tc.get("args")))):
+            if not isinstance(tc, dict) or not any(k in tc for k in ("arguments", "args")):
+                return None
+            args = tc.get("arguments", tc.get("args"))
+            if any(n in v for v in strings(args) for n in names if n):
                 return True
     return False
 
@@ -734,7 +755,8 @@ def cmd_devin_models(a):
     """export に残った、エージェントの手のモデル名（重複を除いて , でつなぐ）。読めなければ終了コード 1"""
     try:
         with open(a.export, encoding="utf-8") as f:
-            d = json.load(f)
+            raw = f.read()
+        d = json.loads(raw)
         steps = d.get("steps", [])
         names = {str(x.get("model_name")) for x in steps if isinstance(x, dict) and x.get("source") == "agent"}
     except (OSError, ValueError, AttributeError, TypeError):
@@ -744,12 +766,35 @@ def cmd_devin_models(a):
     if a.creds_name and not any(isinstance(st, dict) and st.get("tool_calls") for st in steps):
         # 道具の呼び出しが 1 つも見つからない（export の形が変わったか、途中で切れた）。認証のファイルに触れたかを確かめられない
         sys.exit(1)
-    if a.creds_name and _tool_args_mention(steps, a.creds_name):
-        # 道具の呼び出しの引数に認証のファイルの名前がある（道具で開こうとした）。結果を使わない
-        # （道具の出力・本文・指示は見ない。差分に名前が出てくるだけのリポジトリで毎回捨てないように）
-        print(",".join(sorted(names)))
-        sys.exit(4)
+    touched = False
+    if a.creds_name:
+        # 道具の呼び出しの引数に、認証のファイルの名前かデータのディレクトリがある（道具で開こうとした）。結果を使わない
+        # （名前は道具の出力・本文・指示では見ない。差分に名前が出てくるだけのリポジトリで毎回捨てないように）
+        m = _tool_args_mention(steps, a.creds_name)
+        if m is None:
+            sys.exit(1)
+        touched = m
+    if a.secrets_from and not touched:
+        # export のどこか（道具の出力を含む）に認証の値そのものがある（回答で形を変えても、道具の出力には生の値が残る）
+        try:
+            vals = _secret_values(a.secrets_from)
+        except (OSError, UnicodeDecodeError):
+            if a.allow_missing and not os.path.lexists(a.secrets_from):
+                vals = []
+            else:
+                sys.exit(1)
+        text = raw + "\n" + json.dumps(d, ensure_ascii=False)
+        touched = any(v in text for v in vals)
     print(",".join(sorted(names)))
+    if touched:
+        sys.exit(4)
+
+
+def cmd_devin_count(a):
+    """捨てる出力の段の数だけを出す（本文は出さない）"""
+    lv = devin_levels(read(a.file))
+    print("high=%d medium=%d low=%d loose=%d loose_high=%d"
+          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"]))
 
 
 def summarize(run):
@@ -807,7 +852,8 @@ def summarize(run):
             # concrete: 読める段の行がある（parse の自動項目だけで、その指摘を書き起こしたことにしない）
             sources[name] = {"level": "must-address", "detail": "決めた形ではない段の書き方がある（読める段の行 High=%d Medium=%d Low=%d）"
                              % (lv["High"], lv["Medium"], lv["Low"]),
-                             "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"])}
+                             "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"]),
+                             "concrete_level": "block" if lv["High"] else "must-address"}
             raise_to("must-address")
             auto_items.append({
                 "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS",
@@ -816,7 +862,8 @@ def summarize(run):
             })
             continue
         sources[name] = {"level": v, "detail": "High=%d Medium=%d Low=%d" % (lv["High"], lv["Medium"], lv["Low"]),
-                         "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"])}
+                         "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"]),
+                         "concrete_level": "block" if lv["High"] else "must-address"}
         raise_to(v)
         if lv["loose"]:
             # 段に見える語が読めない形で書かれている（High の語があれば BLOCK）。生出力を読んで書き起こす
@@ -851,6 +898,27 @@ def summarize(run):
         # 切り替え先の行があり、かつ出力が空でないか、切り替え先自身が未取得の項目になるときだけ Devin の未取得を消す
         if fb in seen and (fb in why or read(os.path.join(run, fb + ".md")).strip()):
             why.pop(name, None)
+    # 認証を確かめられないなどで本文ごと捨てた Devin の出力は、段の数だけが status に残る（DISCARDED の行）。
+    # 本文は無いので位置は分からないが、High を見つけたことは落とさない
+    for st in ("status.txt", "status-security.txt"):
+        for l in read(os.path.join(run, st)).splitlines():
+            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)", l)
+            if not m or m.group(1) not in DEVIN_REVIEWERS:
+                continue
+            name = m.group(1)
+            h, md, lo, ls, lh = (int(m.group(k)) for k in range(2, 7))
+            if not (h or md or lo or ls):
+                continue
+            tier = "BLOCK" if (h or lh) else "MUST-ADDRESS"
+            raise_to("block" if tier == "BLOCK" else "must-address")
+            reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
+            auto_items.append({
+                "source": "discarded:" + name, "file": "", "line": None, "tier": tier,
+                "severity": "High" if tier == "BLOCK" else "Medium",
+                "summary": "本文を残さずに捨てた %s の実行（%s）は、High=%d Medium=%d Low=%d の指摘を出していた%s。"
+                           "切り替え先の結果と突き合わせ、コードで確かめる"
+                           % (name, reason, h, md, lo, "（決めた形ではない段の書き方もあった）" if ls else ""),
+            })
     # 捨てた Devin の出力（<名前>.failed.md）に段の行があれば、黙って消さずに自動の項目にする
     for name in DEVIN_REVIEWERS:
         text = read(os.path.join(run, name + ".failed.md"))
@@ -1349,6 +1417,16 @@ def cmd_record(a):
     if s:
         n = 0
         for ai in s["auto_items"]:
+            # 捨てた Devin の指摘と同じ位置の項目（切り替え先の Codex などを書き起こしたもの）があれば、1 件にまとめる
+            if str(ai.get("source", "")).startswith("discarded:") and ai.get("file") and ai.get("line") is not None:
+                same = [it for it in items if not str(it.get("id", "")).startswith("auto-")
+                        and _repo_path(it.get("file")) == _repo_path(ai["file"]) and str(it.get("line")) == str(ai["line"])]
+                if same:
+                    it = same[0]
+                    it["source"] = it["source"] + "+" + ai["source"]
+                    if TIER_LEVEL[ai["tier"]] > TIER_LEVEL[it["tier"]]:
+                        it["tier"] = ai["tier"]
+                    continue
             n += 1
             it = dict(ai)
             it.update({"id": "auto-%d" % n, "category": "", "high_risk": False, "status": "open"})
@@ -1358,6 +1436,9 @@ def cmd_record(a):
     if s:
         for name, info in s["sources"].items():
             need = LEVEL[info["level"]]
+            if info.get("concrete"):
+                # 読める指摘のある Devin は、読めた段で具体的な項目を照合する（判定の下限は parse の自動項目が保つ）
+                need = LEVEL[info.get("concrete_level", info["level"])]
             if name.startswith("_") or need == 0:
                 continue
             # 読める指摘のある Devin は、parse の自動項目（読めない形の警告）では覆わない（具体的な指摘を書き起こさせる）
@@ -1731,8 +1812,13 @@ def main():
     prd.set_defaults(fn=cmd_devin_redact)
     pdm = sp.add_parser("devin-models")
     pdm.add_argument("--export", required=True)
-    pdm.add_argument("--creds-name", default="")
+    pdm.add_argument("--creds-name", action="append", default=[])
+    pdm.add_argument("--secrets-from", default="")
+    pdm.add_argument("--allow-missing", action="store_true")
     pdm.set_defaults(fn=cmd_devin_models)
+    pdn = sp.add_parser("devin-count")
+    pdn.add_argument("--file", required=True)
+    pdn.set_defaults(fn=cmd_devin_count)
 
     t = sp.add_parser("table-check")
     t.add_argument("--output", required=True)

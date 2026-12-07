@@ -592,5 +592,47 @@ printf '{"steps": [{"source": "agent", "model_name": "m", "message": "x"}]}\n' >
 python3 -I "$GP" devin-models --export "$T/ex5.json" --creds-name credentials.toml >/dev/null 2>&1; [ $? -eq 1 ] && ok "道具の呼び出しが無い export は確かめられない（1）" || ng "export: 道具の呼び出しが無いのに確かめたことにした"
 # devin-cfg は --out を受け取らない（使っていない引数を残さない）
 python3 -I "$GP" devin-cfg --src "$T/dcsrc.json" --dst "$T/dc2.json" --model m >/dev/null 2>&1 && ok "devin-cfg は --out 無しで動く" || ng "devin-cfg が --out を要る"
+echo "26. Devin（8 回目の指摘）"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+# 括弧を含むパスを最後まで取る
+for t, f in [("[High] src/auth/[id]/page.tsx:42 x", "src/auth/[id]/page.tsx"),
+             ("[High] app/(group)/page.tsx:3 x", "app/(group)/page.tsx"),
+             ("[Medium] (app.py:3) x", "app.py"),
+             ("[Low] my_file.py:7 x", "my_file.py")]:
+    r = gate.devin_findings(t)
+    if not r or r[0][2] != f:
+        bad.append((t, r))
+# 見出しや「High severity:」で段を付けた出力は、読めない形の High（block）にする
+for t, w in [("### High\n- app.py:11 SQL injection", "block"),
+             ("### High Severity Issues\n- app.py:11 SQL injection", "block"),
+             ("1. High severity: SQL injection in app.py:11", "block"),
+             ("## Medium\n- app.py:3 x", None),
+             ("No problems found.\n### Low-hanging fruit", "pass")]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 括弧を含むパスを最後まで取り、見出しや High severity: の段を読めない形の High にする" || ng "gate（8 回目）: $out"
+# 認証の確認: 引数（arguments / args）を持たない道具の呼び出しは確かめられない（1）
+printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"function_name": "read", "input": {"file_path": "/x/data/devin/credentials.toml"}}]}]}\n' > "$T/ex6.json"
+python3 -I "$GP" devin-models --export "$T/ex6.json" --creds-name credentials.toml >/dev/null 2>&1; [ $? -eq 1 ] && ok "引数の形が分からない道具の呼び出しは確かめられない（1）" || ng "export: 引数の無い呼び出しを確かめたことにした"
+# 認証の確認: データのディレクトリを指す呼び出しも跡にする（ファイル名を含まない grep など）
+printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"function_name": "grep", "arguments": {"path": "/tmp/x/data/devin", "pattern": "token"}}]}]}\n' > "$T/ex7.json"
+python3 -I "$GP" devin-models --export "$T/ex7.json" --creds-name credentials.toml --creds-name /tmp/x/data >/dev/null 2>&1; [ $? -eq 4 ] && ok "データのディレクトリを指す呼び出しも認証に触れた跡にする（4）" || ng "export: データのディレクトリの grep を見落とす"
+# 認証の確認: export のどこか（道具の出力を含む）に認証の値があれば跡にする
+printf 'api_key = "AbCdEfGhIjKlMnOpQrStUv0123"\n' > "$T/cr9.toml"
+printf '{"steps": [{"source": "agent", "model_name": "m", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git log"}}], "observation": "AbCdEfGhIjKlMnOpQrStUv0123"}]}\n' > "$T/ex8.json"
+python3 -I "$GP" devin-models --export "$T/ex8.json" --creds-name credentials.toml --secrets-from "$T/cr9.toml" >/dev/null 2>&1; [ $? -eq 4 ] && ok "export に認証の値があれば認証に触れた跡にする（4）" || ng "export: 道具の出力の認証の値を見落とす"
+python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.toml --secrets-from "$T/cr9.toml" >/dev/null 2>&1; [ $? -eq 0 ] && ok "認証の値が無い export は通す" || ng "export: 認証の値が無いのに捨てた"
+python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.toml --secrets-from "$T/no-such.toml" >/dev/null 2>&1; [ $? -eq 1 ] && ok "認証のファイルを読めなければ export を確かめられない（1）" || ng "export: 読めない認証で通した"
+# 捨てた出力の段だけを数える（本文は出さない）
+printf '[High] a.py:1 x\n[Medium] b.py:2 y\n' > "$T/disc.md"
+[ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
