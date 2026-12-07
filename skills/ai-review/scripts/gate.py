@@ -309,11 +309,20 @@ _DEVIN_LOOSE = re.compile(r"\[(?P<a>high|medium|low)\]|\((?P<b>high|medium|low)\
 _DEVIN_LOOSE_TAG = re.compile(r"\[(high|medium|low)\]|\((high|medium|low)\)|\*\*(high|medium|low)\*\*", re.I)
 
 
+# インラインコード（`…`）。理由の中で段の語を引用しただけ（`[High]` というタグ…）は数えない
+_DEVIN_CODE_SPAN = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)")
+
+
+def _devin_unquote(t):
+    return _DEVIN_CODE_SPAN.sub(" ", t)
+
+
 def _devin_loose_tag(tail):
-    """段の行の後ろの部分から、先頭の位置（path:line）を外して、括弧・太字の段の語を探す"""
+    """段の行の後ろの部分から、先頭の位置（path:line）と引用を外して、括弧・太字の段の語を探す"""
     m = _DEVIN_LOC_HEAD.match(tail)
     if m:
         tail = tail[m.end():]
+    tail = _devin_unquote(tail)
     found = high = False
     for mm in _DEVIN_LOOSE_TAG.finditer(tail):
         found = True
@@ -323,8 +332,10 @@ def _devin_loose_tag(tail):
 
 
 def _devin_loose(l):
-    """行の中の段に見える語。(見つかったか, その中に high があるか)"""
+    """行の中の段に見える語。(見つかったか, その中に high があるか)。
+    引用（`…`）と位置（levels/high:12 のような path:line）は外してから見る"""
     found = high = False
+    l = _DEVIN_LOC.sub(" ", _devin_unquote(l))
     for m in _DEVIN_LOOSE.finditer(l):
         found = True
         if (m.group("a") or m.group("b") or m.group("c") or m.group("d") or m.group("e") or "").lower() == "high":
@@ -332,7 +343,9 @@ def _devin_loose(l):
     return found, high
 _DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.I)
 # 段の後ろが件数・none だけの行は集計の行で、指摘ではない（- High: 0、**Low:** none、| High | 0 |）
-_DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|no(?:ne)?\s+(?:issues|problems|findings)(?:\s+found)?)\.?", re.I)
+# （- High: 0 issues、- Medium: None found、- Low: 0 findings。「no input validation …」のような指摘は集計にしない）
+_DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|zero|no)"
+                            r"(?:\s+(?:issues?|problems?|findings?|items?|found|identified|reported|detected))*\.?", re.I)
 _DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
 # 1 行の長さの上限（位置の正規表現が長い行で詰まらないように。指摘の行はこれより十分短い）
 _DEVIN_MAX_LINE = 2000
@@ -370,11 +383,17 @@ def devin_line_severity(l):
 
 
 _DEVIN_LOC_HEAD = re.compile(r"^[\s*_`:—–-]*([^\s`*_:()\[\]]+):(\d+)\b")
+# 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
+# （「SQL injection in app.py:11」のような理由の文をパスにしない）
+_DEVIN_LOC_HEAD_SP = re.compile(r"^[\s*_:—–-]*(`?)([^`*:()\[\]\n]{1,300}?):(\d+)\b")
 
 
 def devin_loc(l, tail=None):
     """行の中の path:line。段の直後（tail の先頭）にあればそれを使う。見つからなければ ("", None)"""
     if tail is not None:
+        m = _DEVIN_LOC_HEAD_SP.match(tail)
+        if m and re.search(r"\s", m.group(2).strip()) and "/" in m.group(2):
+            return m.group(2).strip(), int(m.group(3))
         m = _DEVIN_LOC_HEAD.match(tail)
         if m:
             return m.group(1), int(m.group(2))
@@ -528,6 +547,8 @@ DEVIN_GIT_BAD_OPTS = ("--output", "--ext-diff", "--textconv", "--no-index", "--c
                       # 全オブジェクト・全 ref の列挙（alternates の先の、レビューしないブランチや stash まで読める）
                       "--batch-all-objects", "--all", "--reflog", "--branches", "--tags", "--remotes", "--glob", "--unpacked",
                       "--stdin", "--alternate-refs",
+                      # 先頭部分が一致する全オブジェクトの列挙（alternates の先も含む）
+                      "--disambiguate",
                       # 署名の検証（gpg を呼ぶ）
                       "--show-signature")
 _GITWRAP = """#!/bin/sh
@@ -548,9 +569,18 @@ for a in "$@"; do
     case "$a" in cat-file|-p|-t|-s|-e) ;; -*) echo "ai-review: git cat-file $a is not allowed in this review" >&2; exit 2 ;; esac
   fi
 done
-# 呼び出し元の環境（GIT_EXTERNAL_DIFF・GIT_DIR・GIT_CONFIG_COUNT など）は渡さない
-exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:-/nonexistent}" LANG=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_PAGER=cat \\
-  %(git)s -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= \\
+# 外部の diff と textconv は使わない（git の組み込みの差分にする。diff.external を空の値にすると、空のコマンドを
+# 動かそうとして diff が失敗する）
+shift
+case "$sub" in
+  diff|log|show) set -- "$sub" --no-ext-diff --no-textconv "$@" ;;
+  blame) set -- "$sub" --no-textconv "$@" ;;
+  *) set -- "$sub" "$@" ;;
+esac
+# 呼び出し元の環境（GIT_EXTERNAL_DIFF・GIT_DIR・GIT_CONFIG_COUNT など）は渡さない。git のディレクトリと作業ツリーは
+# 作業コピーに固定する（作業コピーの中の、素のリポジトリの形のディレクトリを git のディレクトリとして見つけさせない）
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:-/nonexistent}" LANG=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_PAGER=cat %(gitenv)s\\
+  %(git)s -c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit \\
   -c gpg.program=false -c gpg.x509.program=false -c gpg.ssh.program=false -c log.showSignature=false "$@"
 """
 
@@ -569,8 +599,14 @@ def cmd_devin_gitwrap(a):
             for x in (o[:k], o[:k] + "=*"):
                 if x not in pats:
                     pats.append(x)
+    gitenv = ""
+    if a.git_dir:
+        gitenv += "GIT_DIR=%s " % _sh_quote(a.git_dir)
+    if a.work_tree:
+        gitenv += "GIT_WORK_TREE=%s " % _sh_quote(a.work_tree)
     body = _GITWRAP % {"subs": "|".join(DEVIN_GIT_SUBCOMMANDS),
                        "bad": "|".join(pats),
+                       "gitenv": gitenv,
                        "git": _sh_quote(a.git)}
     with open(a.dst, "w", encoding="utf-8") as f:
         f.write(body)
@@ -636,6 +672,9 @@ def _secret_values(path):
     vals = set(m.group(2) for m in re.finditer(
         r"""^\s*([\w.-]*(?:key|token|secret|password)[\w.-]*)\s*=\s*["']([^"'\n]{8,})["']""", src, re.I | re.M))
     vals |= {v for v in re.findall(r"""=\s*["']([^"'\n]{16,})["']""", src) if "://" not in v}
+    if src.strip() and not vals:
+        # 中身があるのに伏せる値が 1 つも取れない（形式が変わった）。伏せたことを確かめられない
+        raise OSError("no secret values in %s" % path)
     return sorted(vals, key=len, reverse=True)
 
 
@@ -655,14 +694,15 @@ def cmd_devin_redact(a):
         if not os.path.exists(p):
             continue
         try:
-            with open(p, encoding="utf-8", errors="replace") as f:
+            # UTF-8 でないバイトは surrogateescape でそのまま書き戻す（U+FFFD に置き換えない）
+            with open(p, encoding="utf-8", errors="surrogateescape") as f:
                 t = f.read()
             n = t
             for v in vals:
                 n = n.replace(v, "[REDACTED]")
             if n != t:
                 found = True
-                with open(p, "w", encoding="utf-8") as f:
+                with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
                     f.write(n)
         except OSError:
             sys.exit(5)
@@ -701,6 +741,9 @@ def cmd_devin_models(a):
         sys.exit(1)
     # status.txt に書く値なので、モデル名に使う文字だけに絞り、長さも切る（制御文字・空白・記号は ? にする）
     names = {re.sub(r"[^\w.-]", "?", n)[:100] for n in names}
+    if a.creds_name and not any(isinstance(st, dict) and st.get("tool_calls") for st in steps):
+        # 道具の呼び出しが 1 つも見つからない（export の形が変わったか、途中で切れた）。認証のファイルに触れたかを確かめられない
+        sys.exit(1)
     if a.creds_name and _tool_args_mention(steps, a.creds_name):
         # 道具の呼び出しの引数に認証のファイルの名前がある（道具で開こうとした）。結果を使わない
         # （道具の出力・本文・指示は見ない。差分に名前が出てくるだけのリポジトリで毎回捨てないように）
@@ -761,7 +804,10 @@ def summarize(run):
             continue
         v, lv = devin_verdict(text)
         if v is None:
-            sources[name] = {"level": "must-address", "detail": "[High] / [Medium] / [Low] の行も「No problems found.」の行も無い"}
+            # concrete: 読める段の行がある（parse の自動項目だけで、その指摘を書き起こしたことにしない）
+            sources[name] = {"level": "must-address", "detail": "決めた形ではない段の書き方がある（読める段の行 High=%d Medium=%d Low=%d）"
+                             % (lv["High"], lv["Medium"], lv["Low"]),
+                             "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"])}
             raise_to("must-address")
             auto_items.append({
                 "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS",
@@ -769,7 +815,8 @@ def summarize(run):
                 "summary": "%s の出力を読み取れない（[High] / [Medium] / [Low] の行も「No problems found.」の行も無い）。生出力を読んで確かめる" % name,
             })
             continue
-        sources[name] = {"level": v, "detail": "High=%d Medium=%d Low=%d" % (lv["High"], lv["Medium"], lv["Low"])}
+        sources[name] = {"level": v, "detail": "High=%d Medium=%d Low=%d" % (lv["High"], lv["Medium"], lv["Low"]),
+                         "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"])}
         raise_to(v)
         if lv["loose"]:
             # 段に見える語が読めない形で書かれている（High の語があれば BLOCK）。生出力を読んで書き起こす
@@ -1313,10 +1360,12 @@ def cmd_record(a):
             need = LEVEL[info["level"]]
             if name.startswith("_") or need == 0:
                 continue
+            # 読める指摘のある Devin は、parse の自動項目（読めない形の警告）では覆わない（具体的な指摘を書き起こさせる）
+            skip = ("table-check:", "parse:") if info.get("concrete") else ("table-check:",)
             covered = any(
                 TIER_LEVEL[it["tier"]] >= need
                 and name in [x.split(":", 1)[-1] for x in re.split(r"[+,\s]+", it["source"])
-                             if not x.startswith("table-check:")]
+                             if not x.startswith(skip)]
                 for it in items
             )
             if not covered:
@@ -1660,7 +1709,6 @@ def main():
     pdc = sp.add_parser("devin-cfg")
     pdc.add_argument("--src", required=True)
     pdc.add_argument("--dst", required=True)
-    pdc.add_argument("--out", required=True)
     pdc.add_argument("--model", required=True)
     pdc.add_argument("--dry", action="store_true")
     pdc.add_argument("--record", default="")
@@ -1668,6 +1716,8 @@ def main():
     pgw = sp.add_parser("devin-gitwrap")
     pgw.add_argument("--dst", required=True)
     pgw.add_argument("--git", required=True)
+    pgw.add_argument("--git-dir", default="")
+    pgw.add_argument("--work-tree", default="")
     pgw.set_defaults(fn=cmd_devin_gitwrap)
     pmf = sp.add_parser("devin-manifest")
     pmf.add_argument("--root", required=True)

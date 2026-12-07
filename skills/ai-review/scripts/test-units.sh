@@ -359,7 +359,7 @@ for f in .env.sample .env.template .env.dist config/.env.local.example; do
 done
 echo "18. Devin（SWE-2.1）"
 # モデル名は定数 1 か所だけで決める（起動の行に書き込まない）
-[ "$(grep -c '^DEVIN_MODEL="swe-2-1-high"$' "$RR")" = "1" ] && [ "$(grep -c '^DEVIN_DEEP_MODEL="swe-2-1-max"$' "$RR")" = "1" ] && ok "Devin のモデルは DEVIN_MODEL / DEVIN_DEEP_MODEL の定数 1 か所" || ng "Devin のモデルの定数"
+[ "$(grep -c '^DEVIN_MODEL="swe-2-1-high"$' "$RR")" = "1" ] && [ "$(grep -c '^DEVIN_DEEP_MODEL="swe-2-1-xhigh"$' "$RR")" = "1" ] && ok "Devin のモデルは DEVIN_MODEL / DEVIN_DEEP_MODEL の定数 1 か所" || ng "Devin のモデルの定数"
 ! grep -nE -- '--model "?swe-' "$RR" | grep -q . && ok "起動の行にモデル名を直に書かない" || ng "モデル名の直書き: $(grep -nE -- '--model "?swe-' "$RR")"
 out="$(python3 -I - "$here" <<'PY' 2>&1
 import sys
@@ -456,7 +456,7 @@ echo g > "$T/mf/.git/config"; mkdir -p "$T/mf/.devin"; [ "$(python3 -I "$GP" dev
 rmdir "$T/mf/.devin"; mkfifo "$T/mf/d/p"; [ "$(python3 -I "$GP" devin-manifest --root "$T/mf" --compare "$T/mf.json")" = "unchecked" ] && ok "manifest: 普通のファイルとリンク以外は unchecked（FIFO を読まない）" || ng "manifest: FIFO の扱い"
 echo "22. Devin Cloud の設定を読ませない"
 echo '{"devin": {"org_id": "o"}}' > "$T/dcsrc.json"
-python3 -I "$GP" devin-cfg --src "$T/dcsrc.json" --dst "$T/dc.json" --out "$T" --model m && python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["read_config_from"]["cloud"] is False' "$T/dc.json" 2>/dev/null && ok "devin-cfg は read_config_from の cloud も false にする" || ng "devin-cfg の cloud: $(cat "$T/dc.json")"
+python3 -I "$GP" devin-cfg --src "$T/dcsrc.json" --dst "$T/dc.json" --model m && python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["read_config_from"]["cloud"] is False' "$T/dc.json" 2>/dev/null && ok "devin-cfg は read_config_from の cloud も false にする" || ng "devin-cfg の cloud: $(cat "$T/dc.json")"
 echo "23. Devin（5 回目の指摘）"
 out="$(python3 -I - "$here" <<'PY' 2>&1
 import sys
@@ -533,5 +533,64 @@ python3 -I "$GP" devin-models --export "$T/ex4.json" --creds-name credentials.to
 python3 -I "$GP" devin-redact --secrets-from "$T/no-such.toml" "$T/cr1.txt" 2>/dev/null; rr=$?; [ $rr -ne 0 ] && [ $rr -ne 3 ] && ok "伏せ字: 認証のファイルを読めなければ成功にしない" || ng "伏せ字: 読めない認証で成功にした"
 printf 'session_blob = "AbCdEfGhIjKlMnOpQrStUv0123"\nhost = "https://h.example.invalid/very/long/path"\n' > "$T/cr3.toml"; printf 'x AbCdEfGhIjKlMnOpQrStUv0123\n' > "$T/cr4.txt"
 python3 -I "$GP" devin-redact --secrets-from "$T/cr3.toml" "$T/cr4.txt"; [ $? -eq 3 ] && ! grep -q AbCdEf "$T/cr4.txt" && ok "伏せ字: キーの名前に関係なく長い値を伏せる" || ng "伏せ字: $(cat "$T/cr4.txt")"
+echo "25. Devin（7 回目の指摘）"
+# 門番の git: 通常の diff・show・log -p がパッチを出す（diff.external を空にしない）
+( cd "$T/gwr" && "$gw" diff HEAD~1 HEAD 2>&1 ) | grep -q '^+b' && ok "門番の git の diff HEAD~1 HEAD がパッチを出す" || ng "門番の git の diff がパッチを出さない: $( cd "$T/gwr" && "$gw" diff HEAD~1 HEAD 2>&1 | head -2)"
+( cd "$T/gwr" && "$gw" show HEAD 2>&1 ) | grep -q '^+b' && ok "門番の git の show がパッチを出す" || ng "門番の git の show がパッチを出さない"
+( cd "$T/gwr" && "$gw" log -p -1 2>&1 ) | grep -q '^+b' && ok "門番の git の log -p がパッチを出す" || ng "門番の git の log -p がパッチを出さない"
+# 門番の git: textconv は既定で動かさない（.gitattributes の diff=x と設定の textconv）
+( cd "$T/gwr" && git config diff.x.textconv "sh -c 'touch $T/tc-ran; cat \"\$0\"'" && echo '* diff=x' > .gitattributes && git add .gitattributes && git -c user.email=t@t -c user.name=t commit -qm attr && echo c > a && git -c user.email=t@t -c user.name=t commit -qam c )
+for a in "show HEAD" "log -p -1" "diff HEAD~1 HEAD" "blame a"; do
+  rm -f "$T/tc-ran"; ( cd "$T/gwr" && "$gw" $a >/dev/null 2>&1 ); [ ! -e "$T/tc-ran" ] && ok "門番の git の「${a}」は textconv を動かさない" || ng "門番の git の「${a}」が textconv を動かした"
+done
+( cd "$T/gwr" && git config --unset diff.x.textconv )
+# 門番の git: alternates の先も含む全オブジェクトの列挙（rev-parse --disambiguate）を拒む
+for a in "rev-parse --disambiguate=abcd" "rev-parse --disamb=abcd"; do
+  ( cd "$T/gwr" && "$gw" $a >/dev/null 2>&1 ) && ng "門番の git が「${a}」を通した" || ok "門番の git は「${a}」を拒む"
+done
+# 門番の git: --git-dir・--work-tree を渡すと、作業コピーの中の素のリポジトリの形のディレクトリを git のディレクトリにしない
+( cd "$T/gwr" && git init -q --bare evil )
+gw2="$T/gw2/git"; python3 -I "$GP" devin-gitwrap --dst "$gw2" --git "$(command -v git)" --git-dir "$T/gwr/.git" --work-tree "$T/gwr"
+g="$( cd "$T/gwr/evil" && "$gw2" rev-parse --absolute-git-dir 2>/dev/null )"
+[ "$g" = "$(cd "$T/gwr/.git" && pwd -P)" ] || [ "$g" = "$T/gwr/.git" ] && ok "門番の git は素のリポジトリの形のディレクトリの中でも作業コピーの .git を使う" || ng "門番の git の git のディレクトリ: $g"
+( cd "$T/gwr/evil" && "$gw2" log -1 --oneline >/dev/null 2>&1 ) && ok "門番の git（--git-dir 付き）は下のディレクトリでも log を通す" || ng "門番の git（--git-dir 付き）が log を通さない"
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("No problems found.\n- High: 0 issues\n- Medium: None found\n- Low: 0 findings", "pass"),   # 件数 0 の集計の行
+             ("High: no input validation at app.py:3", "block"),                                          # 「no …」の指摘は集計にしない
+             ("[Medium] a.py:1 the parser treats `[High]` as a tag", "must-address"),                     # 引用された段の語は数えない
+             ("[Medium] a.py:1 x\nnote: `(High)` is a literal", "must-address"),
+             ("[Medium] a.py:1 x\nsee levels/high:12 for context", "must-address"),                       # 位置の中の high: は段にしない
+             ("[Medium] a.py:1 x\nalso [High] b.py:2 y", "block")]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+f = gate.devin_findings("[High] src/auth/role checks.py:42 — role check skipped")
+if not f or f[0][2] != "src/auth/role checks.py" or f[0][3] != 42:
+    bad.append(("space path", f))
+f = gate.devin_findings("[High] `src/auth/role checks.py:42` role check skipped")
+if not f or f[0][2] != "src/auth/role checks.py":
+    bad.append(("quoted space path", f))
+f = gate.devin_findings("[High] app.py:11 SQL injection")
+if not f or f[0][2] != "app.py":
+    bad.append(("plain", f))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 件数 0 の集計・引用された段の語・位置の中の high: を数えず、空白を含むパスを保つ" || ng "gate（7 回目）: $out"
+# 伏せ字: 認証のファイルが空でないのに伏せる値が 1 つも取れなければ、確かめられない（5）
+printf 'token = ["shortval"]\n' > "$T/cr5.toml"; printf 'x\n' > "$T/cr6.txt"
+python3 -I "$GP" devin-redact --secrets-from "$T/cr5.toml" "$T/cr6.txt" 2>/dev/null; [ $? -eq 5 ] && ok "伏せ字: 伏せる値が取れない認証のファイルは確かめられない（5）" || ng "伏せ字: 値の取れない認証のファイルで成功にした"
+# 伏せ字: UTF-8 でないバイトを壊さない
+printf 'api_key = "AbCdEfGhIjKlMnOpQrStUv0123"\n' > "$T/cr7.toml"; printf 'x \377 AbCdEfGhIjKlMnOpQrStUv0123\n' > "$T/cr8.txt"
+python3 -I "$GP" devin-redact --secrets-from "$T/cr7.toml" "$T/cr8.txt"; [ "$(od -An -tx1 "$T/cr8.txt" | tr -d ' \n' | cut -c1-8)" = "7820ff20" ] && ok "伏せ字: UTF-8 でないバイトを残す" || ng "伏せ字のバイト: $(od -An -tx1 "$T/cr8.txt" | head -1)"
+# 認証の確認: steps があるのに道具の呼び出しが 1 つも無い export は読めない扱い（1）
+printf '{"steps": [{"source": "agent", "model_name": "m", "message": "x"}]}\n' > "$T/ex5.json"
+python3 -I "$GP" devin-models --export "$T/ex5.json" --creds-name credentials.toml >/dev/null 2>&1; [ $? -eq 1 ] && ok "道具の呼び出しが無い export は確かめられない（1）" || ng "export: 道具の呼び出しが無いのに確かめたことにした"
+# devin-cfg は --out を受け取らない（使っていない引数を残さない）
+python3 -I "$GP" devin-cfg --src "$T/dcsrc.json" --dst "$T/dc2.json" --model m >/dev/null 2>&1 && ok "devin-cfg は --out 無しで動く" || ng "devin-cfg が --out を要る"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
