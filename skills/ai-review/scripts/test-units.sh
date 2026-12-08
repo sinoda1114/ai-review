@@ -915,5 +915,9 @@ done
 cp "$T/outside15.txt" "$T/outside17.txt"
 e17="$( cd "$T/gwr/sub17" && "$gw2" blame -S ../outside17.txt a 2>&1 >/dev/null )"
 printf '%s' "$e17" | grep -q 'outside the review copy' && ok "門番の git は作業ツリーの直下から解決した値でも外を拒む" || ng "門番の git がサブディレクトリからの -S ../ を拒まない: $e17"
+# escalation-check: --head で判定する HEAD を指定できる（元の作業ツリーの HEAD が途中で変わっても、レビューする SHA で判定する）
+r37="$T/r37"; mkdir -p "$r37" && ( cd "$r37" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git checkout -qb feat && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && git checkout -q main ) >/dev/null 2>&1
+h37="$(cd "$r37" && git rev-parse feat)"
+( cd "$r37" && bash "$ESC" --base main --head "$h37" 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --head で、今の HEAD でなく指定した SHA を判定する" || ng "--head: $( cd "$r37" && bash "$ESC" --base main --head "$h37" 2>&1)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

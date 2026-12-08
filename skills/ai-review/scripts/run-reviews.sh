@@ -468,6 +468,8 @@ if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
     echo '{"escalate": false, "reasons": [], "secret_paths": [], "dry_run": true}' > "$out/escalation.json"
   else
     esc_args=(); [ "$mode" = "local" ] && esc_args+=(--local); [ "$mode" != "local" ] && [ -n "$base" ] && esc_args+=(--base "${base_sha:-$base}")
+    # 判定するコミットはレビューする SHA（元の作業ツリーの HEAD が途中で変わっても、判定とレビューの対象をそろえる）
+    [ "$mode" != "local" ] && [ -n "$reviewed_sha" ] && esc_args+=(--head "$reviewed_sha")
     [ "${no_size:-0}" = "1" ] && esc_args+=(--no-size)
     # 一時ファイルに書き、成功したときだけ置く（失敗で空のファイルを残さない）
     rm -f "$out"/escalation.json.tmp.* 2>/dev/null   # 前に中断した実行の残り
@@ -482,7 +484,7 @@ fi
 # 差分レビューでも、秘密情報の判定はブランチ全体（merge-base から）で行う。差分の外（前の周）で入った .env などを
 # 見落とすと、そのファイルがある作業場所で Codex を起動してしまう（Codex は差分の外のファイルも読める）
 if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
-  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "${full_base_sha:-$full_base}" --no-size ) > "$out/escalation-full.json" 2>> "$status"; then
+  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "${full_base_sha:-$full_base}" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) > "$out/escalation-full.json" 2>> "$status"; then
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-full.json" 2>> "$status" ||
       { echo "WARN: ブランチ全体の秘密情報の判定を足せなかった（Codex を起動しない）" >> "$status"; secret_full_failed=1
         "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"; }
@@ -768,7 +770,8 @@ start_codex() {
         -o "$out/$name.last"
   else
     [ -n "$base" ] || { echo "base ref not found for codex --base" >> "$status"; }
-    run_bg "$name" "$codex_bin" exec review --base "$base" --skip-git-repo-check \
+    # 比較元は、秘密情報の判定に使ったのと同じ SHA を渡す（名前を渡すと、その間の fetch で範囲がずれる）
+    run_bg "$name" "$codex_bin" exec review --base "${base_sha:-$base}" --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c mcp_servers={} -c project_doc_max_bytes=0 \
         -o "$out/$name.last"
   fi

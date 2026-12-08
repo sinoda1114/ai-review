@@ -80,7 +80,7 @@ grep -q -- "Bash(git \*--contents\*)" .review-reports/r1/own-review.md && ok "gi
 grep -q -- "--setting-sources  --safe-mode --strict-mcp-config" .review-reports/r1/own-review.md && ok "ユーザー・プロジェクトの設定（allow・フック・CLAUDE.md）と MCP を読ませない" || ng "設定の隔離"
 grep -q -- "--disallowedTools .*Bash(git \*--output\*)" .review-reports/r1/own-review.md && ok "git の --output（ファイル書き込み）を位置に関係なく拒む" || ng "--output の拒否"
 grep -q -- '-m gpt-6.2-sol -c model_reasoning_effort="high"' .review-reports/r1c/codex-review.md && ok "codex-review は gpt-6.2-sol / high の純正 review（独自の指示なし）" || ng "codex のモデル"
-grep -q -- 'exec review --base origin/main --skip-git-repo-check' .review-reports/r1c/codex-review.md && ok "Codex に比較元を渡す" || ng "codex の比較元"
+grep -q -- "exec review --base $(git rev-parse origin/main) --skip-git-repo-check" .review-reports/r1c/codex-review.md && ok "Codex に比較元を渡す（秘密情報の判定と同じ SHA）" || ng "codex の比較元: $(grep -o 'exec review --base [^ ]*' .review-reports/r1c/codex-review.md)"
 grep -q -- '-c notify=\[\] -c mcp_servers={}' .review-reports/r1c/codex-review.md && ok "Codex のプロジェクト設定（notify・MCP）を打ち消す" || ng "codex の設定の打ち消し"
 grep -q -- '-c project_doc_max_bytes=0' .review-reports/r1c/codex-review.md && ok "Codex にレビュー対象の AGENTS.md を読ませない（指示で指摘を消されないように）" || ng "AGENTS.md を読ませない設定が無い"
 [ -f .review-reports/r1/code-review.md ] && ng "v2 の /code-review を起動した" || ok "ECC の /code-review を使わない"
@@ -1609,5 +1609,16 @@ TMPDIR="$T/shared16" run --out .review-reports/dvshr
 grep -q '^FALLBACK devin-review -> codex-review (Devin の一時フォルダの祖先' .review-reports/dvshr/status.txt && ! grep -q '^started devin-review' .review-reports/dvshr/status.txt && ok "一時フォルダの祖先に他人が書けるディレクトリがあれば、Devin を使わずに切り替える" || ng "dvshr: $(cat .review-reports/dvshr/status.txt)"
 run --out .review-reports/dvshr2
 grep -q '^ok devin-review' .review-reports/dvshr2/status.txt && ! grep -q '^FALLBACK devin-review' .review-reports/dvshr2/status.txt && ok "既定の TMPDIR（利用者専用）では、これまでどおり Devin を使う" || ng "dvshr2: $(cat .review-reports/dvshr2/status.txt)"
+# ---- 17 周目の指摘 ----
+# 切り替え先の Codex（branch）にも、秘密情報の判定に使った比較元の SHA を渡す
+AI_REVIEW_DRY_FAIL="devin-review:fail" run --out .review-reports/dvcb
+grep '^cmd:' .review-reports/dvcb/codex-review.md 2>/dev/null | grep -q -- "--base $(git rev-parse origin/main) " && ok "切り替え先の Codex にも、判定に使った比較元の SHA を渡す" || ng "dvcb: $(grep '^cmd:' .review-reports/dvcb/codex-review.md 2>/dev/null | cut -c1-200) $(grep FALLBACK .review-reports/dvcb/status.txt)"
+# branch の秘密情報の判定は、レビューする SHA で行う（隔離した後に元の作業ツリーの HEAD が変わっても）
+G checkout -q -b clean17 origin/main; G checkout -q -b env17 origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env17
+mkdir -p "$T/hdgit"; rm -f "$T/hd-moved"
+printf '#!/bin/sh\nwt=0; ad=0; for a in "$@"; do [ "$a" = worktree ] && wt=1; [ "$a" = add ] && ad=1; done\n"%s" "$@"; rc=$?\nif [ $wt = 1 ] && [ $ad = 1 ] && [ ! -e "%s/hd-moved" ]; then touch "%s/hd-moved"; "%s" -C "%s" checkout -q clean17; fi\nexit $rc\n' "$(command -v git)" "$T" "$T" "$(command -v git)" "$PWD" > "$T/hdgit/git"; chmod +x "$T/hdgit/git"
+PATH="$T/hdgit:$PATH" AI_REVIEW_DRY_ESCALATION=real run --out .review-reports/dvhd
+G checkout -q -f dv1; rm -f .env
+[ -e "$T/hd-moved" ] && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert ".env" in d["secret_paths"], d' .review-reports/dvhd/escalation.json 2>/dev/null && grep -q '^UNAVAILABLE devin-review' .review-reports/dvhd/status.txt && ok "branch の秘密情報の判定は、元の作業ツリーの HEAD が変わってもレビューする SHA で行う" || ng "dvhd: moved=$([ -e "$T/hd-moved" ] && echo y) $(cat .review-reports/dvhd/escalation.json 2>/dev/null) $(grep -E 'devin|codex' .review-reports/dvhd/status.txt)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

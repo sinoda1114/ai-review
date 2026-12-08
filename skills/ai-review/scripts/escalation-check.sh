@@ -7,6 +7,8 @@
 #     --local        未コミット差分（staged + unstaged + untracked）を対象にする
 #     --rules        共通ルール（既定: このスクリプトと同じディレクトリの ../escalation-rules.txt）
 #     --local-rules  プロジェクト追記（既定: $PWD/.ai-review/escalation-rules.local.txt、無ければ無視）
+#     --head <rev>   branch の判定で、HEAD の代わりに判定するコミット（既定: HEAD）。レビューする SHA を渡す
+#                    （元の作業ツリーの HEAD が途中で変わっても、判定とレビューの対象をそろえる）
 #     --no-size      規模（max_files / max_added）では昇格させない。同じブランチの 2 周目以降に使う
 #                    （規模による深掘りは 1 周目で済んでいる。DESIGN-v3.md §10）
 #
@@ -23,6 +25,7 @@ local_rules="$PWD/.ai-review/escalation-rules.local.txt"
 base=""
 mode="branch"
 no_size=false
+head=HEAD
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -31,6 +34,7 @@ while [ $# -gt 0 ]; do
     --rules) rules="$2"; shift 2 ;;
     --local-rules) local_rules="$2"; shift 2 ;;
     --no-size) no_size=true; shift ;;
+    --head) head="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -67,13 +71,13 @@ if [ "$mode" = "branch" ]; then
   if [ -z "$base" ]; then
     echo '{"error":"base ref not found. run: git remote set-head origin -a"}'; exit 2
   fi
-  merge_base="$(git merge-base "$base" HEAD 2>/dev/null || true)"
+  merge_base="$(git merge-base "$base" "$head" 2>/dev/null || true)"
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
-  files="$(git -c core.quotePath=false diff --name-only "$merge_base" HEAD 2>/dev/null)" || git_fail "git diff --name-only"
-  d_all="$(git diff "$merge_base" HEAD 2>/dev/null)" || git_fail "git diff"
+  files="$(git -c core.quotePath=false diff --name-only "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff --name-only"
+  d_all="$(git diff "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
   added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
   # 規模判定は Git の追加行数（空行を含む）。本文行を数えると空行の大量追加が漏れる
-  ns="$(git diff --numstat "$merge_base" HEAD 2>/dev/null)" || git_fail "git diff --numstat"
+  ns="$(git diff --numstat "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff --numstat"
   added_count="$(printf '%s\n' "$ns" | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')"
 else
   base="(uncommitted)"
@@ -239,7 +243,7 @@ SECEOF
   while IFS= read -r sf; do
     [ -n "$sf" ] || continue
     if [ "$mode" = "branch" ]; then
-      chunk="$(git diff "$merge_base" HEAD -- "$sf" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
+      chunk="$(git diff "$merge_base" "$head" -- "$sf" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
     elif git ls-files --error-unmatch -- "$sf" >/dev/null 2>&1; then
       chunk="$( { git diff --cached "$cmp" -- "$sf" 2>/dev/null; git diff "$cmp" -- "$sf" 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
     elif [ -L "$sf" ]; then
