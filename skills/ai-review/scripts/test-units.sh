@@ -867,5 +867,21 @@ d="$T/dv-head16"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PAS
 printf '[Low] a.py:1 typo\n### Critical\n- b.py:2 SQL injection\n' > "$d/devin-review.failed.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="block", d' 2>/dev/null && ok "捨てた出力（.failed.md）の見出し Critical の下の指摘も BLOCK にする" || ng "dv-head16: $(python3 "$GP" summary --run "$d" | head -c 300)"
+# gate: 段の直後の、ルート直下の空白を含むファイル名（実在するもの）を切り詰めない
+r36="$T/r36"; mkdir -p "$r36" && ( cd "$r36" && git init -q -b main && echo 'FROM x' > "Dockerfile production" ) >/dev/null 2>&1
+out="$(cd "$r36" && python3 -I - "$here" <<'PY2' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("[Medium] Dockerfile production:12 root で動かしている", "Dockerfile production"),
+             ("[High] SQL injection in app.py:11", "app.py")]:
+    r = gate.devin_findings(t)
+    if not r or r[0][2] != w:
+        bad.append((t, r))
+print("ok" if not bad else bad)
+PY2
+)"
+[ "$out" = "ok" ] && ok "gate: ルート直下の空白を含む実在のファイル名を切り詰めない" || ng "gate（16 回目・空白を含むルートのパス）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -430,11 +430,31 @@ _DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*(?:[*_`]+(?=\s))?[\s|:—–-]*")
 _DEVIN_LOC_WRAP = (("**", "**"), ("__", "__"), ("`", "`"), ("*", "*"), ("_", "_"), ("(", ")"), ("[", "]"))
 
 
+_REPO_ROOT = []
+
+
+def _repo_root():
+    """今いる場所の git の作業ツリーの直下（取れなければ今いる場所）。空白を含むルート直下のパスが実在するかを見るのに使う"""
+    if not _REPO_ROOT:
+        import subprocess
+        r = ""
+        try:
+            p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+            r = p.stdout.strip() if p.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            r = ""
+        _REPO_ROOT.append(r or os.getcwd())
+    return _REPO_ROOT[0]
+
+
 def _devin_loc_at(t, i):
-    """t[i:] の先頭の path:line。(path, line, 終わりの位置) か None。空白を含むパスはスラッシュを含むときだけ"""
+    """t[i:] の先頭の path:line。(path, line, 終わりの位置) か None。空白を含むパスはスラッシュを含むときか、
+    ルート直下に実在するとき（Dockerfile production:12）だけ（「SQL injection in app.py:11」をパスにしない）"""
     m = _DEVIN_LOC_AT_SP.match(t, i)
-    if m and re.search(r"\s", m.group(1).strip()) and "/" in m.group(1):
-        return m.group(1).strip(), int(m.group(2)), m.end()
+    if m and re.search(r"\s", m.group(1).strip()):
+        p = m.group(1).strip()
+        if "/" in p or os.path.isfile(os.path.join(_repo_root(), p)):
+            return p, int(m.group(2)), m.end()
     m = _DEVIN_LOC_AT.match(t, i)
     return (m.group(1), int(m.group(2)), m.end()) if m else None
 
