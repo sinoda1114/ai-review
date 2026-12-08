@@ -232,18 +232,30 @@ def _heaviest(ts):
     return max(ts, key=lambda t: LEVEL[TOKEN_TO_VERDICT[t]])
 
 
-def _strip_fences(lines):
-    """``` / ~~~ で囲まれた範囲を除く（引用したコードの中の「## 結論」や語を読まない）。"""
-    out, fence = [], None
+def _split_fences(lines):
+    """``` / ~~~ のフェンスの外の行と中の行を、1 つの規則で分ける（開いた種類の印でだけ閉じる。中にある別の種類の印は
+    中の行）。閉じていないフェンスがあれば、全体を外とみなし、中は空にする（後ろの VERDICT や [P1] を落とさない）。
+    外と中のどちらにも入らない行を作らない"""
+    out, ins, fence = [], [], None
     for l in lines:
         m = re.match(r"^\s*(```|~~~)", l)
         if m:
-            fence = None if fence == m.group(1) else (fence or m.group(1))
-            continue
-        if fence is None:
-            out.append(l)
-    # 閉じていないフェンスがあれば、除かずに全体を読む（後ろの VERDICT や [P1] を落とさない。止める側に倒す）
-    return out if fence is None else list(lines)
+            if fence is None:
+                fence = m.group(1)
+                continue
+            if fence == m.group(1):
+                fence = None
+                continue
+        (ins if fence else out).append(l)
+    if fence is not None:
+        return list(lines), []
+    return out, ins
+
+
+def _strip_fences(lines):
+    """``` / ~~~ で囲まれた範囲を除く（引用したコードの中の「## 結論」や語を読まない）。
+    閉じていないフェンスがあれば、除かずに全体を読む（止める側に倒す）"""
+    return _split_fences(lines)[0]
 
 
 def own_conclusion(text):
@@ -510,29 +522,27 @@ def devin_findings(text):
 
 
 def _devin_fenced(text):
-    """コードフェンスの中の行"""
-    out, inside = [], False
-    for l in text.splitlines():
-        if _DEVIN_FENCE.match(l):
-            inside = not inside
-            continue
-        if inside:
-            out.append(l[:_DEVIN_MAX_LINE])
-    return out
+    """コードフェンスの中の行（_strip_fences と同じ規則で分ける）"""
+    return [l[:_DEVIN_MAX_LINE] for l in _split_fences(text.splitlines())[1]]
 
 
 def devin_levels(text):
     """段の形の行を数える。none は「No problems found.」の行があるか、loose は段に見える語が行の途中にあるか"""
     c = {"High": 0, "Medium": 0, "Low": 0}
     none = loose = loose_high = unlabeled = False
-    # フェンスの外に指摘（段の行）があるときは、フェンスの中の path:line を伴う段の行も、読めない形の指摘として数える
-    # （指摘の一覧の一部をフェンスで囲んだ形。外が「No problems found.」だけなら、中は例のコードとして数えない）
+    # フェンスの外に指摘（段の行）か「No problems found.」があるときは、フェンスの中の path:line を伴う段の行も、
+    # 読めない形の指摘として数える（指摘の一覧の一部をフェンスで囲んだ形）
     # 内外が混ざっているかは、実際にフェンスの外にある行だけで見る（回答全体がフェンスなら、中の行は下で 1 回だけ数える）
+    # 外が「No problems found.」でも、中に位置付きの指摘があれば矛盾として数える（High なら重い側に倒す）。
+    # 中の位置付きの行にも、明示の段と見出しの段（### Critical など）を当てる
     outside = _strip_fences(text.splitlines())
     fenced = _devin_fenced(text)
-    if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] for l in outside):
+    if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] or _DEVIN_NONE.match(l) for l in outside):
+        fhead = None
         for l in fenced:
             sev, _, tail = devin_line_info(l)
+            if _DEVIN_ANY_HEADING.match(l):
+                fhead = _devin_heading_sev(l)
             if sev and devin_loc(l, tail)[1] is not None:
                 loose = True
                 loose_high = loose_high or sev == "High"
@@ -543,6 +553,8 @@ def devin_levels(text):
                 f, h = _devin_loose(l)
                 if _devin_high_word(l):
                     f = h = True
+                if fhead:
+                    f, h = True, h or fhead == "high"
                 loose, loose_high = loose or f, loose_high or h
     head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
     for l in _devin_lines(text):

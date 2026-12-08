@@ -707,7 +707,7 @@ for t, f in [("[Medium] _config.py:12 x", "_config.py"),
         bad.append((t, r))
 # フェンスの外に読める指摘があっても、フェンスの中の path:line を伴う段の行は数える（High なら BLOCK）
 for t, w in [("[Medium] a.py:1 x\n```\n[High] b.py:2 SQL injection\n```", "block"),
-             ("No problems found.\n```\n[High] a.js:1 例\n```", "pass")]:
+             ("No problems found.\n```\n[High] a.js:1 例\n```", "block")]:   # 外が No problems found. でも、中の位置付きの High は矛盾として重い側に倒す
     v = gate.devin_verdict(t)[0]
     if v != w:
         bad.append((t, v, w))
@@ -821,7 +821,7 @@ import gate
 bad = []
 for t, w in [("[Low] a.py:1 typo\n```\n[Critical] b.py:2 SQL injection\n```", "block"),
              ("[Low] a.py:1 typo\n```\n[P1] b.py:2 認証の抜け\n```", "block"),
-             ("No problems found.\n```\n[Critical] a.js:1 例\n```", "pass")]:
+             ("No problems found.\n```\n[Critical] a.js:1 例\n```", "block")]:
     v = gate.devin_verdict(t)[0]
     if v != w:
         bad.append((t, v, w))
@@ -920,8 +920,12 @@ r37="$T/r37"; mkdir -p "$r37" && ( cd "$r37" && git init -q -b main && echo x > 
 h37="$(cd "$r37" && git rev-parse feat)"
 ( cd "$r37" && bash "$ESC" --base main --head "$h37" 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --head で、今の HEAD でなく指定した SHA を判定する" || ng "--head: $( cd "$r37" && bash "$ESC" --base main --head "$h37" 2>&1)"
 # 一時フォルダの祖先の検査: 書き込みのビットに加えて、所有者が実行ユーザーか root であることも確かめる
-mkdir -p "$T/own17/a"; chmod 700 "$T/own17" "$T/own17/a"
-out="$(python3 -I - "$here" "$T/own17/a" <<'PY2' 2>&1
+# 祖先まで安全な場所で試す（TMPDIR が共有の /tmp なら、利用者専用の場所を探す）
+own17=""; for b in "$T" "${XDG_RUNTIME_DIR:-}" "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" "$HOME"; do
+  [ -n "$b" ] && [ -d "$b" ] && python3 -I "$GP" devin-tmp-check --path "$b" >/dev/null 2>&1 && { own17="$(mktemp -d "${b%/}/own17.XXXXXX")"; break; }
+done
+[ -n "$own17" ] || own17="$T/own17"; mkdir -p "$own17/a"; chmod 700 "$own17" "$own17/a"
+out="$(python3 -I - "$here" "$own17/a" <<'PY2' 2>&1
 import sys
 sys.path.insert(0, sys.argv[1])
 import gate
@@ -934,5 +938,25 @@ print("ok" if ok1 and ok2 else (ok1, ok2))
 PY2
 )"
 [ "$out" = "ok" ] && ok "一時フォルダの祖先は、所有者が実行ユーザーか root かも確かめる" || ng "devin_tmp_unsafe: $out"
+case "$own17" in "$T"/*) ;; *) rm -rf "$own17" ;; esac
+echo "36. Devin（18 回目の指摘）"
+# gate: フェンスの中の位置付きの指摘にも、明示の段と見出しの段を当てる（外が No problems found. でも、中の High は重い側に倒す）。
+# フェンスの内外は 1 つの規則（開いた種類の印でだけ閉じる）で分ける
+out="$(python3 -I - "$here" <<'PY2' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("No problems found.\n```\n[High] app.py:3 SQL injection\n```", "block"),
+             ("[Low] a.py:1 typo\n```\n### Critical\n- b.py:2 SQL injection\n```", "block"),
+             ("[Medium] a.py:1 race\n```text\n~~~\n[High] b.py:2 SQL injection\n```", "block"),
+             ("No problems found.\n```\n[High] example\n```", "pass")]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY2
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の位置付きの指摘にも明示の段と見出しの段を当て、内外を 1 つの規則で分ける" || ng "gate（18 回目）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
