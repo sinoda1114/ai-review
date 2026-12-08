@@ -44,6 +44,9 @@ export AI_REVIEW_DRY_SLEEP=0
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
 # Codex の本物の CODEX_HOME（config.toml の提供元の判定）にも触れない
 export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
+# ダミー実行は devin 本体の署名（codesign）に依存させない（Linux には codesign が無く、devin の無い macOS ではダミーの
+# devin に署名が無い）。署名の ID を devin と答える偽物を置く（読めないときの切り替えは、別のケースで確かめる）
+mkdir -p "$T/fcs" && printf '#!/bin/sh\necho "Identifier=devin" >&2\n' > "$T/fcs/codesign" && chmod +x "$T/fcs/codesign" && export PATH="$T/fcs:$PATH"
 # sandbox-exec の無い環境（Linux など）では、Devin の起動を前提にするダミー実行のために、包まずに起動する偽物を置く
 # （sandbox-exec が無いときに Codex に切り替えることは、PATH を指定した別のケースで確かめる）
 if ! command -v sandbox-exec >/dev/null 2>&1; then
@@ -1303,6 +1306,10 @@ AI_REVIEW_DRY_ESCALATION=real run --out .review-reports/dvs
 st=.review-reports/dvs/status.txt
 grep -q '^UNAVAILABLE devin-review (devin disabled: 秘密情報のファイルが差分に' "$st" && ! grep -q '^started devin\|^started codex\|^FALLBACK' "$st" && ok "秘密情報のファイルが差分にあれば Devin も Codex も起動しない" || ng "dvs: $(cat "$st")"
 G rm -q .env.local; G commit -qm dvunsecret
+# 消した後も、枝の履歴に秘密情報のファイルがあれば外部モデルを起動しない（Devin のコピーは履歴ごと渡す）
+AI_REVIEW_DRY_ESCALATION=real run --out .review-reports/dvs2
+grep -q '^UNAVAILABLE devin-review (devin disabled: 秘密情報のファイルが差分に' .review-reports/dvs2/status.txt && ! grep -q '^started devin\|^started codex\|^FALLBACK' .review-reports/dvs2/status.txt && ok "枝の途中で足して消した秘密情報のファイルがあれば、Devin も Codex も起動しない" || ng "dvs2: $(cat .review-reports/dvs2/status.txt)"
+G reset -q --hard HEAD~2   # 以降のケースのために、秘密情報のファイルを足したコミットを枝から外す
 # レビューする木の .gitattributes に filter= があれば（LFS・git-crypt など）、コピーにはポインタや暗号文しか無いので切り替える
 G checkout -q -b dvflt origin/main
 mkdir -p "日本"; printf '*.bin filter=lfs diff=lfs\n' > "日本/.gitattributes"; echo 'a' > "日本/f.bin"; G add -A; G commit -qm flt
@@ -1435,6 +1442,8 @@ rtop="$(pwd -P)"; rout="$(cd .review-reports/dvfake && pwd -P)"
 # 一時領域と元の git のディレクトリの読み取りも断る
 rtmp="$(cd "${TMPDIR:-/tmp}" && pwd -P)"; rgd="$(cd "$(G rev-parse --git-common-dir)" && pwd -P)"
 [ -n "$sb_rev" ] && grep -q '(allow file-read\* (require-all (literal "[^"]*credentials.toml") (signing-identifier "devin")))' "$sb_rev" && grep -q '(allow network-outbound (require-all (remote tcp "localhost:[0-9]*") (signing-identifier "devin")))' "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtmp\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rgd\")" "$sb_rev" && ok "認証のファイルとプロキシへの通信は署名の ID が devin のプロセスだけに許し、一時領域と元の git のディレクトリの読み取りを断る" || ng "署名の ID と読み取り: $(grep -E 'signing|deny file-read' "$sb_rev" 2>/dev/null | cut -c1-400)"
+# 作業コピーへの書き込みはプロファイルで断る（chmod の読み取り専用は同じユーザーなら戻せる）
+[ -n "$sb_rev" ] && grep -q '^(deny file-write\* .*ai-review-copy\.' "$sb_rev" && ok "Devin のプロファイルは、作業コピーへの書き込みを断る" || ng "作業コピーの書き込み: $(grep 'file-write' "$sb_rev" 2>/dev/null | cut -c1-300)"
 # レビューの Devin の通信は手元のプロキシ（egress-proxy.py）だけにする（任意のホストの 443 番・DNS を許さない）
 pxp="$(sed -n 's/^proxy=http:\/\/127\.0\.0\.1:\([0-9][0-9]*\)|http:\/\/127\.0\.0\.1:[0-9][0-9]*$/\1/p' "$T/fake-proxy.log" 2>/dev/null)"
 [ -n "$pxp" ] && [ -n "$sb_rev" ] && grep -qF "(allow network-outbound (require-all (remote tcp \"localhost:$pxp\") (signing-identifier \"devin\")))" "$sb_rev" && ! grep -qF '*:443' "$sb_rev" && ! grep -qF 'mDNSResponder' "$sb_rev" && ok "レビューの Devin は HTTPS_PROXY で手元のプロキシを通し、プロファイルはそのポートへの通信だけを許す" || ng "プロキシ: $(cat "$T/fake-proxy.log" 2>/dev/null) $(grep network "$sb_rev" 2>/dev/null)"

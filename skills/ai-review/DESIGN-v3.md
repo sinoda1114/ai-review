@@ -303,6 +303,13 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
   - 認証のファイルの読み取りとプロキシへの通信は、署名の ID（`codesign -dv` の `Identifier`。devin 3000.16.16 は `devin`）が devin 本体と同じプロセスだけに許す（`(require-all (literal …) (signing-identifier "devin"))`。1 つの規則に並べた条件は「どれか」になるので、`require-all` を使う。`/bin/cat` で、ID が合えば読め、合わなければ `Operation not permitted` になることを確かめた）。許したシェル・python からは、認証のファイルを読めず、プロキシにもつなげない。署名の ID を読めなければ Codex に切り替える。プロセスの起動は許したものだけなので、別のプログラムに同じ ID を付けて動かすことはできない。限界: 許した devin 本体をシェルから起動し直すことは止めていない（同じプロファイルの中で動く）。
   - プロキシの許可は、実測したホスト名の完全一致（`api.devin.ai`・`server.codeium.com`・`unleash.codeium.com`）にした。
   - codex-guard の単体テストは、tomllib のある python（3.11 以上）で動かし、無ければそのケースだけ飛ばす。
+- **26 周目（2026-12-09）の追加**:
+  - 認証のファイルは、ほかの読み取りの規則の後で、まず明示して断ってから署名の ID で許す（拒否の範囲の外に置いた認証のファイルが `(allow default)` で読めないように。SBPL は最後に当たった規則が効く）。
+  - 作業コピーへの書き込みは、プロファイルの `(deny file-write* (subpath <作業コピー>))` で断る（`chmod` の読み取り専用は同じユーザーなら戻せ、レビュー中だけ変えて戻すと前後の比較でも見つからない）。
+  - プロキシの記録のファイルは、起動時にリンクを辿らずに 1 度だけ開き、その記述子に書き続ける。
+  - 明示の重大度の High はフェンスの中でも数え、打ち消しや範囲の言い方（`no high-severity issues`・`focused on the high-risk areas`）は数えない。
+  - 秘密情報の判定（branch）は、枝の途中のコミットで足して消したファイルの名前（`git log --name-only <merge-base>..<HEAD>`）にも秘密情報のルールを当てる（Devin のコピーと隔離 worktree は履歴ごと渡すので、`git log -p` で読める）。
+  - テストは、ダミー実行で devin 本体の署名（codesign）に依存しない（共通の準備で偽の codesign を置く）。
 - **読み取りを断る範囲（2026-12-09、24 周目の指摘）**: 本物の HOME に加え、元の作業ツリー（`repo_top`）・出力先（`--out`）・自前観点の隔離 worktree の読み取りも断る（リポジトリが HOME の外にあっても、ignore 済みの `.env`・未コミットの変更・並列に書かれている他のレビュアーの出力を読ませない）。本物の devin 3000.16.16 で、HOME の外のリポジトリで通常の経路が通り、同じプロファイルで作業ツリーのファイルは `Operation not permitted`、`/etc/hosts` は読めることを確かめた。
 - Critical・Blocker・P0・P1 の集計の行（`Critical: 1 finding`・`| P1 | 2 |`）は、フェンスの内外を問わず、件数が 1 以上なら High として数える（以前はフェンスの外だけだった）。タグの形でない High（`**Severity**: High`・`Risk: High.`・`high severity`）も、フェンスの外にあれば High として BLOCK にする（`Risk: Medium` のような High でない段は、これまでどおり読めない形の行として扱う）。2026-12-08 の 23 周目の指摘。
 - フェンスの内外は 1 つの規則（開いた種類の印でだけ閉じる。閉じていなければ全体を外とみなす）で分ける。フェンスの外に段の行か「No problems found.」があるとき、フェンスの中の位置付きの行にも、明示の段と見出しの段（`### Critical` など）を当てる（外が「No problems found.」でも、中に位置付きの High があれば矛盾として重い側に倒す）。

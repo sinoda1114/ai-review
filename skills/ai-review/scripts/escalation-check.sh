@@ -91,6 +91,10 @@ if [ "$mode" = "branch" ]; then
   merge_base="$(git merge-base "$base" "$head" 2>/dev/null || true)"
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
   files="$(names_z diff --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
+  # 秘密情報のルールは、枝の途中のコミットで足して消したファイルの名前にも当てる（Devin のコピーと隔離 worktree は
+  # 履歴ごと渡すので、最終の差分に無くても git log -p で読める。2026-12-09 の 26 周目の指摘）
+  hist="$(names_z log --name-only --format= "$merge_base..$head")" || git_fail "git log --name-only"
+  secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
   d_all="$(git diff "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
   added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
   # 規模判定は Git の追加行数（空行を含む）。本文行を数えると空行の大量追加が漏れる
@@ -194,7 +198,7 @@ read_rules() {
       secret)
         # 共通ルールとプロジェクトのルールの一致は分けて持つ。secret_exempt は共通ルールの一致にだけ効かせ、
         # プロジェクトが secret で明示したもの（外部へ送らない指定）は除外で消さない
-        hit="$(printf '%s\n' "$files" | grep -iE -- "$pat" || true)"
+        hit="$(printf '%s\n' "${secret_candidates:-$files}" | grep -iE -- "$pat" || true)"
         if [ -n "$hit" ]; then
           if [ "$f" = "$rules" ]; then
             secret_paths="$secret_paths

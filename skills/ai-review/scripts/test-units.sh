@@ -1035,7 +1035,7 @@ t = open(sys.argv[1]).read()
 c = os.path.realpath(sys.argv[2])
 assert '(allow network-outbound (require-all (remote tcp "localhost:4321") (signing-identifier "devin")))' in t, t
 assert '(allow file-read* (require-all (literal %s) (signing-identifier "devin")))' % json.dumps(c) in t, t
-assert "(literal %s)" % json.dumps(c) not in t.replace('(require-all (literal %s)' % json.dumps(c), ""), t
+assert not any(l.startswith("(allow file-read* ") and "(literal %s)" % json.dumps(c) in l and "require-all" not in l for l in t.splitlines()), t
 PY
 python3 -I "$GP" devin-sandbox --dst "$T/sbx/sg2.sb" --exe "$T/sbx/link" --signed-id 'a"b' >/dev/null 2>&1 && ng "devin-sandbox: 書けない文字の署名の ID を通した" || ok "devin-sandbox: 書けない文字の署名の ID なら作らない"
 if command -v sandbox-exec >/dev/null 2>&1; then
@@ -1247,6 +1247,77 @@ PY
 )"
 [ "$out" = "ok" ] && ok "gate: 明示の重大度の High は、ほかの段の行や No problems found. と混ざっても BLOCK" || ng "gate（25 回目）: $out"
 if [ -n "$TOMLPY" ]; then
+# gate（26 回目）: フェンスの中の明示の High も数える。打ち消しの文（no high-severity issues）は数えない
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] a.py:1 typo\n```\nRisk: High. The migration can delete records.\n```\n")
+assert v == "block", ("fenced-explicit", v, lv)
+for t in ("No problems found.\nI found no high-severity issues.\n",
+          "No problems found.\nI focused on the high-risk areas and found nothing.\n",
+          "No problems found.\nThere are not any high-severity problems.\n",
+          "No problems found.\nWithout high-risk changes.\n"):
+    v, lv = gate.devin_verdict(t)
+    assert v == "pass", ("negation", t, v, lv)
+v, lv = gate.devin_verdict("No problems found.\nThere is a high-severity injection in app.py.\n")
+assert v == "block", ("positive", v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の明示の High を数え、打ち消しの文や「重点を置いた」文は数えない" || ng "gate（26 回目）: $out"
+# gate devin-sandbox（26 回目）: 署名つきの認証のファイルは、まず明示して断ってから devin 本体にだけ許す。--deny-write で書き込みを断る
+rm -f "$T/sbx/sg5.sb"; mkdir -p "$T/sbx/ws5"
+python3 -I "$GP" devin-sandbox --dst "$T/sbx/sg5.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" --deny-write "$T/sbx/ws5" --signed-id devin --signed-read-file "$T/sbx/cred.toml" 2>/dev/null
+python3 -I - "$T/sbx/sg5.sb" "$T/sbx/cred.toml" "$T/sbx/ws5" <<'PY' && ok "devin-sandbox: 認証のファイルは断ってから署名の ID で許し、--deny-write の場所への書き込みを断る" || ng "devin-sandbox（26 回目）: $(cat "$T/sbx/sg5.sb" 2>/dev/null)"
+import json, os, sys
+t = open(sys.argv[1]).read()
+c = json.dumps(os.path.realpath(sys.argv[2])); w = json.dumps(os.path.realpath(sys.argv[3]))
+lines = t.splitlines()
+dl = [i for i, l in enumerate(lines) if l.startswith("(deny file-read* ") and "(literal %s)" % c in l]
+al = [i for i, l in enumerate(lines) if l == '(allow file-read* (require-all (literal %s) (signing-identifier "devin")))' % c]
+assert dl and al and dl[-1] < al[0], t
+wl = [i for i, l in enumerate(lines) if l.startswith("(deny file-write* ") and "(subpath %s)" % w in l]
+aw = [i for i, l in enumerate(lines) if l.startswith("(allow file-write* ")]
+assert wl and aw and aw[0] < wl[0], t
+PY
+if command -v sandbox-exec >/dev/null 2>&1; then
+  # 実測: HOME の外（拒否の範囲の外）の認証のファイルでも、署名の ID が違うプロセスは読めない。--deny-write の場所には書けない
+  rm -f "$T/sbx/sg6.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/sg6.sb" --exe /bin/cat --exe /bin/sh --write-dir "$T/sbx" --deny-write "$T/sbx/ws5" --signed-id devin --signed-read-file "$T/sbx/cred.toml" 2>/dev/null
+  e="$(sandbox-exec -f "$T/sbx/sg6.sb" /bin/cat "$T/sbx/cred.toml" 2>&1)"
+  case "$e" in *"Operation not permitted"*) ok "sandbox-exec: 拒否の範囲の外の認証のファイルも、署名の ID が違えば読めない" ;; *) ng "sandbox-exec の署名の ID（範囲の外）: $e" ;; esac
+  e="$(sandbox-exec -f "$T/sbx/sg6.sb" /bin/sh -c "echo x > '$T/sbx/ws5/f'" 2>&1)"
+  case "$e" in *"Operation not permitted"*) ok "sandbox-exec: --deny-write の場所には書けない" ;; *) ng "sandbox-exec の --deny-write: $e" ;; esac
+else
+  echo "  SKIP sandbox-exec が無いので、26 回目の実測を飛ばす"
+fi
+# egress-proxy（26 回目）: 記録のファイルは起動時に開いたものに書き続け、後からリンクに替えられても辿らない
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import os, socket, subprocess, sys, tempfile, time
+here = sys.argv[1]
+d = tempfile.mkdtemp(); pf = os.path.join(d, "port"); lg = os.path.join(d, "log"); victim = os.path.join(d, "victim")
+open(victim, "w").write("keep\n")
+p = subprocess.Popen([sys.executable, "-I", os.path.join(here, "egress-proxy.py"), "--port-file", pf, "--allow", "api.devin.ai", "--log", lg])
+try:
+    for _ in range(50):
+        if os.path.exists(pf):
+            break
+        time.sleep(0.1)
+    port = int(open(pf).read())
+    os.unlink(lg); os.symlink(victim, lg)
+    s = socket.create_connection(("127.0.0.1", port), timeout=5); s.sendall(b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n"); s.recv(100); s.close()
+    time.sleep(0.3)
+    assert open(victim).read() == "keep\n", open(victim).read()
+finally:
+    p.kill()
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "egress-proxy: 記録のファイルを後からリンクに替えられても、リンクの先に書かない" || ng "egress-proxy の記録: $out"
+# escalation-check（26 回目）: 枝の途中で足して消した秘密情報のファイルも secret_paths に入れる（Devin のコピーは履歴ごと渡す）
+r26="$T/r26"; mkdir -p "$r26" && ( cd "$r26" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+o26="$(cd "$r26" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o26" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check: 枝の途中で足して消した秘密情報のファイルも secret_paths に入れる" || ng "escalation-check（26 回目）: $o26"
 # gate codex-guard: forced_login_method は --ignore-user-config で落ちるので止める
 printf 'forced_login_method = "chatgpt"\n' > "$T/cgf.toml"
 "$TOMLPY" -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: forced_login_method を通した" || ok "codex-guard: forced_login_method があれば止める"

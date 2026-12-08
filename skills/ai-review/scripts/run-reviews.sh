@@ -1497,7 +1497,7 @@ seal_devin() {
     devin_fallback_line "$name" "通信を絞る手元のプロキシを起動できない"; eval "dvst_$v=fallback"; return 0
   fi
   eval "dvpx_$v=\$pxp"
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --deny-write "$ws" --exe "$d/dvbin/devin" --exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi

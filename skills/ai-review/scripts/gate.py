@@ -370,6 +370,17 @@ _DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
 _DEVIN_EXPLICIT_HIGH = re.compile(
     r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
     r"|\b(?:high|critical)[\s-]+(?:severity|risk|priority)\b", re.I)
+# 打ち消し・範囲の言い方（no high-severity issues・focused on the high-risk areas）。直前の数語にあれば明示の High にしない
+_DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|any|zero|nothing|never|focus(?:ed|ing)?\s+on|on\s+the)\b[\w\s,-]{0,24}$", re.I)
+
+
+def _devin_explicit_high(l):
+    """段の行でない行に、打ち消されていない明示の重大度の High があるか"""
+    for m in _DEVIN_EXPLICIT_HIGH.finditer(l):
+        if m.group(0)[:1].lower() in "hc" and _DEVIN_NEGATION.search(l[:m.start()]):
+            continue
+        return True
+    return False
 
 
 def _devin_high_word(l):
@@ -621,7 +632,8 @@ def devin_levels(text):
         if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in outside):
             loose = loose_high = True
     # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
-    if any(not devin_line_info(l[:_DEVIN_MAX_LINE])[0] and _DEVIN_EXPLICIT_HIGH.search(l[:_DEVIN_MAX_LINE]) for l in outside):
+    # フェンスの中の行も同じに扱う（26 周目の指摘。フェンスの外の [Low] とフェンスの中の Risk: High. の混在）
+    if any(not devin_line_info(l[:_DEVIN_MAX_LINE])[0] and _devin_explicit_high(l[:_DEVIN_MAX_LINE]) for l in outside + fenced):
         loose = loose_high = True
     c["none"] = none
     c["loose"] = loose
@@ -929,7 +941,8 @@ def cmd_devin_sandbox(a):
     if a.signed_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", a.signed_id):
         sys.stderr.write("devin-sandbox: 署名の ID に書けない文字がある\n")
         sys.exit(2)
-    for p in names + deny_read + allow_read + allow_file + signed_file + list(a.write_dir) + _sbx_paths(a.write_dir):
+    for p in names + deny_read + allow_read + allow_file + signed_file + list(a.write_dir) + _sbx_paths(a.write_dir) + \
+            _sbx_paths(a.deny_write):
         if not _sbx_ok(p):
             sys.stderr.write("devin-sandbox: プロファイルに書けない文字を含むパス\n")
             sys.exit(2)
@@ -955,6 +968,9 @@ def cmd_devin_sandbox(a):
             sub = " ".join("(subpath %s)" % json.dumps(x) for x in dirs)
             f.write('(deny file-write*)\n(allow file-write* %s (literal "/dev/null") (literal "/dev/tty") '
                     '(regex #"^/dev/fd/") (literal "/dev/dtracehelper"))\n' % sub)
+            if a.deny_write:
+                # 書き込みを許したフォルダの中でも、作業コピーなどは断る（chmod の読み取り専用は同じユーザーなら戻せる）
+                f.write("(deny file-write* %s)\n" % " ".join("(subpath %s)" % json.dumps(x) for x in _sbx_paths(a.deny_write)))
             if a.proxy_port:
                 # 手元のプロキシ（egress-proxy.py。許したホストの 443 番だけに中継する）のポートだけ。名前はプロキシが引くので
                 # DNS も許さない（シェルの組み込みの /dev/tcp で、ほかのホストへ直接つながせない）
@@ -976,8 +992,6 @@ def cmd_devin_sandbox(a):
                 f.write("(allow file-read* %s)\n" % " ".join(allow))
             # 認証のファイルは、署名の ID が合うプロセス（devin 本体）だけに読ませる（require-all で、パスと ID の両方を条件にする。
             # 1 つの規則に並べた条件は「どれか」になるので使わない）
-            for x in signed_file:
-                f.write("(allow file-read* (require-all (literal %s) (signing-identifier %s)))\n" % (json.dumps(x), json.dumps(a.signed_id)))
             # 許した場所の祖先のディレクトリは、属性（stat）だけ読めるようにする（git が alternates のパスを正規化するときなどに
             # 祖先をたどる。中身の一覧や読み取り（file-read-data）は許さない）
             anc = []
@@ -989,6 +1003,13 @@ def cmd_devin_sandbox(a):
                         anc.append(cur)
             if anc:
                 f.write("(allow file-read-metadata %s)\n" % " ".join("(literal %s)" % json.dumps(x) for x in anc))
+        if signed_file:
+            # 認証のファイルは、ほかの読み取りの規則の後で（SBPL は最後に当たった規則が効く）、まず明示して断ってから（拒否の範囲の外にあっても (allow default) で読めないように）、
+            # 署名の ID が合うプロセス（devin 本体）だけに許す。require-all で、パスと ID の両方を条件にする
+            # （1 つの規則に並べた条件は「どれか」になるので使わない）
+            f.write("(deny file-read* %s)\n" % " ".join("(literal %s)" % json.dumps(x) for x in signed_file))
+            for x in signed_file:
+                f.write("(allow file-read* (require-all (literal %s) (signing-identifier %s)))\n" % (json.dumps(x), json.dumps(a.signed_id)))
 
 
 def cmd_devin_tmp_check(a):
@@ -2248,6 +2269,7 @@ def main():
     psb.add_argument("--allow-read-file", action="append", default=[])
     psb.add_argument("--proxy-port", type=int, default=None)
     psb.add_argument("--signed-id", default="")
+    psb.add_argument("--deny-write", action="append", default=[])
     psb.add_argument("--signed-read-file", action="append", default=[])
     psb.set_defaults(fn=cmd_devin_sandbox)
     pcg = sp.add_parser("codex-guard")

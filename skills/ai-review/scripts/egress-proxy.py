@@ -52,16 +52,19 @@ def parse_connect(head):
 class Proxy:
     def __init__(self, allow, log):
         self.allow = [a.lower().strip(".") for a in allow if a.strip(".")]
-        self.log = log
         self.lock = threading.Lock()
+        # 記録のファイルは起動時に 1 度だけ開き、その記述子に書き続ける（Devin の書けるフォルダにあるので、後から
+        # リンクに替えられても辿らない。開くときもリンクを辿らない）
+        self.fd = None
+        if log:
+            self.fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
     def note(self, msg):
-        if not self.log:
+        if self.fd is None:
             return
         with self.lock:
             try:
-                with open(self.log, "a", encoding="utf-8") as f:
-                    f.write(msg + "\n")
+                os.write(self.fd, (msg + "\n").encode("utf-8"))
             except OSError:
                 pass
 

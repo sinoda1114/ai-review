@@ -36,6 +36,9 @@ mkdir -m 700 "$T/tmp" && export TMPDIR="$T/tmp" || { echo "一時領域を作れ
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
 # Codex の本物の CODEX_HOME（config.toml の提供元の判定）にも触れない
 export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
+# ダミー実行は devin 本体の署名（codesign）に依存させない（Linux には codesign が無く、devin の無い macOS ではダミーの
+# devin に署名が無い）。署名の ID を devin と答える偽物を置く（読めないときの切り替えは、別のケースで確かめる）
+mkdir -p "$T/fcs" && printf '#!/bin/sh\necho "Identifier=devin" >&2\n' > "$T/fcs/codesign" && chmod +x "$T/fcs/codesign" && export PATH="$T/fcs:$PATH"
 # sandbox-exec の無い環境（Linux など）では、Devin の起動を前提にするダミー実行のために、包まずに起動する偽物を置く
 # （sandbox-exec が無いときに Codex に切り替えることは、PATH を指定した別のケースで確かめる）
 if ! command -v sandbox-exec >/dev/null 2>&1; then
