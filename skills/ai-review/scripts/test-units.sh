@@ -829,5 +829,15 @@ print("ok" if not bad else bad)
 PY2
 )"
 [ "$out" = "ok" ] && ok "gate: フェンスの中の位置付きの Critical・P1 も BLOCK にする" || ng "gate（15 回目・フェンスの中の High 相当）: $out"
+# 門番の git: 作業コピーの外のパス（暗黙の no-index・-O・--ignore-revs-file など）を拒む
+echo out > "$T/outside15.txt"; ln -sf "$T/outside15.txt" "$T/gwr/lnk15"
+for a in "diff $T/outside15.txt a" "diff /dev/null $T/outside15.txt" "diff lnk15 a" "log -O$T/outside15.txt -1" "log -O $T/outside15.txt -1" "show --orderfile=$T/outside15.txt" "blame --ignore-revs-file=$T/outside15.txt a" "blame --ignore-revs-file $T/outside15.txt a" "blame -S $T/outside15.txt a"; do
+  e15="$( cd "$T/gwr" && "$gw2" $a 2>&1 >/dev/null )"; rc15=$?
+  [ $rc15 -ne 0 ] && printf '%s' "$e15" | grep -q 'outside the review copy' && ok "門番の git は作業コピーの外を読む「${a}」を拒む" || ng "門番の git が作業コピーの外を読む「${a}」を拒まない: rc=$rc15 $e15"
+done
+rm -f "$T/gwr/lnk15"
+for a in "diff HEAD -- ." "log -1 --oneline -- ." "diff --cached" "blame -L1,1 a"; do
+  ( cd "$T/gwr" && "$gw2" $a >/dev/null 2>&1 ) && ok "門番の git は作業コピーの中の「${a}」を通す" || ng "門番の git が「${a}」を通さない"
+done
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -653,6 +653,10 @@ for a in "$@"; do
     case "$a" in cat-file|-p|-t|-s|-e) ;; -*) echo "ai-review: git cat-file $a is not allowed in this review" >&2; exit 2 ;; esac
   fi
 done
+# 作業コピーの外のパスを拒む（git diff <パス> <パス> は、片方が木の外なら --no-index なしでも木の外のファイルを読む。
+# -O・--orderfile・--ignore-revs-file・blame -S などの値のファイルも）。引数・=の後ろ・短いオプションに続く値のうち、
+# 実在する項目をリンクを解決した実パスにして、作業コピーの外なら止める
+%(pathcheck)s
 # 外部の diff と textconv は使わない（git の組み込みの差分にする。diff.external を空の値にすると、空のコマンドを
 # 動かそうとして diff が失敗する）
 shift
@@ -673,6 +677,24 @@ def _sh_quote(x):
     return "'" + x.replace("'", "'\\''") + "'"
 
 
+# 門番の git の、作業コピーの外のパスの検査（python -I -c で動かす。argv: <作業コピー> <サブコマンド> <引数…>）
+_GITWRAP_PATHCHECK = r"""import os, sys
+top = os.path.realpath(sys.argv[1])
+for a in sys.argv[3:]:
+    cands = [a]
+    if a.startswith("--") and "=" in a:
+        cands.append(a.split("=", 1)[1])
+    elif a.startswith("-") and not a.startswith("--") and len(a) > 2:
+        cands.append(a[2:])
+    for c in cands:
+        if c and os.path.lexists(c):
+            r = os.path.realpath(c)
+            if r != top and not r.startswith(top.rstrip(os.sep) + os.sep):
+                sys.stderr.write("ai-review: path %s is outside the review copy\n" % c)
+                sys.exit(2)
+"""
+
+
 def cmd_devin_gitwrap(a):
     """門番の git を書く（読み取り専用にする）"""
     os.makedirs(os.path.dirname(a.dst) or ".", exist_ok=True)
@@ -688,8 +710,13 @@ def cmd_devin_gitwrap(a):
         gitenv += "GIT_DIR=%s " % _sh_quote(a.git_dir)
     if a.work_tree:
         gitenv += "GIT_WORK_TREE=%s " % _sh_quote(a.work_tree)
+    pathcheck = ""
+    if a.work_tree:
+        pathcheck = "%s -I -c %s %s \"$@\" || exit 2" % (_sh_quote(sys.executable), _sh_quote(_GITWRAP_PATHCHECK),
+                                                       _sh_quote(a.work_tree))
     body = _GITWRAP % {"subs": "|".join(DEVIN_GIT_SUBCOMMANDS),
                        "bad": "|".join(pats),
+                       "pathcheck": pathcheck,
                        "gitenv": gitenv,
                        "git": _sh_quote(a.git)}
     with open(a.dst, "w", encoding="utf-8") as f:
