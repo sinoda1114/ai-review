@@ -792,16 +792,35 @@ codex_guard() {
     # tomllib のある python（3.11 以上。推奨）が無ければ、行の形で控えめに確かめる。送り先を変えうる鍵（OpenAI 以外の
     # model_provider・openai_base_url・chatgpt_base_url・forced_chatgpt_workspace_id・profile）が行のどこかに
     # 鍵として現れたら止め、無ければ通す（model_provider は、行全体が model_provider = "openai" のときだけ通す）
-    local f; local -a fs=()
+    local f rc store="" o; local -a fs=()
     [ -e "$codex_real_cfg" ] && fs+=("$codex_real_cfg")
     for f in ${args[@]+"${args[@]}"}; do [ "$f" = --project ] || fs+=("$f"); done
     for f in "${fs[@]}"; do
-      [ -r "$f" ] || { echo "Codex の設定（${f}）を読めない（tomllib のある python 3.11 以上も無い）"; return 1; }
-      if grep -vE '^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"openai"[[:space:]]*$' "$f" \
-         | grep -qE '(^|[^A-Za-z0-9_])"?(model_provider|openai_base_url|chatgpt_base_url|forced_chatgpt_workspace_id|profile)"?[[:space:]]*='; then
-        echo "Codex の設定（${f}）に送り先を変えうる鍵の行がある（tomllib のある python 3.11 以上が無いので、行の形で控えめに確かめた）"; return 1
-      fi
+      [ -f "$f" ] && [ -r "$f" ] || { echo "Codex の設定（${f}）を読めない（tomllib のある python 3.11 以上も無い）"; return 1; }
+      # awk 1 つで最後まで読む（grep -q のパイプは、一致した時点で上流が SIGPIPE で終わり、pipefail の下で「一致なし」になる）。
+      # 終了コード: 0 は一致なし、10 は鍵の行がある、11 は保存方式が知らない値、それ以外は検査の失敗（どれも 0 以外は止める）。
+      # 鍵は引用符（" と '）で囲んだ形も見る。保存方式（cli_auth_credentials_store）は利用者の設定の最上位（最初の表の前）の
+      # 行だけから取り、標準出力に出す
+      o="$(CG_RE='(^|[^A-Za-z0-9_])["'"'"']?(model_provider|openai_base_url|chatgpt_base_url|forced_chatgpt_workspace_id|profile)["'"'"']?[[:space:]]*=' \
+           CG_OK='^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"openai"[[:space:]]*$' \
+           CG_ST='^[[:space:]]*cli_auth_credentials_store[[:space:]]*=' CG_USER="$([ "$f" = "$codex_real_cfg" ] && echo 1)" \
+           awk 'BEGIN { bad = 0; top = 1; st = "" }
+                /^[[:space:]]*\[/ { top = 0 }
+                $0 ~ ENVIRON["CG_OK"] { next }
+                $0 ~ ENVIRON["CG_RE"] { bad = 1 }
+                ENVIRON["CG_USER"] == "1" && top && $0 ~ ENVIRON["CG_ST"] {
+                  v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*(#.*)?$/, "", v)
+                  if (v == "\"file\"" || v == "\"keyring\"" || v == "\"auto\"" || v == "\"ephemeral\"") { gsub(/"/, "", v); st = v } else { st = "?" }
+                }
+                END { if (bad) exit 10; if (st == "?") exit 11; if (st != "") print st; exit 0 }' "$f")"; rc=$?
+      case "$rc" in
+        0) [ -n "$o" ] && store="$o" ;;
+        10) echo "Codex の設定（${f}）に送り先を変えうる鍵の行がある（tomllib のある python 3.11 以上が無いので、行の形で控えめに確かめた）"; return 1 ;;
+        11) echo "Codex の設定（${f}）の cli_auth_credentials_store が読めない値（tomllib のある python 3.11 以上が無いので、行の形で確かめた）"; return 1 ;;
+        *) echo "Codex の設定（${f}）を確かめられない（行の検査が失敗した。tomllib のある python 3.11 以上も無い）"; return 1 ;;
+      esac
     done
+    [ -n "$store" ] && echo "$store"
     return 0
   fi
   "$gp" -I "$gate_py" codex-guard --config "$codex_real_cfg" ${args[@]+"${args[@]}"} 2>/dev/null
@@ -817,20 +836,26 @@ start_codex() {
   # 検査するのは Codex が動く木の直下（サブディレクトリから起動しても、直下の設定が読まれうる）
   # 起動位置から木の直下までの各階層を見る（途中の階層の .codex/ も読まれうる）
   if tree_cfg_dir .codex >/dev/null; then echo "UNAVAILABLE $name (codex disabled: レビュー対象に .codex/ がある)" >> "$status"; return; fi
-  local why
+  local why auth=()
   if ! why="$(codex_guard)"; then
     echo "UNAVAILABLE $name (codex disabled: ${why:-Codex の設定の送り先を確かめられない})" >> "$status"; return
   fi
+  # 通したときの出力は、利用者の設定の認証の保存方式（--ignore-user-config では無視されるので -c で引き継ぐ）
+  case "$why" in
+    '') ;;
+    file|keyring|auto|ephemeral) auth=(-c "cli_auth_credentials_store=\"$why\"") ;;
+    *) echo "UNAVAILABLE $name (codex disabled: 認証の保存方式を読めない)" >> "$status"; return ;;
+  esac
   if [ "$mode" = "local" ]; then
     run_bg "$name" "$codex_bin" exec review --ignore-user-config --uncommitted --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
-        -o "$out/$name.last"
+        ${auth[@]+"${auth[@]}"} -o "$out/$name.last"
   else
     [ -n "$base" ] || { echo "base ref not found for codex --base" >> "$status"; }
     # 比較元は、秘密情報の判定に使ったのと同じ SHA を渡す（名前を渡すと、その間の fetch で範囲がずれる）
     run_bg "$name" "$codex_bin" exec review --ignore-user-config --base "${base_sha:-$base}" --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
-        -o "$out/$name.last"
+        ${auth[@]+"${auth[@]}"} -o "$out/$name.last"
   fi
 }
 
@@ -913,6 +938,14 @@ except Exception as e:
   reap_devin_pg "$ap"
   return $rc
 }
+# devin auth status がトークンを更新しても、更新の前の値を伏せられるよう、認証のファイルの写しを取る（準備の記録の
+# フォルダに 0600 で置き、後片づけで消す）。一時領域の祖先の検査（devin_tmp_shared）と設定の検査が通った後に呼ぶ
+# （共有の一時領域に、本物の認証の写しを置かない）。本物が無ければ何もしない。<変数名> <準備の記録のフォルダ>
+devin_snapshot_creds() {
+  [ -n "$2" ] && [ -f "$devin_data_real/devin/credentials.toml" ] || return 0
+  ( umask 077; cp "$devin_data_real/devin/credentials.toml" "$2/creds-before.toml" ) 2>/dev/null || return 1
+  eval "dvcb_$1=\$2/creds-before.toml"
+}
 # ログインしているかを確かめる。<一時フォルダ> <記録>
 devin_logged_in() {
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
@@ -963,6 +996,10 @@ devin_make_copy() {
   "${devin_git[@]}" -C "$ws" for-each-ref --format='%(refname)' 2>>"$log" | while IFS= read -r f; do
     "${devin_git[@]}" -C "$ws" update-ref -d "$f" >/dev/null 2>>"$log"
   done
+  # 消せたかを確かめる（パイプの中の失敗は見えない。一覧を取れない・残っていればコピーを作れないとして切り替える）
+  local left
+  left="$("${devin_git[@]}" -C "$ws" for-each-ref --format='%(refname)' 2>>"$log")" || return 1
+  [ -z "$left" ] || { echo "コピーに ref が残った: $(printf '%s' "$left" | head -3 | tr '\n' ' ')" >> "$log"; return 1; }
   # 比較元の参照（origin/main など）を、元のリポジトリで解決した完全な SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動く）
   if [ "$mode" != "local" ] && [ -n "$base" ]; then
     full="$("${devin_git[@]}" -C "$repo_top" rev-parse --symbolic-full-name "$base" 2>>"$log")"
@@ -1275,11 +1312,6 @@ prep_devin() {
       # 一時フォルダは認証の確認より前に登録する（準備に失敗したときの記録も、ここの認証のファイルが更新後の普通のファイルに
       # 置き換わっていれば、その値で伏せる。devin_secret_args0 が読む）
       eval "dvd_$v=\$d"
-      # devin auth status がトークンを更新しても、更新の前の値を伏せられるよう、認証のファイルの写しを先に取る
-      # （Devin の一時フォルダの外の、準備の記録のフォルダに 0600 で置き、後片づけで消す）
-      if [ -n "$ld" ] && [ -f "$devin_data_real/devin/credentials.toml" ] && ( umask 077; cp "$devin_data_real/devin/credentials.toml" "$ld/creds-before.toml" ) 2>/dev/null; then
-        eval "dvcb_$v=\$ld/creds-before.toml"
-      fi
       mkdir -p "$d/home" "$d/cfg/devin" "$d/tmp" "$d/dvbin"
       ln -s "$devin_bin" "$d/dvbin/devin" 2>>"$log"
       if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" --write-dir "$d" 2>>"$log"; then
@@ -1298,6 +1330,8 @@ prep_devin() {
         why="$c"   # devin auth status を動かす場所（一時フォルダの HOME）の上にも、プロジェクトの設定を置かせない
       elif git -C "$d" rev-parse --show-toplevel >/dev/null 2>&1; then
         why="Devin の一時フォルダが git の作業ツリーの中にある（$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)）"
+      elif ! devin_snapshot_creds "$v" "$ld"; then
+        why="本物の認証のファイルの写しを取れない"
       elif ! devin_logged_in "$d" "$log"; then
         why="Devin にログインしていない（devin auth login）"
       elif ! devin_no_plugins "$d" "$log"; then

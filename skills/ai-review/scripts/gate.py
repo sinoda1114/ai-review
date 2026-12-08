@@ -542,9 +542,16 @@ def devin_levels(text):
     if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] or _DEVIN_NONE.match(l) for l in outside):
         fhead = None
         for l in fenced:
-            sev, _, tail = devin_line_info(l)
+            sev, summary, tail = devin_line_info(l)
             if _DEVIN_ANY_HEADING.match(l):
                 fhead = _devin_heading_sev(l)
+            if summary:
+                # 集計の行（High: 1 finding）。外と同じく、件数が 1 以上なら読めない形の指摘として数える
+                m = re.search(r"\d+", tail)
+                if m and int(m.group()) > 0:
+                    loose = True
+                    loose_high = loose_high or bool(re.search(r"high", l, re.I))
+                continue
             if sev and devin_loc(l, tail)[1] is not None:
                 loose = True
                 loose_high = loose_high or sev == "High"
@@ -793,8 +800,10 @@ def devin_tmp_unsafe(path):
 # --project（Codex の動く場所から / までのプロジェクトの .codex/config.toml）も同じ基準で見る。--ignore-user-config では
 # 読まれない（信頼の記録が利用者の設定にあるので、どのプロジェクトも信頼されていない扱いになる。codex 0.171.0 で実測）が、
 # 送り先を選んだつもりのリポジトリなので断る。
-# 止めるときは理由を 1 行出して終了コード 1。設定のファイルが 1 つも無ければ通す（既定の OpenAI）
+# 止めるときは理由を 1 行出して終了コード 1。設定のファイルが 1 つも無ければ通す（既定の OpenAI）。
+# 通すときは、利用者の設定の最上位の cli_auth_credentials_store（file・keyring・auto・ephemeral）があれば 1 行で出す
 CODEX_SEND_KEYS = ("openai_base_url", "chatgpt_base_url", "forced_chatgpt_workspace_id")
+CODEX_STORES = ("file", "keyring", "auto", "ephemeral")
 
 
 def cmd_codex_guard(a):
@@ -807,6 +816,7 @@ def cmd_codex_guard(a):
     except ImportError:
         print("Codex の設定の送り先を確かめられない（python に tomllib が無い。3.11 以上が要る）")
         sys.exit(1)
+    store = ""
     for where, path in files:
         try:
             with open(path, "rb") as f:
@@ -829,6 +839,17 @@ def cmd_codex_guard(a):
         if bad:
             print("%s で %s を指定している（--ignore-user-config では引き継げず、既定の OpenAI に送られる）" % (where, "・".join(bad)))
             sys.exit(1)
+        # 認証の保存方式（cli_auth_credentials_store）は、利用者の設定の最上位から取る。--ignore-user-config ではこれも
+        # 無視され、キーチェーンだけに認証を置いた利用者がログインできなくなるので、呼び出し側が -c で引き継ぐ
+        # （codex 0.171.0 で、併せて渡せば効くこと・知らない値はエラーになることを確かめた）
+        if path == a.config and "cli_auth_credentials_store" in cfg:
+            v = cfg["cli_auth_credentials_store"]
+            if v not in CODEX_STORES:
+                print("%s の cli_auth_credentials_store が読めない値" % where)
+                sys.exit(1)
+            store = v
+    if store:
+        print(store)
     sys.exit(0)
 
 
@@ -1232,7 +1253,8 @@ def summarize(run):
                 "summary": "捨てた %s の実行（%s）の指摘: %s。切り替え先の結果と突き合わせ、コードで確かめる" % (name, reason, line[:300]),
             })
         lv = devin_levels(text)
-        if lv["loose"] and not (lv["loose_high"] and any(x[0] == "High" for x in found)):
+        # 決めた形の High があっても、決めた形ではない段の指摘は別にあるかもしれないので、項目を残す
+        if lv["loose"]:
             # 決めた形ではない段の書き方（行の途中の [High] など）。通常の結果と同じく High の語があれば BLOCK
             tier = "BLOCK" if lv["loose_high"] else "MUST-ADDRESS"
             raise_to("block" if tier == "BLOCK" else "must-address")

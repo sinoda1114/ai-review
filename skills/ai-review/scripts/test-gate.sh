@@ -127,6 +127,11 @@ run --out .review-reports/r1l --local
 run --out .review-reports/r1lc --local --no-devin
 grep -qx '対象: 未コミットの変更（ステージ済み・未ステージ・未追跡）' .review-reports/r1l/own-review.prompt.md && ok "--local の対象行" || ng "--local の対象行"
 grep -q -- 'exec review --ignore-user-config --uncommitted' .review-reports/r1lc/codex-review.md && ok "--local の Codex は --uncommitted" || ng "--local の codex"
+# 認証の保存方式は、--local と branch のどちらの起動でも -c で引き継ぐ
+printf 'cli_auth_credentials_store = "keyring"\n' > "$CODEX_HOME/config.toml"
+run --out .review-reports/r1lcs --local --no-devin; run --out .review-reports/r1cs --no-devin
+rm -f "$CODEX_HOME/config.toml"
+grep -q -- '--uncommitted .*-c cli_auth_credentials_store="keyring"' .review-reports/r1lcs/codex-review.md && grep -q -- '--base .*-c cli_auth_credentials_store="keyring"' .review-reports/r1cs/codex-review.md && ok "認証の保存方式は、--local と branch のどちらの Codex にも -c で渡す" || ng "保存方式の引き継ぎ: $(grep -o 'exec review.*' .review-reports/r1lcs/codex-review.md | head -1 | cut -c1-300)"
 grep -qx 'c.txt' .review-reports/r1l/changed-files.txt && ok "--local の変更ファイルに未追跡を含む" || ng "未追跡が一覧に無い"
 : > empty.txt; printf '\n\n' > nl.txt
 run --out .review-reports/r1e --local
@@ -1686,6 +1691,17 @@ TMPDIR="$T/shared16" run --out .review-reports/dvshr
 grep -q '^FALLBACK devin-review -> codex-review (Devin の一時フォルダの祖先' .review-reports/dvshr/status.txt && ! grep -q '^started devin-review' .review-reports/dvshr/status.txt && ok "一時フォルダの祖先に他人が書けるディレクトリがあれば、Devin を使わずに切り替える" || ng "dvshr: $(cat .review-reports/dvshr/status.txt)"
 run --out .review-reports/dvshr2
 grep -q '^ok devin-review' .review-reports/dvshr2/status.txt && ! grep -q '^FALLBACK devin-review' .review-reports/dvshr2/status.txt && ok "既定の TMPDIR（利用者専用）では、これまでどおり Devin を使う" || ng "dvshr2: $(cat .review-reports/dvshr2/status.txt)"
+# 共有の一時領域では、祖先の検査より前に本物の認証の写し（creds-before.toml）を取らない
+mkdir -p "$T/cpspy" "$T/xd22/devin"; printf 'token = "test-token-value-5678"\n' > "$T/xd22/devin/credentials.toml"; rm -f "$T/cpspy.log"
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *creds-before.toml) echo "$a" >> "%s/cpspy.log" ;; esac; done\nexec /bin/cp "$@"\n' "$T" > "$T/cpspy/cp"; chmod +x "$T/cpspy/cp"
+PATH="$T/cpspy:$PATH" XDG_DATA_HOME="$T/xd22" TMPDIR="$T/shared16" run --out .review-reports/dvshr3
+grep -q '^FALLBACK devin-review -> codex-review (Devin の一時フォルダの祖先' .review-reports/dvshr3/status.txt && [ ! -s "$T/cpspy.log" ] && ok "共有の一時領域では、本物の認証の写しを取る前に切り替える" || ng "dvshr3: cp=$(cat "$T/cpspy.log" 2>/dev/null) $(grep FALLBACK .review-reports/dvshr3/status.txt)"
+rm -f "$T/cpspy.log"; PATH="$T/cpspy:$PATH" XDG_DATA_HOME="$T/xd22" run --out .review-reports/dvshr4
+[ -s "$T/cpspy.log" ] && grep -q '^ok devin-review' .review-reports/dvshr4/status.txt && ok "利用者専用の一時領域では、認証の写しを取ってから Devin を使う" || ng "dvshr4: cp=$(cat "$T/cpspy.log" 2>/dev/null) $(grep devin .review-reports/dvshr4/status.txt)"
+# Devin のコピーの ref を消せなければ（clone で写ったブランチ・タグが残れば）、コピーを作れないとして切り替える
+mkdir -p "$T/urgit"; printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = update-ref ] && { for b in "$@"; do [ "$b" = -d ] && exit 1; done; }; done\nexec "%s" "$@"\n' "$(command -v git)" > "$T/urgit/git"; chmod +x "$T/urgit/git"
+PATH="$T/urgit:$PATH" run --out .review-reports/dvur
+grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvur/status.txt && ! grep -q '^started devin-review' .review-reports/dvur/status.txt && ok "コピーの ref を消せなければ、Devin を使わずに切り替える" || ng "dvur: $(grep -E 'devin|FALLBACK' .review-reports/dvur/status.txt)"
 # ---- 17 周目の指摘 ----
 # 切り替え先の Codex（branch）にも、秘密情報の判定に使った比較元の SHA を渡す
 AI_REVIEW_DRY_FAIL="devin-review:fail" run --out .review-reports/dvcb
@@ -1762,6 +1778,9 @@ git clone -q "$T/origin.git" "$T/cxup/repo" 2>/dev/null && ( cd "$T/cxup/repo" &
 ( cd "$T/cxup/repo" && rm -f "$T"/cx-*.log && CODEX_HOME="$T/cxreal" PATH="$T/fcx:/usr/bin:/bin" "$BASH" "$RR" --local --no-devin --out "$T/cxup-out" >/dev/null 2>&1 )
 grep -q '^UNAVAILABLE codex-review (codex disabled: .*プロジェクト.*model_provider' "$T/cxup-out/status.txt" && [ ! -e "$T/cx-args.log" ] && ok "Codex の動く場所の上の階層の .codex/config.toml で提供元を選んでいれば、Codex を起動しない" || ng "cxup: $(cat "$T/cxup-out/status.txt" 2>/dev/null)"
 rm -rf "$T/cxup/.codex"
+cxcfg cxst3 'cli_auth_credentials_store = "keyring"'
+grep -q -- '-c cli_auth_credentials_store="keyring"' "$T/cx-args.log" 2>/dev/null && ok "tomllib で読む経路で、認証の保存方式を -c で引き継ぐ（--ignore-user-config では無視されるため）" || ng "cxst3: $(cat "$T/cx-args.log" 2>/dev/null)"
+rm -f "$T/cxreal/config.toml"
 else echo "  SKIP tomllib のある python が無いので、提供元の判定のケースを飛ばす"; fi
 # tomllib の無い python3（macOS の 3.9 など）しか無ければ、設定を確かめられないので起動しない。python3.11 以上があればそれで確かめる
 mkdir -p "$T/fpy"; cp "$T/fcx/codex" "$T/fpy/codex"; ln -sf "$(command -v git)" "$T/fpy/git"
@@ -1777,6 +1796,26 @@ model_provider = "azure"'; do
   grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy1/status.txt && [ ! -e "$T/cx-args.log" ] && ok "tomllib のある python が無いとき、行の検査で送り先の鍵（$(echo "$k" | tail -1 | cut -d' ' -f1)）を見つけたら止める" || ng "cxpy1 [$k]: $(grep codex .review-reports/cxpy1/status.txt)"
 done
 if [ -n "$TOMLPY" ]; then
+# 行の検査は最後まで読む（先頭近くの鍵の後に大きなファイルが続いても、SIGPIPE で「一致なし」にしない）
+{ printf 'model_provider = "azure"\n'; i=0; while [ $i -lt 20000 ]; do printf '[projects."/work/repo-%d"]\ntrust_level = "trusted"\n' $i; i=$((i+1)); done; } > "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy3 >/dev/null 2>&1
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy3/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査は、先頭の鍵の後に大きなファイルが続いても止める" || ng "cxpy3: $(grep codex .review-reports/cxpy3/status.txt)"
+# リテラルの鍵（'profile' = …）も見つける
+printf "'profile' = \"w\"\n" > "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy4 >/dev/null 2>&1
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy4/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査は、引用符 ' で囲んだ鍵も見つける" || ng "cxpy4: $(grep codex .review-reports/cxpy4/status.txt)"
+# 検査そのものが失敗したら（読めない）、一致なしとみなさず止める
+rm -f "$T/cxreal/config.toml"; mkdir -p "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy5 >/dev/null 2>&1
+rmdir "$T/cxreal/config.toml"
+grep -q '^UNAVAILABLE codex-review (codex disabled:' .review-reports/cxpy5/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査が失敗したら、Codex を起動しない" || ng "cxpy5: $(grep codex .review-reports/cxpy5/status.txt)"
+# 認証の保存方式（cli_auth_credentials_store）は、行の検査の経路でも -c で引き継ぐ。知らない値なら止める
+printf 'cli_auth_credentials_store = "keyring"\n[profiles.x]\ncli_auth_credentials_store = "file"\n' > "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxst1 >/dev/null 2>&1
+grep -q -- '-c cli_auth_credentials_store="keyring"' "$T/cx-args.log" 2>/dev/null && ok "行の検査の経路でも、最上位の認証の保存方式を -c で引き継ぐ" || ng "cxst1: $(cat "$T/cx-args.log" 2>/dev/null) $(grep codex .review-reports/cxst1/status.txt)"
+printf 'cli_auth_credentials_store = "bogus"\n' > "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxst2 >/dev/null 2>&1
+grep -q '^UNAVAILABLE codex-review (codex disabled:' .review-reports/cxst2/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査の経路でも、知らない保存方式なら止める" || ng "cxst2: $(grep codex .review-reports/cxst2/status.txt)"
 # 行の検査なら止まる（選んでいないプロファイルの model_provider）が、tomllib で読めば通る形
 printf '[profiles.x]\nmodel_provider = "azure"\n' > "$T/cxreal/config.toml"
 ln -sf "$TOMLPY" "$T/fpy/python3.11"

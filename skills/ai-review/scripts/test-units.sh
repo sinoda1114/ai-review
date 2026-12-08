@@ -1028,5 +1028,32 @@ print("ok")
 PY
 )"
 [ "$out" = "ok" ] && ok "gate: フェンスの中の段の無い位置付きの行も unlabeled、確定した位置の中の [high] は段に数えない" || ng "gate（21 回目）: $out"
+# gate（22 回目）: フェンスの中の集計の行（High: 1 finding）は、外が No problems found. でも pass にしない
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("No problems found.\n```\nHigh: 1 finding\n```\n")
+assert v != "pass" and lv["loose_high"], ("fenced-summary", v, lv)
+v, lv = gate.devin_verdict("No problems found.\n```\nHigh: 0 findings\n```\n")
+assert v == "pass", ("fenced-summary-zero", v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の 1 件以上の集計の行は、No problems found. の横でも pass にしない" || ng "gate（22 回目 集計）: $out"
+# gate summary: 捨てた出力に、決めた形の [High] と決めた形ではない High が両方あれば、後者の自動の項目も残す
+d="$T/dv22"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
+printf '[High] a.py:1 SQL injection\n[Low] c.py:3 naming; [High] d.py:4 command injection\n' > "$d/devin-review.failed.md"
+printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert any(i["file"]=="a.py" for i in a) and any(i["file"]=="" and i["tier"]=="BLOCK" for i in a), a' 2>/dev/null && ok "gate: 捨てた出力の決めた形ではない High も、決めた形の High と別に自動の項目にする" || ng "gate（22 回目 捨てた High）: $(python3 "$GP" summary --run "$d" | head -c 600)"
+# gate codex-guard: 最上位の cli_auth_credentials_store を出す（呼び出し側が -c で引き継ぐ）。知らない値は止める
+printf 'cli_auth_credentials_store = "keyring"\n' > "$T/cgs.toml"
+[ "$(python3 -I "$GP" codex-guard --config "$T/cgs.toml" 2>/dev/null)" = "keyring" ] && ok "codex-guard: 認証の保存方式を出す" || ng "codex-guard: 保存方式: $(python3 -I "$GP" codex-guard --config "$T/cgs.toml" 2>&1)"
+printf 'profile = "p"\n[profiles.p]\ncli_auth_credentials_store = "keyring"\n' > "$T/cgs.toml"
+o="$(python3 -I "$GP" codex-guard --config "$T/cgs.toml" 2>/dev/null)"; r=$?
+[ $r -eq 0 ] && [ -z "$o" ] && ok "codex-guard: 保存方式はプロファイルではなく最上位から取る" || ng "codex-guard: プロファイルの保存方式: rc=$r [$o]"
+printf 'cli_auth_credentials_store = "bogus"\n' > "$T/cgs.toml"
+python3 -I "$GP" codex-guard --config "$T/cgs.toml" >/dev/null 2>&1 && ng "codex-guard: 知らない保存方式を通した" || ok "codex-guard: 知らない保存方式なら止める"
+rm -f "$T/cgs.toml"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
