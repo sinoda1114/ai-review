@@ -1141,6 +1141,45 @@ devin_git_via_gate() {
   done
   return 0
 }
+# Devin のプロファイルの読み取りの制限の引数を NUL 区切りで出す。本物の HOME（秘密情報や元の作業ツリーがある）の読み取りを
+# 断り、Devin が要るものだけを許し直す: 一時フォルダ、本物の認証のファイル、HOME の下にあるときの devin の実体のフォルダと
+# git の本体の置き場所、作業コピーが借りるオブジェクトの置き場所（alternates。元の .git/objects。作業ツリーは読ませない）。
+# <一時フォルダ> [<作業コピー>]
+devin_read_args() {
+  local d="$1" ws="${2:-}" c
+  printf '%s\0' --deny-read "$HOME" --allow-read "$d"
+  [ -e "$devin_data_real/devin/credentials.toml" ] && printf '%s\0' --allow-read-file "$devin_data_real/devin/credentials.toml"
+  "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" <<'PYEOF'
+import os, sys
+home = os.path.realpath(sys.argv[1])
+def under(p):
+    return p == home or p.startswith(home.rstrip("/") + "/")
+out = []
+b = os.path.realpath(sys.argv[2])
+if under(b):
+    out.append(os.path.dirname(b))                       # devin の実体のフォルダ（同梱の資源を読む）
+g = os.path.realpath(sys.argv[3])
+if os.path.exists(g) and under(g):
+    out.append(os.path.dirname(os.path.dirname(g)))      # git の本体の置き場所（libexec・share を読む）
+ws = sys.argv[4]
+seen, todo = set(), [os.path.join(ws, ".git", "objects")] if ws else []
+while todo and len(seen) < 16:
+    o = todo.pop()
+    try:
+        alt = open(os.path.join(o, "info", "alternates"), encoding="utf-8").read().splitlines()
+    except OSError:
+        continue
+    for x in alt:
+        x = x.strip()
+        if not x or x.startswith("#"):
+            continue
+        x = os.path.realpath(os.path.join(o, x))
+        if x not in seen:
+            seen.add(x); todo.append(x); out.append(x)
+for x in out:
+    sys.stdout.write("--allow-read\0%s\0" % x)
+PYEOF
+}
 # sandbox-exec で包んだ Devin の環境（devin_env・env -i・動く場所・devin.sb）で、許したシェルから門番の git が動くかを確かめる。
 # 動かなければ、そのシェルを出す。<一時フォルダ> <動く場所>
 devin_git_in_sbx() {
@@ -1314,7 +1353,8 @@ prep_devin() {
       eval "dvd_$v=\$d"
       mkdir -p "$d/home" "$d/cfg/devin" "$d/tmp" "$d/dvbin"
       ln -s "$devin_bin" "$d/dvbin/devin" 2>>"$log"
-      if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" --write-dir "$d" 2>>"$log"; then
+      local rda=() a2; while IFS= read -r -d '' a2; do rda+=("$a2"); done < <(devin_read_args "$d")
+      if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" --write-dir "$d" "${rda[@]}" 2>>"$log"; then
         why="sandbox-exec のプロファイルを作れない"
       elif ! devin_make_cfg "$d/cfg/devin/config.json" "$model" "$d/config.record.json" "$log"; then
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
@@ -1412,7 +1452,8 @@ seal_devin() {
   fi
   # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
   # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  local rra=() a3; while IFS= read -r -d '' a3; do rra+=("$a3"); done < <(devin_read_args "$d" "$ws")
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --exe "$d/dvbin/devin" --exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi

@@ -856,15 +856,54 @@ def cmd_codex_guard(a):
 # Devin を包む macOS の sandbox-exec のプロファイルを書く。許したプログラム（リンクとその実体）のほかは起動させない
 # （フック・MCP サーバー・プラグインは、どれも別のプログラムの起動で動く）。--with-python は、この python
 # （門番の git のパスの検査が使うもの）も許す。パスは JSON の文字列としてエスケープする
+def _sbx_paths(xs):
+    """リンクのままの形とその実体の両方（重ねない）"""
+    out = []
+    for x in xs:
+        for y in (os.path.abspath(x), os.path.realpath(x)):
+            if y not in out:
+                out.append(y)
+    return out
+
+
+def _sbx_ok(p):
+    """プロファイルに書けるパス（ASCII の印字可能文字だけで、" と \\ を含まない絶対パス）"""
+    return p.startswith("/") and all(" " <= ch <= "~" and ch not in "\"\\" for ch in p)
+
+
+def _sbx_under(p, top):
+    return p == top or p.startswith(top.rstrip("/") + "/")
+
+
 def cmd_devin_sandbox(a):
-    names = []
     progs = list(a.exe)
     if a.with_python:
         progs.append(sys.executable)
-    for x in progs:
-        for y in (x, os.path.realpath(x)):
-            if y not in names:
-                names.append(y)
+    names = _sbx_paths(progs)
+    deny_read = _sbx_paths(a.deny_read)
+    allow_read = list(a.allow_read)
+    if a.with_python:
+        # 門番のパスの検査の python が、自分の標準ライブラリを読めるように（HOME の下に入れた python でも）
+        allow_read += [sys.prefix, sys.base_prefix]
+    allow_read = _sbx_paths(allow_read)
+    allow_file = _sbx_paths(a.allow_read_file)
+    if deny_read:
+        # 許したプログラム・場所に至る道の途中のリンク（mise の python/3.14 → 3.14.5 など）は、リンクそのものを読めないと
+        # たどれないので、リンクだけを literal で許す（リンクの先は、許した場所か HOME の外にある）
+        for p in [os.path.abspath(x) for x in progs + list(a.allow_read) + list(a.allow_read_file)]:
+            cur = ""
+            for part in p.strip("/").split("/"):
+                cur += "/" + part
+                if os.path.islink(cur) and cur not in allow_file:
+                    allow_file.append(cur)
+    for p in names + deny_read + allow_read + allow_file + list(a.write_dir) + _sbx_paths(a.write_dir):
+        if not _sbx_ok(p):
+            sys.stderr.write("devin-sandbox: プロファイルに書けない文字を含むパス\n")
+            sys.exit(2)
+    for p in allow_read:
+        if any(_sbx_under(h, p) for h in deny_read):
+            sys.stderr.write("devin-sandbox: 読み取りを断る場所（HOME）そのものかその上を許し直そうとした\n")
+            sys.exit(2)
     lit = " ".join("(literal %s)" % json.dumps(x) for x in names)
     with open(a.dst, "x", encoding="utf-8") as f:
         f.write("(version 1)\n(allow default)\n(deny process-exec)\n(allow process-exec %s)\n" % lit)
@@ -882,6 +921,24 @@ def cmd_devin_sandbox(a):
                     '(regex #"^/dev/fd/") (literal "/dev/dtracehelper"))\n' % sub)
             f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "*:443") '
                     '(remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n')
+        if deny_read:
+            # 本物の HOME（秘密情報や元の作業ツリーがある）の読み取りを断り、要るものだけを後ろで許し直す
+            # （SBPL は最後に当たった規則が効く）。HOME の外（/etc など）は読める
+            f.write("(deny file-read* %s)\n" % " ".join("(subpath %s)" % json.dumps(x) for x in deny_read))
+            allow = ["(subpath %s)" % json.dumps(x) for x in allow_read] + ["(literal %s)" % json.dumps(x) for x in allow_file]
+            if allow:
+                f.write("(allow file-read* %s)\n" % " ".join(allow))
+            # 許した場所の祖先のディレクトリは、属性（stat）だけ読めるようにする（git が alternates のパスを正規化するときなどに
+            # 祖先をたどる。中身の一覧や読み取り（file-read-data）は許さない）
+            anc = []
+            for x in allow_read + allow_file:
+                cur = ""
+                for part in x.strip("/").split("/")[:-1]:
+                    cur += "/" + part
+                    if cur not in anc:
+                        anc.append(cur)
+            if anc:
+                f.write("(allow file-read-metadata %s)\n" % " ".join("(literal %s)" % json.dumps(x) for x in anc))
 
 
 def cmd_devin_tmp_check(a):
@@ -2136,6 +2193,9 @@ def main():
     psb.add_argument("--exe", action="append", required=True)
     psb.add_argument("--with-python", action="store_true")
     psb.add_argument("--write-dir", action="append", default=[])
+    psb.add_argument("--deny-read", action="append", default=[])
+    psb.add_argument("--allow-read", action="append", default=[])
+    psb.add_argument("--allow-read-file", action="append", default=[])
     psb.set_defaults(fn=cmd_devin_sandbox)
     pcg = sp.add_parser("codex-guard")
     pcg.add_argument("--config", required=True)

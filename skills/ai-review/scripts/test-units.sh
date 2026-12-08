@@ -995,12 +995,12 @@ printf '[model_providers.azure]\nname = "Azure"\n' > "$T/cgp.toml"
 python3 -I "$GP" codex-guard --config "$T/none.toml" --project "$T/cgp.toml" >/dev/null 2>&1 && ok "codex-guard: プロジェクトの設定が定義だけなら通す" || ng "codex-guard: プロジェクトの定義だけ"
 rm -f "$T/cgp.toml"
 # gate devin-sandbox: プログラムの起動を断り、許すものはリンクとその実体を JSON の文字列で書く
-mkdir -p "$T/sbx/a\"b"; printf '#!/bin/sh\n' > "$T/sbx/a\"b/real"; ln -sf "$T/sbx/a\"b/real" "$T/sbx/link"
+mkdir -p "$T/sbx/real-dir"; printf '#!/bin/sh\n' > "$T/sbx/real-dir/real"; ln -sf "$T/sbx/real-dir/real" "$T/sbx/link"
 rm -f "$T/sbx/p.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/p.sb" --exe "$T/sbx/link" 2>/dev/null
-python3 -I - "$T/sbx/p.sb" "$T/sbx/link" <<'PY' && ok "devin-sandbox: (deny process-exec) と、リンクと実体の literal（JSON のエスケープ）だけを許す" || ng "devin-sandbox: $(cat "$T/sbx/p.sb" 2>/dev/null)"
+python3 -I - "$T/sbx/p.sb" "$T/sbx/link" <<'PY' && ok "devin-sandbox: (deny process-exec) と、リンクと実体の literal だけを許す" || ng "devin-sandbox: $(cat "$T/sbx/p.sb" 2>/dev/null)"
 import json, os, sys
 t = open(sys.argv[1]).read().splitlines()
-lit = "(allow process-exec (literal %s) (literal %s))" % (json.dumps(sys.argv[2]), json.dumps(os.path.realpath(sys.argv[2])))
+lit = "(allow process-exec (literal %s) (literal %s))" % (json.dumps(os.path.abspath(sys.argv[2])), json.dumps(os.path.realpath(sys.argv[2])))
 assert t == ["(version 1)", "(allow default)", "(deny process-exec)", lit], t
 PY
 # gate devin-sandbox --write-dir: 書き込みは指定のフォルダ（とその実体）と /dev の一部だけ、通信は 443 の TCP と DNS だけにする
@@ -1055,5 +1055,34 @@ o="$(python3 -I "$GP" codex-guard --config "$T/cgs.toml" 2>/dev/null)"; r=$?
 printf 'cli_auth_credentials_store = "bogus"\n' > "$T/cgs.toml"
 python3 -I "$GP" codex-guard --config "$T/cgs.toml" >/dev/null 2>&1 && ng "codex-guard: 知らない保存方式を通した" || ok "codex-guard: 知らない保存方式なら止める"
 rm -f "$T/cgs.toml"
+# gate devin-sandbox: 本物の HOME の読み取りを断り、要るものだけを後ろで許し直す（SBPL は最後に当たった規則が効く）
+mkdir -p "$T/fh/ok" "$T/fh/repo/.git/objects"; printf 'CANARY-SECRET\n' > "$T/fh/canary"; printf 'fine\n' > "$T/fh/ok/x"; printf 'cred\n' > "$T/fh/cred.toml"
+rm -f "$T/sbx/r.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/r.sb" --exe /bin/cat --write-dir "$T/sbx" \
+  --deny-read "$T/fh" --allow-read "$T/fh/ok" --allow-read-file "$T/fh/cred.toml" 2>/dev/null
+python3 -I - "$T/sbx/r.sb" "$T/fh" <<'PY' && ok "devin-sandbox: 本物の HOME の読み取りを断り、許すものはその後ろに書く" || ng "devin-sandbox --deny-read: $(cat "$T/sbx/r.sb" 2>/dev/null)"
+import json, os, sys
+t = open(sys.argv[1]).read(); h = os.path.abspath(sys.argv[2])
+d = t.index("(deny file-read* (subpath %s)" % json.dumps(h))
+a = t.index("(allow file-read* ")
+assert d < a and "(subpath %s)" % json.dumps(h + "/ok") in t[a:] and "(literal %s)" % json.dumps(h + "/cred.toml") in t[a:], t
+assert "(subpath %s)" % json.dumps(os.path.realpath(h)) in t[d:a], t
+m = t.index("(allow file-read-metadata ")
+assert a < m and "(literal %s)" % json.dumps(h) in t[m:] and "(subpath %s)" % json.dumps(h) not in t[a:], t
+PY
+# 書けない文字（ASCII の印字可能文字の外、" と \）を含むパスでは、プロファイルを作らない
+rm -f "$T/sbx/q.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/q.sb" --exe /bin/cat --deny-read "$T/fh" --allow-read "$T/fh/a\"b" >/dev/null 2>&1; r1=$?
+rm -f "$T/sbx/q2.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/q2.sb" --exe /bin/cat --deny-read "$T/fh" --allow-read "$T/fh/日本" >/dev/null 2>&1; r2=$?
+[ $r1 -ne 0 ] && [ $r2 -ne 0 ] && [ ! -e "$T/sbx/q.sb" ] && [ ! -e "$T/sbx/q2.sb" ] && ok "devin-sandbox: \" や ASCII の外の文字を含むパスでは、プロファイルを作らない" || ng "devin-sandbox の文字の検査: r1=$r1 r2=$r2"
+# 許し直すパスが HOME そのものかその上なら、断る意味が無いので作らない
+rm -f "$T/sbx/q3.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/q3.sb" --exe /bin/cat --deny-read "$T/fh" --allow-read "$T" >/dev/null 2>&1 && ng "HOME の上を許し直した" || ok "devin-sandbox: HOME かその上を許し直すときは作らない"
+# sandbox-exec での実測: HOME の下のカナリアは読めず、許し直した場所と /etc は読める
+if command -v sandbox-exec >/dev/null 2>&1 && [ -s "$T/sbx/r.sb" ]; then
+  c1="$(sandbox-exec -f "$T/sbx/r.sb" /bin/cat "$T/fh/canary" 2>&1)"
+  c2="$(sandbox-exec -f "$T/sbx/r.sb" /bin/cat "$T/fh/ok/x" 2>&1)"
+  c3="$(sandbox-exec -f "$T/sbx/r.sb" /bin/cat /etc/hosts 2>/dev/null | head -1)"
+  case "$c1" in *CANARY-SECRET*) ng "sandbox-exec: HOME の下のカナリアが読めた" ;; *"Operation not permitted"*) [ "$c2" = fine ] && [ -n "$c3" ] && ok "sandbox-exec: HOME の下のカナリアは読めず、許し直した場所と /etc は読める" || ng "sandbox-exec: ok=[$c2] etc=[$c3]" ;; *) ng "sandbox-exec: 予想外 [$c1]" ;; esac
+else
+  echo "  SKIP sandbox-exec が無いので、読み取りの制限の実測を飛ばす"
+fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
