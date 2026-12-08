@@ -8,7 +8,29 @@ here="$(cd "$(dirname "$0")" && pwd)"
 RR="$here/run-reviews.sh"; RG="$here/record-gate.sh"; RI="$here/resolve-item.sh"; GP="$here/gate.py"
 HOOK="$here/../hooks/pre-push"
 for f in "$RR" "$RG" "$RI" "$GP" "$HOOK"; do [ -f "$f" ] || { echo "見つからない: $f" >&2; exit 2; }; done
-T="$(mktemp -d "${TMPDIR:-/tmp}/gate-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp 失敗" >&2; exit 2; }
+# Devin の起動を前提とするので、祖先まで「他人が書き込めず、自分か root の持ち物」の一時領域で動かす
+# （共有の /tmp では Devin を使わずに切り替える。共有の領域からの切り替えは別のケースで確かめる）
+safe_tmp_base() {
+  local b
+  local d n bad
+  # 候補: TMPDIR、利用者専用の実行時の場所（Linux）、利用者専用の一時の場所（macOS）、ホームの下
+  for b in "${TMPDIR:-/tmp}" "${XDG_RUNTIME_DIR:-}" "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" "$HOME/.cache/ai-review-test"; do
+    [ -n "$b" ] || continue
+    [ -d "$b" ] || mkdir -p -m 700 "$b" 2>/dev/null
+    # 祖先に Devin の設定のディレクトリがある場所では、Devin を使わずに切り替わるので候補にしない
+    d="$(cd "$b" 2>/dev/null && pwd -P)" || continue; bad=""
+    while :; do
+      for n in .devin .cognition .agents .windsurf; do [ -e "$d/$n" ] && bad=1; done
+      [ "$d" = / ] && break; d="$(dirname "$d")"
+    done
+    [ -z "$bad" ] || continue
+    python3 -I "$here/gate.py" devin-tmp-check --path "$b" >/dev/null 2>&1 && { printf '%s' "${b%/}"; return 0; }
+  done
+  return 1
+}
+tmp_base="$(safe_tmp_base)" || { echo "祖先まで安全な一時領域が見つからない（TMPDIR を利用者専用の場所にする）" >&2; exit 2; }
+T="$(mktemp -d "$tmp_base/gate-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp 失敗" >&2; exit 2; }
+mkdir -m 700 "$T/tmp" && export TMPDIR="$T/tmp" || { echo "一時領域を作れない" >&2; exit 2; }
 trap '[ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 pass=0; fail=0
 ok(){ echo "  PASS $1"; pass=$((pass+1)); }

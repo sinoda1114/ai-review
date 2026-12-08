@@ -752,6 +752,32 @@ for a in sys.argv[3:]:
 """
 
 
+def devin_tmp_unsafe(path):
+    """path（リンクを解決した実パス）とその祖先に、他人が書き込めるか、実行ユーザーでも root でもない人の持ち物の
+    ディレクトリがあれば、その場所を返す（無ければ None。確かめられない場所もその場所を返す）"""
+    import stat
+    uid = os.getuid()
+    p = os.path.realpath(path)
+    while True:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return p
+        if st.st_uid not in (uid, 0) or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return p
+        if p == os.path.dirname(p):
+            return None
+        p = os.path.dirname(p)
+
+
+def cmd_devin_tmp_check(a):
+    """危ない祖先があれば、その場所を出して終了コード 1"""
+    r = devin_tmp_unsafe(a.path)
+    if r:
+        print(r)
+        sys.exit(1)
+
+
 def cmd_devin_gitwrap(a):
     """門番の git を書く（読み取り専用にする）"""
     os.makedirs(os.path.dirname(a.dst) or ".", exist_ok=True)
@@ -1990,6 +2016,9 @@ def main():
     pdc.add_argument("--dry", action="store_true")
     pdc.add_argument("--record", default="")
     pdc.set_defaults(fn=cmd_devin_cfg)
+    ptc = sp.add_parser("devin-tmp-check")
+    ptc.add_argument("--path", required=True)
+    ptc.set_defaults(fn=cmd_devin_tmp_check)
     pgw = sp.add_parser("devin-gitwrap")
     pgw.add_argument("--dst", required=True)
     pgw.add_argument("--git", required=True)

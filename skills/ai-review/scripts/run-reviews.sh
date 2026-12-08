@@ -1020,22 +1020,15 @@ devin_creds_values() {
   : > "$1/redact-probe.txt" || return 1
   "$py" -I "$gate_py" devin-redact ${ro[@]+"${ro[@]}"} --secrets-from "$devin_data_real/devin/credentials.toml" "$1/redact-probe.txt" >/dev/null 2>&1
 }
-# 一時フォルダ（リンクを解決した実パス）とその祖先に、他人（グループかその他）が書き込めるディレクトリがあれば、その場所を出す。
+# 一時フォルダ（リンクを解決した実パス）とその祖先に、他人（グループかその他）が書き込めるか、実行ユーザーでも root でもない人の
+# 持ち物のディレクトリがあれば、その場所を出す（install.sh の置き場所の検査と同じ考え方）。
 # 共有の TMPDIR（/tmp など）では、設定のディレクトリの検査と Devin の起動の間に、他人が .devin/ などを置けるため。<一時フォルダ>
 devin_tmp_shared() {
-  "$py" -I -c 'import os, stat, sys
-p = os.path.realpath(sys.argv[1])
-while True:
-    try:
-        st = os.stat(p)
-    except OSError:
-        print(p); sys.exit(0)
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        print(p); sys.exit(0)
-    if p == os.path.dirname(p):
-        break
-    p = os.path.dirname(p)
-sys.exit(1)' "$1"
+  local o rc
+  o="$("$py" -I "$gate_py" devin-tmp-check --path "$1" 2>/dev/null)"; rc=$?
+  [ $rc -eq 0 ] && return 1
+  printf '%s\n' "${o:-（確かめられない）}"
+  return 0
 }
 # 一時フォルダから / までのどこかに設定のディレクトリがあれば、その場所を出す（devin auth status を動かす前に見る）。<一時フォルダ>
 devin_cfg_above() {
@@ -1193,7 +1186,7 @@ prep_devin() {
       elif ! devin_creds_values "$d"; then
         why="認証のファイルから伏せる値を取れない（形式が変わったかもしれない。出力の伏せ字を確かめられない）"
       elif c="$(devin_tmp_shared "$d")"; then
-        why="Devin の一時フォルダの祖先（${c}）に、他人が書き込めるディレクトリがある（TMPDIR を利用者専用の場所にする）"
+        why="Devin の一時フォルダの祖先（${c}）に、他人が書き込めるか、自分でも root でもない人の持ち物のディレクトリがある（TMPDIR を利用者専用の場所にする）"
       elif c="$(devin_cfg_above "$d")"; then
         why="$c"   # devin auth status を動かす場所（一時フォルダの HOME）の上にも、プロジェクトの設定を置かせない
       elif git -C "$d" rev-parse --show-toplevel >/dev/null 2>&1; then

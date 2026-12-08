@@ -919,5 +919,20 @@ printf '%s' "$e17" | grep -q 'outside the review copy' && ok "門番の git は�
 r37="$T/r37"; mkdir -p "$r37" && ( cd "$r37" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git checkout -qb feat && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && git checkout -q main ) >/dev/null 2>&1
 h37="$(cd "$r37" && git rev-parse feat)"
 ( cd "$r37" && bash "$ESC" --base main --head "$h37" 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --head で、今の HEAD でなく指定した SHA を判定する" || ng "--head: $( cd "$r37" && bash "$ESC" --base main --head "$h37" 2>&1)"
+# 一時フォルダの祖先の検査: 書き込みのビットに加えて、所有者が実行ユーザーか root であることも確かめる
+mkdir -p "$T/own17/a"; chmod 700 "$T/own17" "$T/own17/a"
+out="$(python3 -I - "$here" "$T/own17/a" <<'PY2' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+p = sys.argv[2]
+ok1 = gate.devin_tmp_unsafe(p) is None              # 自分の持ち物で他人が書けない
+real = gate.os.getuid
+gate.os.getuid = lambda: real() + 12345             # 別の利用者として見ると、自分の持ち物の祖先は危ない
+ok2 = gate.devin_tmp_unsafe(p) is not None
+print("ok" if ok1 and ok2 else (ok1, ok2))
+PY2
+)"
+[ "$out" = "ok" ] && ok "一時フォルダの祖先は、所有者が実行ユーザーか root かも確かめる" || ng "devin_tmp_unsafe: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
