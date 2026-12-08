@@ -755,5 +755,18 @@ r32="$T/r32"; mkdir -p "$r32/設定" && ( cd "$r32" && git init -q -b main && ec
 # escalation-check --local: 空白を含む別々のファイルの追加行を、同じファイルとしてまとめない
 r33="$T/r33"; mkdir -p "$r33/docs" && ( cd "$r33" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && seq 1 600 > "docs/User Guide.md" && seq 1 600 > "docs/User Manual.md" && G add docs ) >/dev/null 2>&1
 ( cd "$r33" && bash "$ESC" --local 2>/dev/null ) | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert d["added"]>=1200, d' 2>/dev/null && ok "--local の追加行の件数は、空白を含むパスを別々のファイルとして数える" || ng "空白を含むパスの件数: $( cd "$r33" && bash "$ESC" --local 2>/dev/null)"
+echo "32. Devin（14 回目の指摘）"
+# escalation-check: 一覧を取る git が失敗したら、空の一覧から「秘密情報なし」を返さずに判定失敗にする
+r34="$T/r34"; mkdir -p "$r34" && ( cd "$r34" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git checkout -qb feat && printf 'K=1\n' > .env && printf 'K=2\n' > .env.local && G add -f .env.local && G commit -qm env && printf 'K=3\n' > .env.production && G add -f .env.production ) >/dev/null 2>&1
+realgit34="$(command -v git)"
+for sub in "diff" "ls-files"; do
+  fb34="$T/gitfail-$sub"; mkdir -p "$fb34"
+  printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = "%s" ] && { echo "fatal: index file corrupt" >&2; exit 128; }; done\nexec "%s" "$@"\n' "$sub" "$realgit34" > "$fb34/git"; chmod +x "$fb34/git"
+  for m in --local "--base main"; do
+    o34="$(cd "$r34" && PATH="$fb34:$PATH" bash "$ESC" $m 2>/dev/null)"; rc34=$?
+    if [ "$m" = "--base main" ] && [ "$sub" = "ls-files" ]; then continue; fi   # branch の判定は ls-files で一覧を取らない
+    [ $rc34 -eq 2 ] && printf '%s' "$o34" | grep -q '"error"' && ! printf '%s' "$o34" | grep -q '"secret_paths"' && ok "escalation-check ${m}: git ${sub} が失敗したら判定失敗（error）を返す" || ng "git ${sub} の失敗（${m}）: rc=$rc34 $o34"
+  done
+done
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

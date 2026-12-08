@@ -45,6 +45,13 @@ if [ -n "$exclude_file" ] && ! grep -qs '^\.review-reports/\?$' "$exclude_file" 
   mkdir -p "$(dirname "$exclude_file")"; echo '.review-reports/' >> "$exclude_file"
 fi
 
+# 一覧を取る git が失敗したら、判定失敗（error）を返して止める。stdout は呼び出し側が失敗時に捨てるので stderr にも出す
+git_fail() {
+  echo "ERROR: $1 が失敗した（変更の一覧を取れない）" >&2
+  printf '{"error":"%s が失敗した（変更の一覧を取れない）"}\n' "$1"
+  exit 2
+}
+
 resolve_base() {
   local b
   b="$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)"
@@ -62,21 +69,28 @@ if [ "$mode" = "branch" ]; then
   fi
   merge_base="$(git merge-base "$base" HEAD 2>/dev/null || true)"
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
-  files="$(git -c core.quotePath=false diff --name-only "$merge_base" HEAD 2>/dev/null)"
-  added_lines="$(git diff "$merge_base" HEAD 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
+  files="$(git -c core.quotePath=false diff --name-only "$merge_base" HEAD 2>/dev/null)" || git_fail "git diff --name-only"
+  d_all="$(git diff "$merge_base" HEAD 2>/dev/null)" || git_fail "git diff"
+  added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
   # 規模判定は Git の追加行数（空行を含む）。本文行を数えると空行の大量追加が漏れる
-  added_count="$(git diff --numstat "$merge_base" HEAD 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')"
+  ns="$(git diff --numstat "$merge_base" HEAD 2>/dev/null)" || git_fail "git diff --numstat"
+  added_count="$(printf '%s\n' "$ns" | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')"
 else
   base="(uncommitted)"
   # ステージ済み（index と HEAD の差）と未ステージ（作業ツリーと HEAD の差）を別々に取って合わせる。
   # ステージした後に作業ツリーだけ HEAD に戻したファイルは、作業ツリーと HEAD の差には出ない
   # 名前は引用しない形で取る（core.quotePath で日本語の名前が引用符付きになると、秘密情報のルールに当たらない）
-  tracked="$( { git -c core.quotePath=false diff --name-only HEAD 2>/dev/null; git -c core.quotePath=false diff --cached --name-only HEAD 2>/dev/null; } | awk 'NF && !seen[$0]++')"
-  untracked="$(git -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null)"
+  # git が 1 つでも失敗したら（index を読めないなど）判定失敗にする。空や欠けた一覧から「秘密情報なし」を返さない
+  t_wt="$(git -c core.quotePath=false diff --name-only HEAD 2>/dev/null)" || git_fail "git diff --name-only HEAD"
+  t_ix="$(git -c core.quotePath=false diff --cached --name-only HEAD 2>/dev/null)" || git_fail "git diff --cached --name-only HEAD"
+  tracked="$(printf '%s\n%s\n' "$t_wt" "$t_ix" | awk 'NF && !seen[$0]++')"
+  untracked="$(git -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null)" || git_fail "git ls-files --others"
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
   # 追加行は、ステージ済み（index と HEAD の差）と作業ツリー（作業ツリーと HEAD の差）を合わせて取る
   # （ステージした後に作業ツリーだけ HEAD に戻した変更も、Devin のコピーには index として入る）
-  added_tracked="$( { git diff --cached HEAD 2>/dev/null; git diff HEAD 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
+  d_ix="$(git diff --cached HEAD 2>/dev/null)" || git_fail "git diff --cached HEAD"
+  d_wt="$(git diff HEAD 2>/dev/null)" || git_fail "git diff HEAD"
+  added_tracked="$(printf '%s\n%s\n' "$d_ix" "$d_wt" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
   added_untracked=""
   untracked_count=0
   while IFS= read -r f; do
@@ -93,7 +107,9 @@ $untracked
 EOF
   added_lines="$(printf '%s\n%s\n' "$added_tracked" "$added_untracked")"
   # 件数は、HEAD と比べた 2 つの差分（ステージ済みと作業ツリー）のファイルごとの多い方を足す（二重に数えない）
-  added_count="$(( $( { git diff --cached --numstat HEAD 2>/dev/null; git diff --numstat HEAD 2>/dev/null; } | awk -F'\t' '$1 ~ /^[0-9]+$/ { if ($1 > m[$3]) m[$3] = $1 } END { s = 0; for (k in m) s += m[k]; print s }') + untracked_count ))"
+  ns_ix="$(git diff --cached --numstat HEAD 2>/dev/null)" || git_fail "git diff --cached --numstat HEAD"
+  ns_wt="$(git diff --numstat HEAD 2>/dev/null)" || git_fail "git diff --numstat HEAD"
+  added_count="$(( $( printf '%s\n%s\n' "$ns_ix" "$ns_wt" | awk -F'\t' '$1 ~ /^[0-9]+$/ { if ($1 > m[$3]) m[$3] = $1 } END { s = 0; for (k in m) s += m[k]; print s }') + untracked_count ))"
 fi
 
 file_count="$(printf '%s\n' "$files" | sed '/^$/d' | wc -l | tr -d ' ')"
