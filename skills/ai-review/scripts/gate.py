@@ -782,6 +782,69 @@ def devin_tmp_unsafe(path):
         p = os.path.dirname(p)
 
 
+# Codex は `exec review --ignore-user-config` で動かす（利用者の config.toml の MCP サーバー・notify を読ませない）。
+# この指定では提供元の設定も無視され、既定の OpenAI に送られるので、利用者の config.toml で効いている設定（最上位に、
+# profile で選んだ [profiles.<名前>] を重ねたもの）が OpenAI 以外へ送る形なら起動しない。提供元を
+# [model_providers.x] で定義しているだけ（選んでいない）なら通す。読めない・tomllib が無いときは止める。
+# --project（Codex の動く場所から / までのプロジェクトの .codex/config.toml）も同じ基準で見る。--ignore-user-config では
+# 読まれない（信頼の記録が利用者の設定にあるので、どのプロジェクトも信頼されていない扱いになる。codex 0.171.0 で実測）が、
+# 送り先を選んだつもりのリポジトリなので断る。
+# 止めるときは理由を 1 行出して終了コード 1。設定のファイルが 1 つも無ければ通す（既定の OpenAI）
+CODEX_SEND_KEYS = ("openai_base_url", "chatgpt_base_url", "forced_chatgpt_workspace_id")
+
+
+def cmd_codex_guard(a):
+    files = [("Codex の設定（config.toml）", a.config)] + [("プロジェクトの Codex の設定（%s）" % x, x) for x in a.project]
+    files = [(w, x) for w, x in files if os.path.exists(x)]
+    if not files:
+        sys.exit(0)
+    try:
+        import tomllib
+    except ImportError:
+        print("Codex の設定の送り先を確かめられない（python に tomllib が無い。3.11 以上が要る）")
+        sys.exit(1)
+    for where, path in files:
+        try:
+            with open(path, "rb") as f:
+                cfg = tomllib.load(f)
+        except Exception:
+            print("%s を読めない" % where)
+            sys.exit(1)
+        eff = {k: v for k, v in cfg.items() if k != "profiles"}
+        prof = cfg.get("profile")
+        if prof is not None:
+            profiles = cfg.get("profiles")
+            if not isinstance(prof, str) or not isinstance(profiles, dict) or not isinstance(profiles.get(prof), dict):
+                print("%s の profile で選んだプロファイルを確かめられない" % where)
+                sys.exit(1)
+            eff.update(profiles[prof])
+        bad = []
+        if eff.get("model_provider", "openai") != "openai":
+            bad.append("model_provider")
+        bad += [k for k in CODEX_SEND_KEYS if k in eff]
+        if bad:
+            print("%s で %s を指定している（--ignore-user-config では引き継げず、既定の OpenAI に送られる）" % (where, "・".join(bad)))
+            sys.exit(1)
+    sys.exit(0)
+
+
+# Devin を包む macOS の sandbox-exec のプロファイルを書く。許したプログラム（リンクとその実体）のほかは起動させない
+# （フック・MCP サーバー・プラグインは、どれも別のプログラムの起動で動く）。--with-python は、この python
+# （門番の git のパスの検査が使うもの）も許す。パスは JSON の文字列としてエスケープする
+def cmd_devin_sandbox(a):
+    names = []
+    progs = list(a.exe)
+    if a.with_python:
+        progs.append(sys.executable)
+    for x in progs:
+        for y in (x, os.path.realpath(x)):
+            if y not in names:
+                names.append(y)
+    lit = " ".join("(literal %s)" % json.dumps(x) for x in names)
+    with open(a.dst, "x", encoding="utf-8") as f:
+        f.write("(version 1)\n(allow default)\n(deny process-exec)\n(allow process-exec %s)\n" % lit)
+
+
 def cmd_devin_tmp_check(a):
     """危ない祖先があれば、その場所を出して終了コード 1"""
     r = devin_tmp_unsafe(a.path)
@@ -2028,6 +2091,15 @@ def main():
     pdc.add_argument("--dry", action="store_true")
     pdc.add_argument("--record", default="")
     pdc.set_defaults(fn=cmd_devin_cfg)
+    psb = sp.add_parser("devin-sandbox")
+    psb.add_argument("--dst", required=True)
+    psb.add_argument("--exe", action="append", required=True)
+    psb.add_argument("--with-python", action="store_true")
+    psb.set_defaults(fn=cmd_devin_sandbox)
+    pcg = sp.add_parser("codex-guard")
+    pcg.add_argument("--config", required=True)
+    pcg.add_argument("--project", action="append", default=[])
+    pcg.set_defaults(fn=cmd_codex_guard)
     ptc = sp.add_parser("devin-tmp-check")
     ptc.add_argument("--path", required=True)
     ptc.set_defaults(fn=cmd_devin_tmp_check)

@@ -968,5 +968,40 @@ o39="$(cd "$r39" && bash "$ESC" --local 2>/dev/null)"
 printf '%s' "$o39" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "my \"prod\".pem" in d["secret_paths"], d' 2>/dev/null && ok "--local の判定は、引用符を含む名前も秘密情報にする" || ng "引用符を含む名前（--local）: $o39"
 o39b="$(cd "$r39" && bash "$ESC" --base main 2>/dev/null)"
 printf '%s' "$o39b" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "b\\x.pem" in d["secret_paths"], d' 2>/dev/null && ok "branch の判定は、バックスラッシュを含む名前も秘密情報にする" || ng "バックスラッシュを含む名前（branch）: $o39b"
+# gate codex-guard: --ignore-user-config で無視される提供元の設定が効いていれば、Codex を起動しない
+cg(){ printf '%s\n' "$2" > "$T/cg.toml"; python3 -I "$GP" codex-guard --config "$T/cg.toml" >/dev/null 2>&1; r=$?; [ "$r" = "$1" ]; }
+cg 1 'model_provider = "azure"' && ok "codex-guard: 最上位で openai 以外の提供元を選んでいれば止める" || ng "codex-guard: 最上位の提供元"
+cg 1 'profile = "w"
+[profiles.w]
+model_provider = "ollama"' && ok "codex-guard: プロファイルで選んでいれば止める" || ng "codex-guard: プロファイルの提供元"
+cg 0 'profile = "w"
+model_provider = "azure"
+[profiles.w]
+model_provider = "openai"' && ok "codex-guard: プロファイルが openai に戻していれば通す" || ng "codex-guard: プロファイルの上書き"
+cg 0 '[model_providers.azure]
+name = "Azure"
+[profiles.x]
+model_provider = "azure"' && ok "codex-guard: 定義しているだけ（選んでいない）なら通す" || ng "codex-guard: 定義だけ"
+cg 1 'chatgpt_base_url = "https://example.invalid"' && cg 1 'forced_chatgpt_workspace_id = "w"' && cg 1 'profile = "w"
+[profiles.w]
+openai_base_url = "https://example.invalid"' && ok "codex-guard: openai_base_url・chatgpt_base_url・forced_chatgpt_workspace_id があれば止める" || ng "codex-guard: 送り先の設定"
+cg 1 'profile = "missing"' && ok "codex-guard: 選んだプロファイルが無ければ止める" || ng "codex-guard: 無いプロファイル"
+cg 1 'x = [' && ok "codex-guard: 読めなければ止める" || ng "codex-guard: 壊れた TOML"
+rm -f "$T/cg.toml"; python3 -I "$GP" codex-guard --config "$T/cg.toml" >/dev/null 2>&1 && ok "codex-guard: config.toml が無ければ通す（既定の OpenAI）" || ng "codex-guard: 無い config.toml"
+# プロジェクトの .codex/config.toml も同じ基準で見る（--ignore-user-config では読まれないが、送り先を選んだつもりのリポジトリなので断る）
+printf 'model_provider = "azure"\n' > "$T/cgp.toml"
+python3 -I "$GP" codex-guard --config "$T/none.toml" --project "$T/cgp.toml" >/dev/null 2>&1; [ $? = 1 ] && ok "codex-guard: プロジェクトの設定で提供元を選んでいれば止める" || ng "codex-guard: プロジェクトの提供元"
+printf '[model_providers.azure]\nname = "Azure"\n' > "$T/cgp.toml"
+python3 -I "$GP" codex-guard --config "$T/none.toml" --project "$T/cgp.toml" >/dev/null 2>&1 && ok "codex-guard: プロジェクトの設定が定義だけなら通す" || ng "codex-guard: プロジェクトの定義だけ"
+rm -f "$T/cgp.toml"
+# gate devin-sandbox: プログラムの起動を断り、許すものはリンクとその実体を JSON の文字列で書く
+mkdir -p "$T/sbx/a\"b"; printf '#!/bin/sh\n' > "$T/sbx/a\"b/real"; ln -sf "$T/sbx/a\"b/real" "$T/sbx/link"
+rm -f "$T/sbx/p.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/p.sb" --exe "$T/sbx/link" 2>/dev/null
+python3 -I - "$T/sbx/p.sb" "$T/sbx/link" <<'PY' && ok "devin-sandbox: (deny process-exec) と、リンクと実体の literal（JSON のエスケープ）だけを許す" || ng "devin-sandbox: $(cat "$T/sbx/p.sb" 2>/dev/null)"
+import json, os, sys
+t = open(sys.argv[1]).read().splitlines()
+lit = "(allow process-exec (literal %s) (literal %s))" % (json.dumps(sys.argv[2]), json.dumps(os.path.realpath(sys.argv[2])))
+assert t == ["(version 1)", "(allow default)", "(deny process-exec)", lit], t
+PY
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

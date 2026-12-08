@@ -71,11 +71,15 @@ DEVIN_CFG_DIRS=".devin .cognition .agents .windsurf"
 # 同じく、作業コピーの中にあれば Devin を起動しないファイル（MCP のサーバーの定義。.vscode/mcp.json なども名前で拾う）
 DEVIN_CFG_FILES=".mcp.json mcp.json"
 # リポジトリのプラグイン。devin 3000.16.16 の本体は、作業フォルダの .claude .cognition .agents .windsurf .devin .cursor .codex
-# .github .codeium .kiro などから .devin-plugin/plugin.json・.claude-plugin/plugin.json・plugin.json を探して読み込み、
-# フック・ルール・MCP サーバーを取り込みうる（本体の文字列 agent-ext/repo-plugins・DiscoverRepoPluginsRequest で確かめた）。
-# read_config_from で止まる根拠が無いので、作業コピーの中（大文字小文字を問わない）と、その上の階層の確認でこれらの名前が
-# 1 つでもあれば起動しない
-DEVIN_PLUGIN_NAMES=".devin-plugin .claude-plugin plugin.json"
+# .github .codeium .kiro などから、プラグインの定義（.devin-plugin/・.claude-plugin/・.cursor-plugin/・.codex-plugin/ の
+# plugin.json、plugin.json、gemini-extension.json、.gemini-extension-install.json）とマーケットプレイス（marketplace.json、
+# .agents/plugins/api_marketplace.json）を探して読み込み、フック・ルール・MCP サーバーを取り込みうる（本体の文字列
+# agent-ext/repo-plugins・DiscoverRepoPluginsRequest で確かめた）。read_config_from で止まる根拠が無いので、作業コピーの中
+# （大文字小文字を問わない）と、その上の階層の確認でこれらの名前が 1 つでもあれば起動しない
+# Devin を sandbox-exec で包むときに許すシェル。Devin のシェルの道具は bash を使い（devin 3000.16.16 で実測）、門番の git は
+# #!/bin/sh で動く（macOS の /bin/sh は /bin/bash を起動し直すので、両方が要る）。zsh は許さない
+DEVIN_SBX_SHELLS="/bin/sh /bin/bash"
+DEVIN_PLUGIN_NAMES=".devin-plugin .claude-plugin .cursor-plugin .codex-plugin plugin.json marketplace.json api_marketplace.json gemini-extension.json .gemini-extension-install.json"
 # 自前観点に許す道具（読み取り + 読み取り系の git サブコマンドのみ）と、明示的に禁じる道具。
 # Bash(git:*) にしない: `git -c core.fsmonitor=<cmd> status` などで任意のコマンドを実行でき、
 # git config で共有の .git/config（ai-review.skip、core.hooksPath）も書き換えられる（2026-09-23 に実測）。
@@ -311,7 +315,7 @@ cleanup_devin() {
   for d in ${devin_dirs[@]+"${devin_dirs[@]}"}; do case "$d" in */ai-review-devin.*) chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" ;; esac; done
   devin_dirs=()
 }
-cleanup_all() { cleanup_wt; cleanup_devin; codex_finish_homes; }
+cleanup_all() { cleanup_wt; cleanup_devin; }
 # 本体の ignore 済みの項目（node_modules、.env、ビルド成果物など）を worktree に用意する。
 # 共有の info/exclude には書かない。同じリポジトリの他の worktree（別ブランチで .gitignore が
 # 違うことがある）の見え方まで変わり、未追跡ファイルが git add -A から漏れうるため。
@@ -712,6 +716,8 @@ run_bg() {
 claude_bin="$(command -v claude || true)"
 codex_bin="$(command -v codex || true)"
 devin_bin="$(command -v devin || true)"
+# Devin は macOS の sandbox-exec で包む（devin と同じく、呼び出し側の PATH から探す）
+devin_sbx="$(command -v sandbox-exec || true)"
 # ダミー実行ではコマンドが無くても起動の組み立てを試せるようにする
 if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ]; then
   [ -n "$claude_bin" ] || claude_bin="claude"
@@ -729,14 +735,6 @@ for d in "$tmp_root"/ai-review-devin.*; do
   chmod -R u+w "$d" 2>/dev/null; rm -rf "$d"; reclaimed_devin=1
 done
 [ -z "${reclaimed_devin:-}" ] || git worktree prune >/dev/null 2>&1
-# SIGKILL などで残った Codex の一時の CODEX_HOME も回収する（書き戻しはしない）
-for d in "$tmp_root"/ai-review-codex.*; do
-  { [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; } || continue
-  opid="${d##*/ai-review-codex.}"; opid="${opid%%.*}"
-  case "$opid" in ''|*[!0-9]*) continue ;; esac
-  { kill -0 "$opid" 2>/dev/null || ps -p "$opid" >/dev/null 2>&1; } && continue
-  rm -rf "$d"
-done
 # 止められたら、起動したレビュアーを止めて一時の worktree・フォルダを片付ける（--local でも Devin の一時フォルダがある）
 trap cleanup_all EXIT
 trap 'on_signal 143' TERM
@@ -767,100 +765,31 @@ tree_cfg_dir() {
   return 1
 }
 # 純正の Codex review を起動する（独自の指示は渡さない）。<name> <model>
-# Codex は空の CODEX_HOME（0700 の一時フォルダ。config.toml は空、auth.json は本物へのリンク）で動かす。
-# -c mcp_servers={} では利用者が設定した MCP サーバーが消えない（codex 0.171.0 の mcp list で確かめた）ため。
-# 起動前に本物の auth.json の sha256 を控え、終わったら（codex_finish_homes）トークンの更新だけを書き戻す
-codex_real_home="${CODEX_HOME:-$HOME/.codex}"; codex_real_home="${codex_real_home%/}"
-codex_homes=""
-codex_make_home() {  # <name>。作ったフォルダを codex_home に置く
-  local v h a rd ra; v="$(vn "$1")"; codex_home=""
-  h="$(mktemp -d "$tmp_root/ai-review-codex.$$.XXXXXX" 2>/dev/null)" || return 1
-  codex_homes="$codex_homes $1"; eval "cxh_$v=\$h"
-  chmod 700 "$h" && : > "$h/config.toml" || return 1
-  # 錠は本物の CODEX_HOME（リンクを解決した実体）に置かれる。書き戻し先は本物の auth.json の実体（リンクなら行き先）
-  rd="$(cd "$codex_real_home" 2>/dev/null && pwd -P)" || rd=""
-  a="$codex_real_home/auth.json"
-  if [ -n "$rd" ] && [ -f "$rd/auth.json" ]; then
-    ra="$("$py" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$rd/auth.json" 2>/dev/null)" || return 1
-    [ -n "$ra" ] && ln -s "$ra" "$h/auth.json" || return 1
-    eval "cxrd_$v=\$rd; cxra_$v=\$ra; cxsha_$v=\$(file_sha256 \"\$ra\")"
-  fi
-  codex_home="$h"
-}
-# Codex が auth.json のリンクを普通のファイルに置き換えていたら（トークンの更新）、本物に書き戻す。
-# Codex CLI は auth.json を書くとき、CODEX_HOME の auth.lock を待って取り、続けて auth.json.lock を取る（0.171.0 で実測。
-# auth.lock を握られると待ち続け、auth.json.lock を握られると 5 秒で諦める）。書き戻しも本物の CODEX_HOME で同じ順に
-# 同じ錠（flock）を取り、握ったまま「本物が起動前から変わっていないか」を比べてから、同じフォルダの一時ファイル（0600、fsync）を
-# os.replace で置き換える。書き戻すのは、中身が認証の形（tokens か OPENAI_API_KEY を持つ JSON の object）のときだけ。
-# 錠を待つのは最大 AI_REVIEW_CODEX_LOCK_WAIT 秒（既定 10。テストだけが変える）。書き戻せなければ WARN を残す。最後にフォルダを消す
-codex_finish_homes() {
-  local n v h sha rd ra why
-  for n in $codex_homes; do
-    v="$(vn "$n")"; eval "h=\${cxh_$v:-}; sha=\${cxsha_$v:-}; rd=\${cxrd_$v:-}; ra=\${cxra_$v:-}"
-    [ -n "$h" ] && [ -d "$h" ] || continue
-    if [ -f "$h/auth.json" ] && [ ! -L "$h/auth.json" ]; then
-      if [ -z "$sha" ] || [ -z "$rd" ] || [ -z "$ra" ]; then
-        why="起動前の本物の auth.json を控えていない"
-      else
-        why="$("$py" -I - "$h/auth.json" "$ra" "$rd" "$sha" "${AI_REVIEW_CODEX_LOCK_WAIT:-10}" <<'PYEOF' 2>&1
-import fcntl, hashlib, json, os, sys, tempfile, time
-src, real, home, want, wait = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
-def fail(m):
-    print(m)
-    sys.exit(1)
-try:
-    data = open(src, "rb").read()
-    obj = json.loads(data)
-except Exception:
-    fail("更新された中身が JSON として読めない")
-if not isinstance(obj, dict) or not ({"tokens", "OPENAI_API_KEY"} & set(obj)):
-    fail("更新された中身が認証の形（tokens か OPENAI_API_KEY を持つ object）でない")
-held = []
-for name in ("auth.lock", "auth.json.lock"):
-    try:
-        fd = os.open(os.path.join(home, name), os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError:
-        fail("本物の CODEX_HOME に錠（%s）を作れない" % name)
-    end = time.time() + wait
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except BlockingIOError:
-            if time.time() > end:
-                fail("本物の Codex が認証の錠（%s）を握っている" % name)
-            time.sleep(0.1)
-    held.append(fd)
-try:
-    cur = hashlib.sha256(open(real, "rb").read()).hexdigest()
-except OSError:
-    fail("本物の auth.json を読めない")
-if cur != want:
-    fail("本物の auth.json が実行中に変わった")
-tmp = None
-try:
-    fd, tmp = tempfile.mkstemp(prefix=".auth.json.ai-review.", dir=os.path.dirname(real))
-    os.fchmod(fd, 0o600)
-    rest = data
-    while rest:
-        rest = rest[os.write(fd, rest):]
-    os.fsync(fd)
-    os.close(fd)
-    os.replace(tmp, real)
-except Exception:
-    if tmp:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-    fail("本物の auth.json に書き込めない")
-PYEOF
-)" && why=""
-      fi
-      [ -n "$why" ] && echo "WARN $n Codex が更新した auth.json を本物に書き戻さなかった（${why}。codex login status で確かめる）" >> "$status"
-    fi
-    rm -rf "$h"; eval "cxh_$v="
+# Codex は `exec review --ignore-user-config` で動かす。利用者の config.toml（MCP サーバー・notify・プロファイルなど）を
+# 読ませず、認証は本物の CODEX_HOME を Codex 自身が使う（トークンの更新も本物の錠のもとで Codex が書く）。
+# -c mcp_servers={} では利用者の MCP サーバーが消えない（codex 0.171.0 の mcp list で確かめた）ため。
+# --ignore-user-config は提供元の設定も無視して既定の OpenAI に送るので、効いている設定が OpenAI 以外へ送る形なら
+# 起動しない（gate.py codex-guard）
+codex_real_cfg="${CODEX_HOME:-$HOME/.codex}"; codex_real_cfg="${codex_real_cfg%/}/config.toml"
+# 送り先の設定を確かめる（gate.py codex-guard）。見るのは利用者の config.toml と、Codex の動く場所（run_cwd）から / までの
+# プロジェクトの .codex/config.toml。どれも無ければ python なしで通す。あれば tomllib のある python（python3.14〜3.11、
+# python3 の順に、import tomllib が通る最初のもの。macOS の python3 は 3.9 で tomllib が無い）で読む。止めるなら理由を出して 1
+codex_guard() {
+  local args=() d c p gp="" have=0
+  [ -e "$codex_real_cfg" ] && have=1
+  d="$(cd "$run_cwd" 2>/dev/null && pwd -P)" || { echo "Codex の動く場所を確かめられない"; return 1; }
+  while :; do
+    [ -e "$d/.codex/config.toml" ] && { args+=(--project "$d/.codex/config.toml"); have=1; }
+    [ "$d" = / ] && break
+    d="$(dirname "$d")"
   done
+  [ $have -eq 1 ] || return 0
+  for c in python3.14 python3.13 python3.12 python3.11 python3; do
+    p="$(command -v "$c" 2>/dev/null)" || continue
+    if "$p" -I -c 'import tomllib' 2>/dev/null; then gp="$p"; break; fi
+  done
+  [ -n "$gp" ] || { echo "Codex の設定の送り先を確かめられない（tomllib のある python 3.11 以上が無い）"; return 1; }
+  "$gp" -I "$gate_py" codex-guard --config "$codex_real_cfg" ${args[@]+"${args[@]}"} 2>/dev/null
 }
 start_codex() {
   local name="$1" model="$2"
@@ -873,15 +802,18 @@ start_codex() {
   # 検査するのは Codex が動く木の直下（サブディレクトリから起動しても、直下の設定が読まれうる）
   # 起動位置から木の直下までの各階層を見る（途中の階層の .codex/ も読まれうる）
   if tree_cfg_dir .codex >/dev/null; then echo "UNAVAILABLE $name (codex disabled: レビュー対象に .codex/ がある)" >> "$status"; return; fi
-  if ! codex_make_home "$name"; then echo "UNAVAILABLE $name (codex disabled: Codex 用の空の CODEX_HOME を作れない)" >> "$status"; return; fi
+  local why
+  if ! why="$(codex_guard)"; then
+    echo "UNAVAILABLE $name (codex disabled: ${why:-Codex の設定の送り先を確かめられない})" >> "$status"; return
+  fi
   if [ "$mode" = "local" ]; then
-    run_bg "$name" env CODEX_HOME="$codex_home" "$codex_bin" exec review --uncommitted --skip-git-repo-check \
+    run_bg "$name" "$codex_bin" exec review --ignore-user-config --uncommitted --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
         -o "$out/$name.last"
   else
     [ -n "$base" ] || { echo "base ref not found for codex --base" >> "$status"; }
     # 比較元は、秘密情報の判定に使ったのと同じ SHA を渡す（名前を渡すと、その間の fetch で範囲がずれる）
-    run_bg "$name" env CODEX_HOME="$codex_home" "$codex_bin" exec review --base "${base_sha:-$base}" --skip-git-repo-check \
+    run_bg "$name" "$codex_bin" exec review --ignore-user-config --base "${base_sha:-$base}" --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
         -o "$out/$name.last"
   fi
@@ -959,7 +891,7 @@ try:
     sys.exit(r.returncode)
 except Exception as e:
     sys.stderr.write("devin: %s\n" % e)
-    sys.exit(1)' "$dir/home" "$lim" env -i "${e[@]}" "$dir/dvbin/devin" "$@" > "$of" 2>>"$log" &
+    sys.exit(1)' "$dir/home" "$lim" env -i "${e[@]}" "$devin_sbx" -f "$dir/devin-only.sb" "$dir/dvbin/devin" "$@" > "$of" 2>>"$log" &
   ap=$!
   devin_pgs="$devin_pgs $ap"
   wait "$ap"; rc=$?
@@ -1117,6 +1049,41 @@ devin_cfg_below() {
   [ -n "$o" ] && printf '%s\n' "$o"
   return 0
 }
+# Devin が置き換えた認証のファイル（<一時フォルダ>/data/devin/credentials.toml）を本物へ書き戻す。本物が起動前に控えた値
+# （creds-before.toml）のままのときだけ、同じフォルダの一時ファイル（0600、fsync）を os.replace で置き換える。
+# 置き換わった中身が控えと同じなら何もしない。値は出力しない。<name> <一時フォルダ>
+devin_cred_sync() {
+  local cb; eval "cb=\${dvcb_$(vn "$1"):-}"
+  [ -n "$cb" ] && [ -f "$cb" ] || return 1
+  "$py" -I - "$2/data/devin/credentials.toml" "$cb" "$devin_data_real/devin/credentials.toml" <<'PYEOF' 2>/dev/null
+import os, sys, tempfile
+pc, before, real = sys.argv[1], sys.argv[2], sys.argv[3]
+new = open(pc, "rb").read()
+old = open(before, "rb").read()
+if new == old:
+    sys.exit(0)
+if not new.strip() or len(new) > 65536:
+    sys.exit(1)
+target = os.path.realpath(real)
+if open(target, "rb").read() != old:
+    sys.exit(1)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".credentials.ai-review.")
+try:
+    os.fchmod(fd, 0o600)
+    rest = new
+    while rest:
+        rest = rest[os.write(fd, rest):]
+    os.fsync(fd)
+    os.close(fd)
+    os.replace(tmp, target)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.exit(1)
+PYEOF
+}
 # 伏せ字に使う認証のファイルの引数（今のものと、devin auth status の前に取った写し）を NUL 区切りで出す。<name>
 devin_secret_args0() {
   local cb v; v="$(vn "$1")"; eval "cb=\${dvcb_$v:-}"
@@ -1154,6 +1121,18 @@ devin_git_via_gate() {
     [ -x "$sh" ] || continue
     r="$(cd "$2" && env -i "${e[@]}" "$sh" -c 'command -v git' 2>/dev/null)"
     [ "$r" = "$1/bin/git" ] || { echo "$sh: ${r:-（見つからない）}"; return 1; }
+  done
+  return 0
+}
+# sandbox-exec で包んだ Devin の環境（devin_env・env -i・動く場所・devin.sb）で、許したシェルから門番の git が動くかを確かめる。
+# 動かなければ、そのシェルを出す。<一時フォルダ> <動く場所>
+devin_git_in_sbx() {
+  local e=() a sh r
+  while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$1")
+  for sh in $DEVIN_SBX_SHELLS; do
+    [ -x "$sh" ] || continue
+    r="$(cd "$2" && env -i "${e[@]}" "$devin_sbx" -f "$1/devin.sb" "$sh" -c 'git rev-parse --is-inside-work-tree' 2>/dev/null)"
+    [ "$r" = true ] || { echo "$sh"; return 1; }
   done
   return 0
 }
@@ -1241,6 +1220,7 @@ devin_unavailable() {
     esac
   fi
   [ -n "$devin_bin" ] || { echo "devin not found"; return; }
+  [ -n "$devin_sbx" ] || { echo "sandbox-exec が無い（Devin 本体と門番の git のほかのプログラムの起動を止められない）"; return; }
   # Devin がリンクを解決した実体のフォルダを PATH に置いても、門番の git より先に本物の git が見つからないように
   if [ "${AI_REVIEW_DRY_RUN:-0}" != "1" ]; then
     f="$("$py" -I -c 'import os, sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$devin_bin" 2>/dev/null)"
@@ -1319,7 +1299,9 @@ prep_devin() {
       fi
       mkdir -p "$d/home" "$d/cfg/devin" "$d/tmp" "$d/dvbin"
       ln -s "$devin_bin" "$d/dvbin/devin" 2>>"$log"
-      if ! devin_make_cfg "$d/cfg/devin/config.json" "$model" "$d/config.record.json" "$log"; then
+      if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" 2>>"$log"; then
+        why="sandbox-exec のプロファイルを作れない"
+      elif ! devin_make_cfg "$d/cfg/devin/config.json" "$model" "$d/config.record.json" "$log"; then
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
       elif ! devin_link_creds "$d"; then
         why="Devin にログインしていない（認証のファイル ${devin_data_real}/devin/credentials.toml が無い）"
@@ -1397,7 +1379,10 @@ seal_devin() {
   [ "$st" = ready ] || return 0
   eval "d=\$dvd_$v; ws=\$dvws_$v"
   # 門番の git（PATH の先頭）。書けなければ切り替える
-  if ! "$py" -I "$gate_py" devin-gitwrap --dst "$d/bin/git" --git "$(command -v git)" --git-dir "$ws/.git" --work-tree "$ws" 2>/dev/null; then
+  # 門番が呼ぶ本物の git は、git の本体（--exec-path の git）にする。PATH の git がラッパー（macOS の /usr/bin/git は xcrun を
+  # 通して Xcode の git を起動し直す）だと、sandbox-exec で包んだ中では起動し直しが止められる
+  local rg; rg="$(git --exec-path 2>/dev/null)/git"; [ -x "$rg" ] || rg="$(command -v git)"
+  if ! "$py" -I "$gate_py" devin-gitwrap --dst "$d/bin/git" --git "$rg" --git-dir "$ws/.git" --work-tree "$ws" 2>/dev/null; then
     devin_fallback_line "$name" "門番の git を置けない"; eval "dvst_$v=fallback"; return 0
   fi
   # テスト用: Devin の空の HOME の .zshenv で PATH を置き換える（シェルの初期化ファイルが門番を飛ばす形のふり）
@@ -1407,6 +1392,16 @@ seal_devin() {
   eval "dcwd0=\${dvc_$v:-\$ws}"
   if ! gv="$(devin_git_via_gate "$d" "$dcwd0")"; then
     devin_fallback_line "$name" "Devin の環境のシェルが git を門番に引かない（${gv}）"; eval "dvst_$v=fallback"; return 0
+  fi
+  # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
+  # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --exe "$d/dvbin/devin" --exe "$devin_bin" \
+      $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
+    devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
+  fi
+  # 包んだ環境で、シェルから門番の git が動くかを起動の前に確かめる（動かなければ Devin は差分を読めない）
+  if ! gv="$(devin_git_in_sbx "$d" "$dcwd0")"; then
+    devin_fallback_line "$name" "sandbox-exec で包んだ環境で門番の git が動かない（${gv}）"; eval "dvst_$v=fallback"; return 0
   fi
   # 作業コピーは読み取り専用にする（指示の差し込みで .devin/ などを途中で作らせない。git show などの読み取りは動く）
   chmod -R a-w "$ws" "$d/bin" "$d/dvbin" 2>/dev/null
@@ -1437,7 +1432,7 @@ launch_devin() {
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
   # 渡ると、env -i の隔離が効かない
   # --permission-mode normal: 許可した git の読み取り以外のシェルは断る（autonomous にしない。上の説明）
-  run_bg "$name" "${devin_wrap[@]}" env -i "${e[@]}" "$d/dvbin/devin" --model "$model" --process-model in-process --permission-mode normal \
+  run_bg "$name" "${devin_wrap[@]}" env -i "${e[@]}" "$devin_sbx" -f "$d/devin.sb" "$d/dvbin/devin" --model "$model" --process-model in-process --permission-mode normal \
       --respect-workspace-trust false --export "$d/$name.export.json" --prompt-file "$d/$name.prompt.md" -p
   bg_cwd=""; bg_out=""
 }
@@ -1560,10 +1555,10 @@ for n in $names; do
   reap_devin_pg "$p"   # 検査の前に、グループの残りを止める（検査の後に書き足させない）
   # 生の出力は一時フォルダにある。認証の値を伏せてから出力先へ移す（仕込まれた指示で読ませて書かせる経路）
   eval "dd=\${dvd_$(vn "$n"):-}"
-  # Devin がトークンを更新するときに、認証のファイルのリンクを普通のファイルに置き換えていたら知らせる（更新後の値は一時フォルダに
-  # しか無く、後片づけで消える。本物の認証のファイルには書き戻さないので、次の実行でログインし直しが要ることがある）
-  if [ -n "$dd" ] && [ -f "$dd/data/devin/credentials.toml" ] && [ ! -L "$dd/data/devin/credentials.toml" ]; then
-    echo "WARN $n Devin が認証のファイルのリンクを普通のファイルに置き換えた（更新したトークンは本物の認証のファイルに書き戻されない。次に devin auth status で確かめる）" >> "$status"
+  # Devin がトークンを更新するときに、認証のファイルのリンクを普通のファイルに置き換えていたら、本物に書き戻す（更新後の値は
+  # 一時フォルダにしか無く、後片づけで消える）。書き戻せなければ知らせる
+  if [ -n "$dd" ] && [ -f "$dd/data/devin/credentials.toml" ] && [ ! -L "$dd/data/devin/credentials.toml" ] && ! devin_cred_sync "$n" "$dd"; then
+    echo "WARN $n Devin が認証のファイルのリンクを普通のファイルに置き換えたが、本物に書き戻さなかった（本物も実行中に変わったか、起動前の値を控えていない。次に devin auth status で確かめる）" >> "$status"
   fi
   sfa=(); while IFS= read -r -d '' a; do sfa+=("$a"); done < <(devin_secret_args0 "$n")
   rr=0; "$py" -I "$gate_py" devin-redact ${redact_opt[@]+"${redact_opt[@]}"} "${sfa[@]}" "$dd/$n.md" "$dd/$n.err" 2>/dev/null || rr=$?

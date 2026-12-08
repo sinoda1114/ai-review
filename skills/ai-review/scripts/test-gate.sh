@@ -20,7 +20,7 @@ safe_tmp_base() {
     # 祖先に Devin の設定のディレクトリがある場所では、Devin を使わずに切り替わるので候補にしない
     d="$(cd "$b" 2>/dev/null && pwd -P)" || continue; bad=""
     while :; do
-      for n in .devin .cognition .agents .windsurf .devin-plugin .claude-plugin plugin.json; do [ -e "$d/$n" ] && bad=1; done
+      for n in .devin .cognition .agents .windsurf .devin-plugin .claude-plugin plugin.json .cursor-plugin .codex-plugin marketplace.json api_marketplace.json gemini-extension.json .gemini-extension-install.json; do [ -e "$d/$n" ] && bad=1; done
       [ "$d" = / ] && break; d="$(dirname "$d")"
     done
     [ -z "$bad" ] || continue
@@ -42,7 +42,7 @@ unset AI_REVIEW_BYPASS AI_REVIEW_DRY_TABLE_MISSING AI_REVIEW_DRY_VERDICT AI_REVI
 export AI_REVIEW_DRY_SLEEP=0
 # Devin の設定と認証は一時フォルダの下を見る（開発者の本物の ~/.config/devin・~/.local/share/devin を読まない）
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
-# Codex の本物の CODEX_HOME（auth.json）にも触れない
+# Codex の本物の CODEX_HOME（config.toml の提供元の判定）にも触れない
 export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
 # ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない
 HANG=$((7000000 + $$)); export AI_REVIEW_DRY_HANG=$HANG
@@ -104,8 +104,8 @@ grep -q -- "Bash(git \*--contents\*)" .review-reports/r1/own-review.md && ok "gi
 grep -q -- "--setting-sources  --safe-mode --strict-mcp-config" .review-reports/r1/own-review.md && ok "ユーザー・プロジェクトの設定（allow・フック・CLAUDE.md）と MCP を読ませない" || ng "設定の隔離"
 grep -q -- "--disallowedTools .*Bash(git \*--output\*)" .review-reports/r1/own-review.md && ok "git の --output（ファイル書き込み）を位置に関係なく拒む" || ng "--output の拒否"
 grep -q -- '-m gpt-6.2-sol -c model_reasoning_effort="high"' .review-reports/r1c/codex-review.md && ok "codex-review は gpt-6.2-sol / high の純正 review（独自の指示なし）" || ng "codex のモデル"
-grep -q -- "exec review --base $(git rev-parse origin/main) --skip-git-repo-check" .review-reports/r1c/codex-review.md && ok "Codex に比較元を渡す（秘密情報の判定と同じ SHA）" || ng "codex の比較元: $(grep -o 'exec review --base [^ ]*' .review-reports/r1c/codex-review.md)"
-grep -q -- '-c notify=\[\]' .review-reports/r1c/codex-review.md && grep -q -- 'env CODEX_HOME=' .review-reports/r1c/codex-review.md && ok "Codex のプロジェクト設定（notify）を打ち消し、空の CODEX_HOME で動かす" || ng "codex の設定の打ち消し"
+grep -q -- "exec review --ignore-user-config --base $(git rev-parse origin/main) --skip-git-repo-check" .review-reports/r1c/codex-review.md && ok "Codex に比較元を渡す（秘密情報の判定と同じ SHA）" || ng "codex の比較元: $(grep -o 'exec review --ignore-user-config --base [^ ]*' .review-reports/r1c/codex-review.md)"
+grep -q -- '-c notify=\[\]' .review-reports/r1c/codex-review.md && grep -q -- 'review --ignore-user-config ' .review-reports/r1c/codex-review.md && ok "Codex のプロジェクト設定（notify）を打ち消し、利用者の config.toml を読ませない" || ng "codex の設定の打ち消し"
 grep -q -- '-c project_doc_max_bytes=0' .review-reports/r1c/codex-review.md && ok "Codex にレビュー対象の AGENTS.md を読ませない（指示で指摘を消されないように）" || ng "AGENTS.md を読ませない設定が無い"
 [ -f .review-reports/r1/code-review.md ] && ng "v2 の /code-review を起動した" || ok "ECC の /code-review を使わない"
 grep -q '/code-review\|/security-review' .review-reports/r1/own-review.md && ng "スラッシュコマンドを渡した" || ok "スラッシュコマンドではなく本文を渡す"
@@ -121,7 +121,7 @@ echo z > c.txt
 run --out .review-reports/r1l --local
 run --out .review-reports/r1lc --local --no-devin
 grep -qx '対象: 未コミットの変更（ステージ済み・未ステージ・未追跡）' .review-reports/r1l/own-review.prompt.md && ok "--local の対象行" || ng "--local の対象行"
-grep -q -- 'exec review --uncommitted' .review-reports/r1lc/codex-review.md && ok "--local の Codex は --uncommitted" || ng "--local の codex"
+grep -q -- 'exec review --ignore-user-config --uncommitted' .review-reports/r1lc/codex-review.md && ok "--local の Codex は --uncommitted" || ng "--local の codex"
 grep -qx 'c.txt' .review-reports/r1l/changed-files.txt && ok "--local の変更ファイルに未追跡を含む" || ng "未追跡が一覧に無い"
 : > empty.txt; printf '\n\n' > nl.txt
 run --out .review-reports/r1e --local
@@ -1258,7 +1258,7 @@ for c in .devin .cognition .agents .windsurf; do
   G rm -rq "$c"; G commit -qm "uncfg $c"
 done
 # リポジトリのプラグイン（Devin の本体が探して読み込む。フックや MCP サーバーが入りうる）があれば切り替える
-for c in .devin-plugin .claude-plugin; do
+for c in .devin-plugin .claude-plugin .cursor-plugin .codex-plugin; do
   mkdir -p "$c"; echo '{}' > "$c/plugin.json"; G add -A; G commit -qm "plg $c"
   run --out ".review-reports/dvp$c"
   grep -q "^FALLBACK devin-review -> codex-review (.*$c" ".review-reports/dvp$c/status.txt" && ! grep -q '^started devin' ".review-reports/dvp$c/status.txt" && ok "レビュー対象に $c/ があれば Devin を起動せず Codex に切り替える" || ng "dvp$c: $(cat ".review-reports/dvp$c/status.txt")"
@@ -1268,6 +1268,12 @@ mkdir -p tools/x; echo '{}' > tools/x/Plugin.JSON; G add -A; G commit -qm plgjso
 run --out .review-reports/dvp-json
 grep -q '^FALLBACK devin-review -> codex-review (.*Plugin.JSON' .review-reports/dvp-json/status.txt && ! grep -q '^started devin' .review-reports/dvp-json/status.txt && ok "作業コピーのどこかに plugin.json（大文字小文字を問わない）があれば切り替える" || ng "dvp-json: $(cat .review-reports/dvp-json/status.txt)"
 G rm -rq tools; G commit -qm unplgjson
+for f in marketplace.json API_Marketplace.json gemini-extension.json .gemini-extension-install.json; do
+  mkdir -p tools/y; echo '{}' > "tools/y/$f"; G add -A; G commit -qm "plg $f"
+  run --out ".review-reports/dvpf$f"
+  grep -q "^FALLBACK devin-review -> codex-review (.*$f" ".review-reports/dvpf$f/status.txt" && ! grep -q '^started devin' ".review-reports/dvpf$f/status.txt" && ok "作業コピーに $f があれば切り替える" || ng "dvpf$f: $(cat ".review-reports/dvpf$f/status.txt")"
+  G rm -rq tools; G commit -qm "unplg $f"
+done
 mkdir -p src/m/.devin src/m/x; echo x > src/m/.devin/config.json; echo 1 > src/m/x/f; G add -A; G commit -qm middevin
 ( cd src/m/x && AI_REVIEW_DRY_RUN=1 bash "$RR" --out ../../../.review-reports/dvc-mid >/dev/null 2>&1 )
 grep -q '^FALLBACK devin-review -> codex-review (レビュー対象に .devin/ がある)' .review-reports/dvc-mid/status.txt && ok "起動位置から木の直下までの途中の .devin/ も検出する" || ng "dvc-mid: $(cat .review-reports/dvc-mid/status.txt)"
@@ -1376,22 +1382,43 @@ cat > "$T/fbd/devin" <<'SH'
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-hang ]; then echo $$ > FAKE_DIR/fake-auth.pid; exec sleep 40; fi
 # 一覧はレビューと同じ in-process の側で取る。引数がちょうど「plugins list --process-model in-process」のときだけ空と答える
 if [ "$1" = plugins ] && [ "$*" != "plugins list --process-model in-process" ]; then pwd > FAKE_DIR/fake-plugins.log; printf 'Installed plugins:\n  org-hooks (managed, daemon)\n'; exit 0; fi
-if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fake-plugins ]; then printf 'Installed plugins:\n  org-hooks (managed)\n'; elif [ -e FAKE_DIR/fake-plugins-fail ]; then echo "No plugins installed."; exit 1; else echo "No plugins installed."; fi; exit 0; fi
+if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fake-plugins ]; then printf 'Installed plugins:\n  org-hooks (managed)\n'; elif [ -e FAKE_DIR/fake-plugins-fail ]; then echo "No plugins installed."; exit 1; else [ -e FAKE_DIR/fake-plugins-stderr ] && echo "warning: update available" >&2; echo "No plugins installed."; fi; exit 0; fi
 # 認証の確認の途中で、リンクを更新後の普通のファイルに置き換え、その値をエラー出力に出してから失敗する
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-rotate ]; then rm -f ../data/devin/credentials.toml; printf 'token = "RotatedAuthToken0123456789"\n' > ../data/devin/credentials.toml; echo "refreshed RotatedAuthToken0123456789" >&2; echo "Not logged in"; exit 0; fi
 if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; fi; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
 # レビューの途中でトークンを更新し、リンクを普通のファイルに置き換える（rename で差し替える書き方のふり）
 if [ -e FAKE_DIR/fake-run-rotate ]; then rm -f "$XDG_DATA_HOME/devin/credentials.toml"; printf 'token = "RotatedRunToken0123456789"\n' > "$XDG_DATA_HOME/devin/credentials.toml"; fi
+if [ -e FAKE_DIR/fake-run-rotate-real ]; then printf 'token = "OtherUpdate0123456789"\n' > FAKE_DIR/xdata/devin/credentials.toml; fi
 e=""; while [ $# -gt 0 ]; do [ "$1" = --export ] && e="$2"; shift; done
 printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git diff"}}]}]}\n' > "$e"
 echo "No problems found."
 SH
 sed -i.bak "s|FAKE_DIR|$T|g" "$T/fbd/devin"; rm -f "$T/fbd/devin.bak"; chmod +x "$T/fbd/devin"; ln -sf "$T/fbd/devin" "$T/fb/devin";   # env -i で環境変数は届かないので、記録の場所は書き込んでおく
  ln -sf "$(command -v python3)" "$T/fb/python3"; ln -sf "$(command -v git)" "$T/fb/git"
+# 偽の sandbox-exec: 受け取ったプロファイルと起動するものを控えて、包まずに起動する
+cat > "$T/fb/sandbox-exec" <<'SH'
+#!/bin/sh
+[ "$1" = -f ] && cat "$2" > "FAKE_DIR/fake-sbx-$$.sb" 2>/dev/null
+shift 2; printf '%s\n' "$*" >> FAKE_DIR/fake-sbx.log
+exec "$@"
+SH
+sed -i.bak "s|FAKE_DIR|$T|g" "$T/fb/sandbox-exec"; rm -f "$T/fb/sandbox-exec.bak"; chmod +x "$T/fb/sandbox-exec"
 # claude・codex は PATH に入れない（/usr/bin と /bin には無い）。自前観点は未導入、Codex も無い状態で Devin だけを動かす
 XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake >/dev/null 2>&1
 st=.review-reports/dvfake/status.txt
+# Devin は sandbox-exec で包み、Devin 本体（と、レビューでは門番の git に至るまで）のほかはプログラムを起動させない
+dvreal="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/fbd/devin")"
+sb_rev="$(grep -l 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"; sb_only="$(grep -L 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"
+[ -n "$sb_rev" ] && grep -qx '(deny process-exec)' "$sb_rev" && grep -qF "(literal \"$dvreal\")" "$sb_rev" && grep -qF '(literal "/bin/bash")' "$sb_rev" && ! grep -qF '/bin/zsh' "$sb_rev" && ok "レビューの Devin のプロファイルは、プログラムの起動を断り、devin の実体・bash・門番の git だけを許す" || ng "レビューのプロファイル: $(cat "$sb_rev" 2>/dev/null)"
+[ -n "$sb_only" ] && grep -qx '(deny process-exec)' "$sb_only" && grep -qF "(literal \"$dvreal\")" "$sb_only" && ! grep -qF '/bin/sh' "$sb_only" && ok "auth status・plugins list の Devin のプロファイルは devin の実体だけを許す" || ng "devin だけのプロファイル: $(cat "$sb_only" 2>/dev/null)"
+grep -q 'dvbin/devin --model swe-2-1-high ' "$T/fake-sbx.log" 2>/dev/null && grep -q 'dvbin/devin plugins list --process-model in-process' "$T/fake-sbx.log" && grep -q 'dvbin/devin auth status' "$T/fake-sbx.log" && ok "レビュー・auth status・plugins list の devin を sandbox-exec で包んで起動する" || ng "sandbox-exec で包んでいない: $(cat "$T/fake-sbx.log" 2>/dev/null | cut -c1-200)"
+# sandbox-exec が無ければ Devin を起動せず Codex に切り替える
+mkdir -p "$T/nosbx"; for f in /usr/bin/*; do [ "${f##*/}" = sandbox-exec ] || ln -sf "$f" "$T/nosbx/${f##*/}"; done
+rm -f "$T/fb/sandbox-exec.off"; mv "$T/fb/sandbox-exec" "$T/fb/sandbox-exec.off"
+XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:$T/nosbx:/bin" "$BASH" "$RR" --out .review-reports/dvnosbx >/dev/null 2>&1
+mv "$T/fb/sandbox-exec.off" "$T/fb/sandbox-exec"
+grep -q '^FALLBACK devin-review -> codex-review (sandbox-exec が無い' .review-reports/dvnosbx/status.txt && ! grep -q '^started devin-review' .review-reports/dvnosbx/status.txt && ok "sandbox-exec が無ければ、Devin を起動せず切り替える" || ng "dvnosbx: $(cat .review-reports/dvnosbx/status.txt)"
 case "$(cat "$T/fake-auth.log" 2>/dev/null)" in */ai-review-devin.*/home) ok "devin auth status は Devin の一時フォルダ（空の HOME）で動かす" ;; *) ng "auth status の場所: $(cat "$T/fake-auth.log" 2>/dev/null)" ;; esac
 grep -q '^ok devin-review' "$st" && grep -qx 'MODEL devin-review swe-2-1-high' "$st" && [ ! -e .review-reports/dvfake/devin-review.export.json ] && ok "偽の devin: export は一時フォルダに書き、モデルの確認が通る" || ng "dvfake: $(cat "$st")"
 touch "$T/fake-notlogged"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake2 >/dev/null 2>&1
@@ -1401,6 +1428,9 @@ rm -f "$T/fake-notlogged"
 case "$(cat "$T/fake-plugins.log" 2>/dev/null)" in */ai-review-devin.*/home) ok "devin plugins list は Devin の一時フォルダ（空の HOME）で動かす" ;; *) ng "plugins list の場所: $(cat "$T/fake-plugins.log" 2>/dev/null)" ;; esac
 touch "$T/fake-plugins"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvplg >/dev/null 2>&1; rm -f "$T/fake-plugins"
 grep -q '^FALLBACK devin-review -> codex-review (Devin にプラグインが入っている' .review-reports/dvplg/status.txt && ! grep -q '^started devin-review' .review-reports/dvplg/status.txt && ok "プラグインが入っていれば Devin を起動せずに Codex に切り替える" || ng "dvplg: $(cat .review-reports/dvplg/status.txt)"
+# 一覧の標準エラーは比べない（標準出力だけがちょうど「No plugins installed.」なら通し、標準エラーは準備の記録に残す）
+touch "$T/fake-plugins-stderr"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvplg3 >/dev/null 2>&1; rm -f "$T/fake-plugins-stderr"
+grep -q '^ok devin-review' .review-reports/dvplg3/status.txt && ! grep -q '^FALLBACK devin-review' .review-reports/dvplg3/status.txt && ok "plugins list の標準エラーに何か出ても、標準出力だけで判定する" || ng "dvplg3: $(cat .review-reports/dvplg3/status.txt)"
 touch "$T/fake-plugins-fail"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvplg2 >/dev/null 2>&1; rm -f "$T/fake-plugins-fail"
 grep -q '^FALLBACK devin-review -> codex-review (Devin にプラグインが入っている' .review-reports/dvplg2/status.txt && ok "プラグインの一覧を取れない（終了コードが 0 でない）ときも切り替える" || ng "dvplg2: $(cat .review-reports/dvplg2/status.txt)"
 # 準備中（devin auth status の待ち）に止められたら、認証の確認も止めてすぐ終わる
@@ -1615,8 +1645,13 @@ grep -q '^cat:src/n8.py: N8' .review-reports/dvnp/devin-review.md 2>/dev/null &&
 touch "$T/fake-auth-rotate"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrot >/dev/null 2>&1; rm -f "$T/fake-auth-rotate"
 grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvrot/status.txt && [ -e .review-reports/dvrot/devin-review.setup.log ] && ! grep -rq 'RotatedAuthToken0123456789' .review-reports/dvrot && ok "準備に失敗したときの記録でも、更新後の認証の値を伏せる" || ng "dvrot: $(cat .review-reports/dvrot/status.txt) / $(grep -rl RotatedAuthToken .review-reports/dvrot)"
 # 終わった後に認証のファイルがリンクのままでなければ、status に WARN を残す
+cp "$T/xdata/devin/credentials.toml" "$T/creds-orig.toml"
 touch "$T/fake-run-rotate"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr >/dev/null 2>&1; rm -f "$T/fake-run-rotate"
-grep -q '^WARN devin-review .*認証のファイル' .review-reports/dvrr/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr && ok "Devin が認証のファイルのリンクを普通のファイルに置き換えたら、WARN を残す" || ng "dvrr: $(cat .review-reports/dvrr/status.txt)"
+grep -q 'RotatedRunToken0123456789' "$T/xdata/devin/credentials.toml" && [ ! -L "$T/xdata/devin/credentials.toml" ] && [ "$(stat -f %Lp "$T/xdata/devin/credentials.toml" 2>/dev/null || stat -c %a "$T/xdata/devin/credentials.toml")" = 600 ] && ! grep -q '^WARN devin-review .*認証' .review-reports/dvrr/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr && ok "Devin が認証のファイルのリンクを普通のファイルに置き換えたら、本物が起動前のままなら 0600 で書き戻す（値は出力に出さない）" || ng "dvrr: $(grep -c Rotated "$T/xdata/devin/credentials.toml") $(cat .review-reports/dvrr/status.txt)"
+cp "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml"
+touch "$T/fake-run-rotate" "$T/fake-run-rotate-real"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr3 >/dev/null 2>&1; rm -f "$T/fake-run-rotate" "$T/fake-run-rotate-real"
+grep -q 'OtherUpdate0123456789' "$T/xdata/devin/credentials.toml" && grep -q '^WARN devin-review .*認証' .review-reports/dvrr3/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr3 && ok "本物の認証も実行中に変わっていたら、書き戻さずに WARN を残す" || ng "dvrr3: $(cat .review-reports/dvrr3/status.txt)"
+cp "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml"
 XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr2 >/dev/null 2>&1
 ! grep -q '^WARN devin-review .*認証のファイル' .review-reports/dvrr2/status.txt && grep -q '^ok devin-review' .review-reports/dvrr2/status.txt && ok "認証のファイルがリンクのままなら WARN を残さない" || ng "dvrr2: $(cat .review-reports/dvrr2/status.txt)"
 # --local: 未追跡の一覧を取る git ls-files が失敗したら、欠けたコピーで Devin を起動しない
@@ -1667,48 +1702,66 @@ if [ -x /bin/zsh ]; then
   AI_REVIEW_DRY_FAIL="devin-review:shellpath" run --out .review-reports/dvsp
   grep -q '^FALLBACK devin-review -> codex-review (Devin の環境のシェルが git を門番に引かない（/bin/zsh' .review-reports/dvsp/status.txt && ! grep -q '^started devin-review' .review-reports/dvsp/status.txt && ok "Devin の環境のシェルが git を門番に引かなければ、起動せずに切り替える" || ng "dvsp: $(cat .review-reports/dvsp/status.txt)"
 fi
-# ---- Codex を空の CODEX_HOME で動かす（-c mcp_servers={} では利用者の MCP サーバーが消えないため）----
+# ---- Codex は --ignore-user-config で動かす（利用者の config.toml の MCP サーバー・notify を読ませない）----
 mkdir -p "$T/fcx" "$T/cxreal"; ln -sf "$(command -v python3)" "$T/fcx/python3"; ln -sf "$(command -v git)" "$T/fcx/git"
 cat > "$T/fcx/codex" <<'SH'
 #!/bin/sh
-printf '%s\n' "$CODEX_HOME" > FAKE_DIR/cx-home.log; printf '%s\n' "$*" > FAKE_DIR/cx-args.log
-{ [ -f "$CODEX_HOME/config.toml" ] && [ ! -s "$CODEX_HOME/config.toml" ] && echo empty; } > FAKE_DIR/cx-config.log
-{ [ -L "$CODEX_HOME/auth.json" ] && readlink "$CODEX_HOME/auth.json"; } > FAKE_DIR/cx-auth.log
-if [ -e FAKE_DIR/cx-rotate ]; then rm -f "$CODEX_HOME/auth.json"; cat FAKE_DIR/cx-rotate > "$CODEX_HOME/auth.json"; fi
-if [ -e FAKE_DIR/cx-rotate-real ]; then printf '{"tokens": "changed-by-other"}\n' > FAKE_DIR/cxreal/auth.json; fi
+printf '%s\n' "${CODEX_HOME-unset}" > FAKE_DIR/cx-home.log; printf '%s\n' "$*" > FAKE_DIR/cx-args.log
 o=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done
 [ -n "$o" ] && echo "No findings." > "$o"
 echo "No findings."
 SH
 sed -i.bak "s|FAKE_DIR|$T|g" "$T/fcx/codex"; rm -f "$T/fcx/codex.bak"; chmod +x "$T/fcx/codex"
-cxrun(){ printf '{"tokens": "orig"}\n' > "$T/cxreal/auth.json"; rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fcx:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out ".review-reports/$1" >/dev/null 2>&1; }
+cxrun(){ rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fcx:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out ".review-reports/$1" >/dev/null 2>&1; }
+printf '{"tokens": "orig"}\n' > "$T/cxreal/auth.json"; rm -f "$T/cxreal/config.toml"
 cxrun cxa
-ch="$(cat "$T/cx-home.log" 2>/dev/null)"
-[ -n "$ch" ] && [ "$ch" != "$T/cxreal" ] && [ "$(cat "$T/cx-config.log")" = empty ] && [ "$(cat "$T/cx-auth.log")" = "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/cxreal/auth.json")" ] && [ ! -e "$ch" ] && ok "Codex は空の config.toml と本物の auth.json へのリンクだけの CODEX_HOME で動き、終わったら消す" || ng "cxa: home=$ch config=$(cat "$T/cx-config.log" 2>/dev/null) auth=$(cat "$T/cx-auth.log" 2>/dev/null) $(cat .review-reports/cxa/status.txt)"
-grep -q '"orig"' "$T/cxreal/auth.json" && ! grep -q '^WARN.*auth.json' .review-reports/cxa/status.txt && ok "auth.json が置き換わらなければ、本物はそのまま" || ng "cxa: $(cat "$T/cxreal/auth.json")"
-[ -s "$T/cx-args.log" ] && ! grep -q 'mcp_servers' "$T/cx-args.log" && ok "効かない -c mcp_servers={} は付けない" || ng "codex の引数: $(cat "$T/cx-args.log" 2>/dev/null)"
-printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; cxrun cxb; rm -f "$T/cx-rotate"
-grep -q '"refreshed"' "$T/cxreal/auth.json" && [ "$(stat -f %Lp "$T/cxreal/auth.json" 2>/dev/null || stat -c %a "$T/cxreal/auth.json")" = 600 ] && ! grep -q '^WARN.*auth.json' .review-reports/cxb/status.txt && ok "auth.json が置き換わり、本物が変わっていなければ、0600 で書き戻す" || ng "cxb: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxb/status.txt)"
-printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; touch "$T/cx-rotate-real"; cxrun cxc; rm -f "$T/cx-rotate" "$T/cx-rotate-real"
-grep -q '"changed-by-other"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxc/status.txt && ok "本物の auth.json も変わっていたら、書き戻さずに WARN を残す" || ng "cxc: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxc/status.txt)"
-printf 'not json' > "$T/cx-rotate"; cxrun cxd; rm -f "$T/cx-rotate"
-grep -q '"orig"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxd/status.txt && ok "置き換わった auth.json が正しい JSON でなければ、書き戻さずに WARN を残す" || ng "cxd: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxd/status.txt)"
-# 中身は認証の形（tokens か OPENAI_API_KEY を持つ object）でなければ書き戻さない
-printf '{}\n' > "$T/cx-rotate"; cxrun cxe; rm -f "$T/cx-rotate"
-grep -q '"orig"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxe/status.txt && ok "置き換わった auth.json が {} なら、書き戻さずに WARN を残す" || ng "cxe: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxe/status.txt)"
-rm -f "$T/cxreal/auth.lock" "$T/cxreal/auth.json.lock"; printf '{"OPENAI_API_KEY": "k"}\n' > "$T/cx-rotate"; cxrun cxe2; rm -f "$T/cx-rotate"
-grep -q '"OPENAI_API_KEY"' "$T/cxreal/auth.json" && ! grep -q '^WARN.*auth.json' .review-reports/cxe2/status.txt && ok "OPENAI_API_KEY を持つ object なら書き戻す" || ng "cxe2: $(grep WARN .review-reports/cxe2/status.txt)"
-[ "$(stat -f %Lp "$T/cxreal/auth.lock" 2>/dev/null || stat -c %a "$T/cxreal/auth.lock")" = 600 ] && ok "書き戻しのときに作る錠のファイルは 0600" || ng "auth.lock の権限"
-# 本物の Codex と同じ錠（本物の CODEX_HOME の auth.lock → auth.json.lock）を握れなければ書き戻さない
-for lk in auth.lock auth.json.lock; do
-  rm -f "$T/cx-locked"
-  python3 -c 'import fcntl,os,sys,time
-fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); open(sys.argv[2],"w").close()
-end=time.time()+60
-while time.time()<end and os.path.exists(sys.argv[2]): time.sleep(0.1)' "$T/cxreal/$lk" "$T/cx-locked" & lpid=$!
-  i=0; while [ ! -e "$T/cx-locked" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
-  printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; AI_REVIEW_CODEX_LOCK_WAIT=1 cxrun "cxf-$lk"; rm -f "$T/cx-rotate" "$T/cx-locked"; wait $lpid 2>/dev/null
-  grep -q '"orig"' "$T/cxreal/auth.json" && grep -q "^WARN codex-review .*$lk" ".review-reports/cxf-$lk/status.txt" && ok "本物の Codex が $lk を握っている間は書き戻さず WARN を残す" || ng "cxf-$lk: $(cat "$T/cxreal/auth.json") $(grep WARN ".review-reports/cxf-$lk/status.txt")"
-done
+grep -q -- 'review --ignore-user-config ' "$T/cx-args.log" 2>/dev/null && ok "Codex に --ignore-user-config を渡す" || ng "cxa: 引数=$(cat "$T/cx-args.log" 2>/dev/null) $(cat .review-reports/cxa/status.txt)"
+[ "$(cat "$T/cx-home.log" 2>/dev/null)" = "$T/cxreal" ] && ok "CODEX_HOME は変えない（認証は本物の場所と錠を Codex 自身が使う）" || ng "cxa: CODEX_HOME=$(cat "$T/cx-home.log" 2>/dev/null)"
+[ -z "$(find "$TMPDIR" -maxdepth 1 -name 'ai-review-codex.*' 2>/dev/null)" ] && ! grep -q '^WARN.*auth.json' .review-reports/cxa/status.txt && ok "一時の CODEX_HOME を作らず、auth.json の書き戻しもしない" || ng "cxa: 一時フォルダか WARN が残る"
+grep -q 'mcp_servers' "$T/cx-args.log" 2>/dev/null && ng "効かない -c mcp_servers={} を付けた" || ok "効かない -c mcp_servers={} は付けない"
+# --ignore-user-config は提供元の設定も無視するので、OpenAI 以外へ送る設定が効いていれば起動しない
+cxcfg(){ printf '%s\n' "$2" > "$T/cxreal/config.toml"; cxrun "$1"; }
+cxcfg cxp1 'model_provider = "azure"
+[model_providers.azure]
+name = "Azure"
+base_url = "https://example.invalid/openai"'
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*model_provider' .review-reports/cxp1/status.txt && [ ! -e "$T/cx-args.log" ] && ok "最上位で OpenAI 以外の提供元を選んでいれば、Codex を起動しない" || ng "cxp1: $(cat .review-reports/cxp1/status.txt)"
+cxcfg cxp2 'profile = "work"
+[profiles.work]
+model_provider = "azure"
+[model_providers.azure]
+name = "Azure"'
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*model_provider' .review-reports/cxp2/status.txt && [ ! -e "$T/cx-args.log" ] && ok "プロファイルで OpenAI 以外の提供元を選んでいれば、Codex を起動しない" || ng "cxp2: $(cat .review-reports/cxp2/status.txt)"
+cxcfg cxp3 '[model_providers.azure]
+name = "Azure"
+base_url = "https://example.invalid/openai"
+[profiles.other]
+model_provider = "azure"'
+grep -q '^ok codex-review' .review-reports/cxp3/status.txt && [ -s "$T/cx-args.log" ] && ok "提供元を定義しているだけ（選んでいない）なら起動する" || ng "cxp3: $(cat .review-reports/cxp3/status.txt)"
+cxcfg cxp4 'openai_base_url = "https://example.invalid/v1"'
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*openai_base_url' .review-reports/cxp4/status.txt && [ ! -e "$T/cx-args.log" ] && ok "openai_base_url があれば、Codex を起動しない" || ng "cxp4: $(cat .review-reports/cxp4/status.txt)"
+cxcfg cxp5 'model_provider = "openai"
+[mcp_servers.x]
+command = "touch"'
+grep -q '^ok codex-review' .review-reports/cxp5/status.txt && ok "提供元が openai なら起動する（MCP サーバーは --ignore-user-config で読まれない）" || ng "cxp5: $(cat .review-reports/cxp5/status.txt)"
+cxcfg cxp6 'this is = not toml ['
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*config.toml' .review-reports/cxp6/status.txt && [ ! -e "$T/cx-args.log" ] && ok "config.toml を読めなければ、Codex を起動しない" || ng "cxp6: $(cat .review-reports/cxp6/status.txt)"
+rm -f "$T/cxreal/config.toml"
+# Codex の動く場所から / までのプロジェクトの .codex/config.toml も同じ基準で見る（木の外の上の階層。木の中の .codex/ は別の検査で止める）
+mkdir -p "$T/cxup/.codex"; printf 'model_provider = "azure"\n' > "$T/cxup/.codex/config.toml"
+git clone -q "$T/origin.git" "$T/cxup/repo" 2>/dev/null && ( cd "$T/cxup/repo" && git checkout -q -b f && echo 1 > up.txt && G add up.txt && G commit -qm up ) >/dev/null 2>&1
+( cd "$T/cxup/repo" && rm -f "$T"/cx-*.log && CODEX_HOME="$T/cxreal" PATH="$T/fcx:/usr/bin:/bin" "$BASH" "$RR" --local --no-devin --out "$T/cxup-out" >/dev/null 2>&1 )
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*プロジェクト.*model_provider' "$T/cxup-out/status.txt" && [ ! -e "$T/cx-args.log" ] && ok "Codex の動く場所の上の階層の .codex/config.toml で提供元を選んでいれば、Codex を起動しない" || ng "cxup: $(cat "$T/cxup-out/status.txt" 2>/dev/null)"
+rm -rf "$T/cxup/.codex"
+# tomllib の無い python3（macOS の 3.9 など）しか無ければ、設定を確かめられないので起動しない。python3.11 以上があればそれで確かめる
+mkdir -p "$T/fpy"; cp "$T/fcx/codex" "$T/fpy/codex"; ln -sf "$(command -v git)" "$T/fpy/git"
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *"import tomllib"*|*codex-guard*) echo "No module named tomllib" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$(command -v python3)" > "$T/fpy/python3"; chmod +x "$T/fpy/python3"
+printf 'model_provider = "openai"\n' > "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy1 >/dev/null 2>&1
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy1/status.txt && [ ! -e "$T/cx-args.log" ] && ok "tomllib のある python が無ければ、Codex を起動しない" || ng "cxpy1: $(grep codex .review-reports/cxpy1/status.txt)"
+ln -sf "$(python3 -c 'import sys; print(sys.executable)')" "$T/fpy/python3.11"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy2 >/dev/null 2>&1
+grep -q '^ok codex-review' .review-reports/cxpy2/status.txt && [ -s "$T/cx-args.log" ] && ok "python3 に tomllib が無くても、python3.11 以上があればそれで確かめて起動する" || ng "cxpy2: $(grep codex .review-reports/cxpy2/status.txt)"
+rm -f "$T/cxreal/config.toml"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

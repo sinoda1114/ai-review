@@ -21,7 +21,7 @@ safe_tmp_base() {
     # 祖先に Devin の設定のディレクトリがある場所では、Devin を使わずに切り替わるので候補にしない
     d="$(cd "$b" 2>/dev/null && pwd -P)" || continue; bad=""
     while :; do
-      for n in .devin .cognition .agents .windsurf .devin-plugin .claude-plugin plugin.json; do [ -e "$d/$n" ] && bad=1; done
+      for n in .devin .cognition .agents .windsurf .devin-plugin .claude-plugin plugin.json .cursor-plugin .codex-plugin marketplace.json api_marketplace.json gemini-extension.json .gemini-extension-install.json; do [ -e "$d/$n" ] && bad=1; done
       [ "$d" = / ] && break; d="$(dirname "$d")"
     done
     [ -z "$bad" ] || continue
@@ -34,7 +34,7 @@ T="$(mktemp -d "$tmp_base/rr-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { e
 mkdir -m 700 "$T/tmp" && export TMPDIR="$T/tmp" || { echo "一時領域を作れない" >&2; exit 2; }
 # Devin の設定と認証は一時フォルダの下を見る（開発者の本物の ~/.config/devin・~/.local/share/devin を読まない）
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
-# Codex の本物の CODEX_HOME（auth.json）にも触れない
+# Codex の本物の CODEX_HOME（config.toml の提供元の判定）にも触れない
 export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
