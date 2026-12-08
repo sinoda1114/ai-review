@@ -1005,7 +1005,8 @@ python3 -I - "$T/sbx/p.sb" "$T/sbx/link" <<'PY' && ok "devin-sandbox: (deny proc
 import json, os, sys
 t = open(sys.argv[1]).read().splitlines()
 lit = "(allow process-exec (literal %s) (literal %s))" % (json.dumps(os.path.abspath(sys.argv[2])), json.dumps(os.path.realpath(sys.argv[2])))
-assert t == ["(version 1)", "(allow default)", "(deny process-exec)", lit], t
+assert t[:4] == ["(version 1)", "(allow default)", "(deny process-exec)", lit], t
+assert t[4:6] == ["(deny lsopen)", "(deny appleevent-send)"] and t[6].startswith("(deny mach-lookup ") and len(t) == 7, t
 PY
 # gate devin-sandbox --write-dir: 書き込みは指定のフォルダ（とその実体）と /dev の一部だけ、通信は 443 の TCP と DNS だけにする
 rm -f "$T/sbx/w.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/w.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" 2>/dev/null
@@ -1381,5 +1382,54 @@ python3 -I "$GP" devin-models --export "$T/r6/export.json" >/dev/null 2>&1; rc6=
 printf '[High] a.py:1 x\n' > "$T/r6/real.md"; ln -sf "$T/r6/real.md" "$T/r6/count.md"
 o6="$(python3 -I "$GP" devin-count --file "$T/r6/count.md" 2>/dev/null)"; rc6=$?
 [ $rc6 -ne 0 ] && ok "devin-count: 出力がリンクなら辿らない" || ng "devin-count（R6）: rc=$rc6 $o6"
+# ---- 28 周目の指摘 ----
+# escalation-check: log.diffMerges=off でも、マージで足して消した秘密情報のファイルを数える
+o28="$(cd "$r27" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=log.diffMerges GIT_CONFIG_VALUE_0=off "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o28" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check: log.diffMerges=off でも、マージで足して消した秘密情報のファイルを数える" || ng "escalation-check（28 周目 diffMerges）: $o28"
+# escalation-check: 比較元の側（main）を取り込んだマージの、main の側の変更は数えない（比較元の範囲の外）
+r28m="$T/r28m"; mkdir -p "$r28m" && ( cd "$r28m" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init \
+  && git checkout -qb feat && echo f > f.txt && G add f.txt && G commit -qm f && git checkout -q main && printf 'X=1\n' > .env.development && G add -f .env.development && G commit -qm main-env \
+  && git update-ref refs/remotes/origin/main HEAD && git checkout -q feat && G merge -q --no-ff -m merge-main main && echo g > g.txt && G add g.txt && G commit -qm g ) >/dev/null 2>&1
+o28m="$(cd "$r28m" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o28m" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["secret_paths"] == [], d' 2>/dev/null && ok "escalation-check: 比較元の側を取り込んだマージの、比較元の側の変更は数えない" || ng "escalation-check（28 周目 main の取り込み）: $o28m"
+# escalation-check: log.showSignature=true で署名済みのコミットがあっても、名前の一覧に署名の検証の出力を混ぜない
+if command -v ssh-keygen >/dev/null 2>&1; then
+  r28s="$T/r28s"; mkdir -p "$r28s" && ssh-keygen -q -t ed25519 -N '' -f "$T/r28key" >/dev/null 2>&1 && ( cd "$r28s" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+    && git checkout -qb feat && echo y > b.txt && G add b.txt && G -c gpg.format=ssh -c user.signingkey="$T/r28key" commit -S -qm signed ) >/dev/null 2>&1
+  o28s="$(cd "$r28s" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=log.showSignature GIT_CONFIG_VALUE_0=true "$ESC" --base origin/main 2>/dev/null)"
+  printf '%s' "$o28s" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and d["secret_paths"] == [], d' 2>/dev/null && ok "escalation-check: log.showSignature=true でも、署名済みのコミットで判定が失敗しない" || ng "escalation-check（28 周目 showSignature）: $o28s"
+else echo "  SKIP ssh-keygen が無いので、署名済みのコミットのケースを飛ばす"; fi
+# gate: 段の行の後ろの明示の High を数える・引用の中の risk: high は数えない・否定の語の後ろに名詞やカンマが続けば打ち消しにしない
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Medium] a.py:1 naming; also b.py:2 SQL injection. Risk: High.\n")
+assert v == "block", ("tail", v, lv)
+v, lv = gate.devin_verdict("No problems found.\nThe config sets `risk: high` for the alert label.\n")
+assert v == "pass", ("quoted", v, lv)
+for t in ("No CSRF token on this form, high severity.", "Without escaping, this is high severity XSS.",
+          "There is no auth check, a high-risk bypass."):
+    v, lv = gate.devin_verdict("[Low] a.py:1 x\n" + t + "\n")
+    assert v == "block", ("neg-wide", t, v, lv)
+for t in ("No problems found.\nI found no high-severity issues.\n",
+          "No problems found.\nThere are not any high-severity problems.\n",
+          "No problems found.\nWithout high-risk changes.\n",
+          "No problems found.\nThere are no other high-risk areas.\n"):
+    v, lv = gate.devin_verdict(t)
+    assert v == "pass", ("neg", t, v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 段の行の後ろの明示の High を数え、引用の中は数えず、打ち消しは否定の語と限定の語だけ" || ng "gate（28 周目）: $out"
+# gate devin-sandbox: LaunchServices・Apple Events でサンドボックスの外にプログラムを起動させない
+mkdir -p "$T/sbx28"; rm -f "$T/sbx28/p.sb"
+python3 -I "$GP" devin-sandbox --dst "$T/sbx28/p.sb" --exe /usr/bin/open --write-dir "$T/sbx28" 2>/dev/null
+grep -qx '(deny lsopen)' "$T/sbx28/p.sb" && grep -qx '(deny appleevent-send)' "$T/sbx28/p.sb" && grep -q '^(deny mach-lookup .*launchservicesd' "$T/sbx28/p.sb" && ok "devin-sandbox: lsopen・appleevent-send・LaunchServices への接続を断る" || ng "devin-sandbox（28 周目）: $(cat "$T/sbx28/p.sb" 2>/dev/null)"
+if command -v sandbox-exec >/dev/null 2>&1 && [ -x /usr/bin/open ]; then
+  # 実測: 誰も開けない URL を開かせる。LaunchServices に届けば「開くアプリが無い」（-10814）になる。断れば届かない
+  e="$(sandbox-exec -f "$T/sbx28/p.sb" /usr/bin/open "x-ai-review-test-nonexistent-scheme://t" 2>&1)"
+  case "$e" in *-10814*|*kLSApplicationNotFoundErr*) ng "sandbox-exec: LaunchServices に届いた: $e" ;; *) ok "sandbox-exec: プロファイルの中から LaunchServices に届かない" ;; esac
+else echo "  SKIP sandbox-exec か open が無いので、LaunchServices の実測を飛ばす"; fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

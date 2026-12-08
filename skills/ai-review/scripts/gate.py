@@ -392,12 +392,17 @@ _DEVIN_EXPLICIT_HIGH = re.compile(
 # 打ち消しの言い方（no high-severity issues・not any high-risk changes）。否定の語が直前の数語にあれば明示の High にしない。
 # 範囲の言い方は、High の直前に続けて書いたもの（focused on the high-risk areas）だけを打ち消しにする。any・on the のような
 # 否定でない語は打ち消しにしない（any unauthenticated user, high severity を数える。2026-12-09 の 27 周目の指摘）
-_DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|zero|nothing|never)\b[\w\s,-]{0,24}$"
+# 否定の語と High の間に置けるのは、限定の語（any・other など）だけ（No CSRF token on this form, high severity のように
+# 名詞やカンマが挟まる文は打ち消しにしない。2026-12-09 の 28 周目の指摘）
+_DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|zero|nothing|never)\s+"
+                             r"(?:(?:any|other|further|real|significant|major|obvious|remaining)\s+)?$"
                              r"|\bfocus(?:ed|ing)?\s+on(?:\s+the)?\s*$", re.I)
 
 
 def _devin_explicit_high(l):
-    """段の行でない行に、打ち消されていない明示の重大度の High があるか"""
+    """行（段の行なら段の後ろ）に、打ち消されていない明示の重大度の High があるか。インラインコード（`risk: high` など、
+    設定や表示の引用）は数えない"""
+    l = _devin_unquote(l)
     for m in _DEVIN_EXPLICIT_HIGH.finditer(l):
         if m.group(0)[:1].lower() in "hc" and _DEVIN_NEGATION.search(l[:m.start()]):
             continue
@@ -655,7 +660,11 @@ def devin_levels(text):
             loose = loose_high = True
     # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
     # フェンスの中の行も同じに扱う（26 周目の指摘。フェンスの外の [Low] とフェンスの中の Risk: High. の混在）
-    if any(not devin_line_info(l[:_DEVIN_MAX_LINE])[0] and _devin_explicit_high(l[:_DEVIN_MAX_LINE]) for l in outside + fenced):
+    # 段の行も、段の後ろ（1 行にまとめた別の指摘の Risk: High など）を見る（28 周目の指摘）
+    def _explicit(l):
+        sev, _, tail = devin_line_info(l)
+        return _devin_explicit_high(tail if sev else l)
+    if any(_explicit(l[:_DEVIN_MAX_LINE]) for l in outside + fenced):
         loose = loose_high = True
     c["none"] = none
     c["loose"] = loose
@@ -978,6 +987,11 @@ def cmd_devin_sandbox(a):
     lit = " ".join("(literal %s)" % json.dumps(x) for x in names)
     with open(a.dst, "x", encoding="utf-8") as f:
         f.write("(version 1)\n(allow default)\n(deny process-exec)\n(allow process-exec %s)\n" % lit)
+        # LaunchServices・Apple Events でほかのプログラムに起動を頼ませない（launchd が起動するプロセスには process-exec の
+        # 拒否が効かず、サンドボックスの外で動く。許した python から ctypes で LSOpen を呼ぶ経路。2026-12-09 の 28 周目の指摘）
+        f.write('(deny lsopen)\n(deny appleevent-send)\n'
+                '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name-prefix "com.apple.lsd.")'
+                ' (global-name "com.apple.coreservices.appleevents"))\n')
         if a.write_dir:
             # 書き込みは指定のフォルダ（Devin の一時フォルダ。HOME・TMPDIR・設定・export がある）と /dev の一部だけにする。
             # 通信は 443 の TCP と DNS（mDNSResponder）だけにする（Devin は Cognition の API に HTTPS で話す）。

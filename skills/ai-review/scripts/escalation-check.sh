@@ -68,6 +68,37 @@ if [ -n "$exclude_file" ] && ! grep -qs '^\.review-reports/\?$' "$exclude_file" 
 fi
 
 # 一覧を取る git が失敗したら、判定失敗（error）を返して止める。stdout は呼び出し側が失敗時に捨てるので stderr にも出す
+# 履歴の名前（比較元から <head> までのコミットで変わったファイルの名前）。<比較元 or 空> <head>。比較元が空なら <head> の履歴のすべて。
+# マージでないコミットは親との差分（git log --no-merges）。マージのコミットは、比較元の祖先である親との差分だけを数える
+# （比較元の側から取り込んだ変更は、もともと判定の範囲の外。どの親も比較元の祖先でなければ、すべての親との差分を数える）。
+# マージの差分は git log -m に頼らず git diff で取る（log.diffMerges=off で -m がマージの差分を出さなくなる）。
+# 署名の検証の出力（log.showSignature）を名前に混ぜない。名前の変更は元の名前も数える（--no-renames）
+# （2026-12-09 の 27・28 周目の指摘）
+hist_names() {
+  local hb="$1" hh="$2" range line m ps p sel all out="" mlist n
+  if [ -n "$hb" ]; then range="$hb..$hh"; else range="$hh"; fi
+  out="$(names_z log --no-merges --no-show-signature --no-renames --name-only --format= "$range")" || return 1
+  mlist="$(git rev-list --merges --parents "$range" 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    m="${line%% *}"; ps="${line#* }"
+    sel=""; all=""
+    for p in $ps; do
+      all="$all $p"
+      [ -n "$hb" ] && git merge-base --is-ancestor "$p" "$hb" 2>/dev/null && sel="$sel $p"
+    done
+    [ -n "$sel" ] || sel="$all"
+    for p in $sel; do
+      n="$(names_z diff --no-renames --name-only "$p" "$m")" || return 1
+      out="$out
+$n"
+    done
+  done <<MERGES
+$mlist
+MERGES
+  printf '%s\n' "$out"
+}
+
 git_fail() {
   echo "ERROR: $1 が失敗した（変更の一覧を取れない）" >&2
   printf '{"error":"%s が失敗した（変更の一覧を取れない）"}\n' "$1"
@@ -94,9 +125,9 @@ if [ "$mode" = "branch" ]; then
   files="$(names_z diff --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
   # 秘密情報のルールは、枝の途中のコミットで足して消したファイルの名前にも当てる（Devin のコピーと隔離 worktree は
   # 履歴ごと渡すので、最終の差分に無くても git log -p で読める。2026-12-09 の 26 周目の指摘）
-  # マージのコミットも、それぞれの親との差分で数える（-m。既定の git log はマージの差分を出さず、マージで足して別のマージで
-  # 消したファイルを見落とす。2026-12-09 の 27 周目の指摘）。名前の変更は元の名前も数える（--no-renames）
-  hist="$(names_z log -m --no-renames --name-only --format= "$merge_base..$head")" || git_fail "git log --name-only"
+  # マージのコミットも数える（既定の git log はマージの差分を出さず、マージで足して別のマージで消したファイルを見落とす。
+  # 2026-12-09 の 27 周目の指摘）。数え方は hist_names
+  hist="$(hist_names "$merge_base" "$head")" || git_fail "git log --name-only"
   secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
   d_all="$(git diff "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
   added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
@@ -137,9 +168,9 @@ else
     [ -n "$hist_base" ] || hist_base="$(resolve_base)"
     if [ -n "$hist_base" ]; then
       hist_mb="$(git merge-base "$hist_base" HEAD 2>/dev/null)" && [ -n "$hist_mb" ] || git_fail "git merge-base"
-      hist="$(names_z log -m --no-renames --name-only --format= "$hist_mb..HEAD")" || git_fail "git log --name-only"
+      hist="$(hist_names "$hist_mb" HEAD)" || git_fail "git log --name-only"
     else
-      hist="$(names_z log -m --no-renames --name-only --format= HEAD)" || git_fail "git log --name-only"
+      hist="$(hist_names "" HEAD)" || git_fail "git log --name-only"
     fi
   fi
   secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
