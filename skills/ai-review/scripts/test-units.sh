@@ -839,5 +839,33 @@ rm -f "$T/gwr/lnk15"
 for a in "diff HEAD -- ." "log -1 --oneline -- ." "diff --cached" "blame -L1,1 a"; do
   ( cd "$T/gwr" && "$gw2" $a >/dev/null 2>&1 ) && ok "門番の git は作業コピーの中の「${a}」を通す" || ng "門番の git が「${a}」を通さない"
 done
+echo "34. Devin（16 回目の指摘）"
+# gate: 段の無い path:line の行に、単語の high・critical・blocker・p0・p1 があれば High とみなす。見出しの段もその下の位置付きの行に効かせる
+out="$(python3 -I - "$here" <<'PY2' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("- app.py:11 - High - SQL injection", "block"),
+             ("High priority: SQL injection at app.py:11", "block"),
+             ("Critical — app.py:11 認証の抜け", "block"),
+             ("- app.py:11 blocker: 入力を検証していない", "block"),
+             ("[Low] a.py:1 typo\n### Critical\n- b.py:2 SQL injection", "block"),
+             ("[Low] a.py:1 typo\n## P1\n- b.py:2 認証の抜け", "block"),
+             ("No problems found.\nChecked auth.py:42 — highly robust", None),
+             ("- app.py:11 the `high` flag is unused", None)]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY2
+)"
+[ "$out" = "ok" ] && ok "gate: 段の無い位置付きの行の High 相当の単語と、見出しの段を High とみなす" || ng "gate（16 回目・単語と見出し）: $out"
+printf -- '- app.py:11 - High - SQL injection\n' > "$T/w16.md"
+python3 -I "$GP" devin-count --file "$T/w16.md" | grep -q 'loose_high=1' && ok "devin-count（DISCARDED）も、段の無い位置付きの行の High の単語を High に数える" || ng "devin-count（16 回目）: $(python3 -I "$GP" devin-count --file "$T/w16.md")"
+d="$T/dv-head16"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
+printf '[Low] a.py:1 typo\n### Critical\n- b.py:2 SQL injection\n' > "$d/devin-review.failed.md"
+printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="block", d' 2>/dev/null && ok "捨てた出力（.failed.md）の見出し Critical の下の指摘も BLOCK にする" || ng "dv-head16: $(python3 "$GP" summary --run "$d" | head -c 300)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -343,7 +343,17 @@ def _devin_loose_tag(tail):
 
 # 見出しで段を分けた形（### High、### High Severity Issues）と、行頭の「High severity: …」。
 # 読める段の行ではないが、段の付け方なので読めない形の段として数える（High なら BLOCK）
-_DEVIN_HEADING = re.compile(r"^\s*#{1,6}\s+[*_`\[(]*(high|medium|low)(?![-\w])", re.I)
+_DEVIN_HEADING = re.compile(r"^\s*#{1,6}\s+[*_`\[(]*(high|medium|low|critical|blocker|p0|p1)(?![-\w])", re.I)
+# 見出しの行（段の語の有無を問わない。見出しの段は、次の見出しまでの位置付きの行に効かせる）
+_DEVIN_ANY_HEADING = re.compile(r"^\s*#{1,6}\s")
+# 段の無い位置付きの行の、High に寄せる単語（形を問わない。インラインコードと位置を外してから見る）。
+# 形がずれても軽い側に落とさないための規則で、誤って High にする側に倒れるのはかまわない
+_DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
+
+
+def _devin_high_word(l):
+    """段の無い位置付きの行に、High に寄せる単語があるか"""
+    return bool(_DEVIN_HIGH_WORD.search(_DEVIN_LOC_BARE.sub(" ", _DEVIN_LOC.sub(" ", _devin_unquote(l)))))
 _DEVIN_SEV_WORD = re.compile(r"^[*_`\[(]*(high|medium|low)[*_`\])]*\s+severity\b", re.I)
 
 
@@ -351,7 +361,10 @@ def _devin_heading_sev(l):
     m = _DEVIN_HEADING.match(l)
     if not m:
         m = _DEVIN_SEV_WORD.match(l[_DEVIN_PREFIX.match(l).end():])
-    return m.group(1).lower() if m else None
+    if not m:
+        return None
+    w = m.group(1).lower()
+    return "high" if w in _DEVIN_HIGH_WORDS else w
 
 
 def _devin_loose(l):
@@ -500,9 +513,14 @@ def devin_levels(text):
             elif not sev and (_DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)):
                 # 決めた形ではない段（[Critical]・[P1] など）を伴う path:line の行も、外と同じ重さで数える
                 f, h = _devin_loose(l)
+                if _devin_high_word(l):
+                    f = h = True
                 loose, loose_high = loose or f, loose_high or h
+    head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
     for l in _devin_lines(text):
         sev, summary, tail = devin_line_info(l)
+        if _DEVIN_ANY_HEADING.match(l):
+            head = _devin_heading_sev(l)
         if summary:
             # 集計の行。件数が 1 以上なら、その段の指摘がどこかにある（読めない形で書かれている）
             m = re.search(r"\d+", tail)
@@ -521,9 +539,15 @@ def devin_levels(text):
             hs = _devin_heading_sev(l)
             if hs:
                 f, h = True, h or hs == "high"
-            loose, loose_high = loose or f, loose_high or h
             if _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l):
                 unlabeled = True  # 段の無い path:line の行（段を付け忘れた指摘かもしれない）
+                # 形を問わず High に寄せる単語があれば High（読めない形の段として数える）
+                if _devin_high_word(l):
+                    f = h = True
+                # 見出し（### Critical など）の下の位置付きの行は、見出しの段で数える
+                if head:
+                    f, h = True, h or head == "high"
+            loose, loose_high = loose or f, loose_high or h
     c["none"] = none
     c["loose"] = loose
     c["loose_high"] = loose_high
