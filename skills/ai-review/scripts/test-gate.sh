@@ -42,6 +42,8 @@ unset AI_REVIEW_BYPASS AI_REVIEW_DRY_TABLE_MISSING AI_REVIEW_DRY_VERDICT AI_REVI
 export AI_REVIEW_DRY_SLEEP=0
 # Devin の設定と認証は一時フォルダの下を見る（開発者の本物の ~/.config/devin・~/.local/share/devin を読まない）
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
+# Codex の本物の CODEX_HOME（auth.json）にも触れない
+export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
 # ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない
 HANG=$((7000000 + $$)); export AI_REVIEW_DRY_HANG=$HANG
 
@@ -103,7 +105,7 @@ grep -q -- "--setting-sources  --safe-mode --strict-mcp-config" .review-reports/
 grep -q -- "--disallowedTools .*Bash(git \*--output\*)" .review-reports/r1/own-review.md && ok "git の --output（ファイル書き込み）を位置に関係なく拒む" || ng "--output の拒否"
 grep -q -- '-m gpt-6.2-sol -c model_reasoning_effort="high"' .review-reports/r1c/codex-review.md && ok "codex-review は gpt-6.2-sol / high の純正 review（独自の指示なし）" || ng "codex のモデル"
 grep -q -- "exec review --base $(git rev-parse origin/main) --skip-git-repo-check" .review-reports/r1c/codex-review.md && ok "Codex に比較元を渡す（秘密情報の判定と同じ SHA）" || ng "codex の比較元: $(grep -o 'exec review --base [^ ]*' .review-reports/r1c/codex-review.md)"
-grep -q -- '-c notify=\[\] -c mcp_servers={}' .review-reports/r1c/codex-review.md && ok "Codex のプロジェクト設定（notify・MCP）を打ち消す" || ng "codex の設定の打ち消し"
+grep -q -- '-c notify=\[\]' .review-reports/r1c/codex-review.md && grep -q -- 'env CODEX_HOME=' .review-reports/r1c/codex-review.md && ok "Codex のプロジェクト設定（notify）を打ち消し、空の CODEX_HOME で動かす" || ng "codex の設定の打ち消し"
 grep -q -- '-c project_doc_max_bytes=0' .review-reports/r1c/codex-review.md && ok "Codex にレビュー対象の AGENTS.md を読ませない（指示で指摘を消されないように）" || ng "AGENTS.md を読ませない設定が無い"
 [ -f .review-reports/r1/code-review.md ] && ng "v2 の /code-review を起動した" || ok "ECC の /code-review を使わない"
 grep -q '/code-review\|/security-review' .review-reports/r1/own-review.md && ng "スラッシュコマンドを渡した" || ok "スラッシュコマンドではなく本文を渡す"
@@ -1654,5 +1656,31 @@ if [ -x /bin/zsh ]; then
   AI_REVIEW_DRY_FAIL="devin-review:shellpath" run --out .review-reports/dvsp
   grep -q '^FALLBACK devin-review -> codex-review (Devin の環境のシェルが git を門番に引かない（/bin/zsh' .review-reports/dvsp/status.txt && ! grep -q '^started devin-review' .review-reports/dvsp/status.txt && ok "Devin の環境のシェルが git を門番に引かなければ、起動せずに切り替える" || ng "dvsp: $(cat .review-reports/dvsp/status.txt)"
 fi
+# ---- Codex を空の CODEX_HOME で動かす（-c mcp_servers={} では利用者の MCP サーバーが消えないため）----
+mkdir -p "$T/fcx" "$T/cxreal"; ln -sf "$(command -v python3)" "$T/fcx/python3"; ln -sf "$(command -v git)" "$T/fcx/git"
+cat > "$T/fcx/codex" <<'SH'
+#!/bin/sh
+printf '%s\n' "$CODEX_HOME" > FAKE_DIR/cx-home.log; printf '%s\n' "$*" > FAKE_DIR/cx-args.log
+{ [ -f "$CODEX_HOME/config.toml" ] && [ ! -s "$CODEX_HOME/config.toml" ] && echo empty; } > FAKE_DIR/cx-config.log
+{ [ -L "$CODEX_HOME/auth.json" ] && readlink "$CODEX_HOME/auth.json"; } > FAKE_DIR/cx-auth.log
+if [ -e FAKE_DIR/cx-rotate ]; then rm -f "$CODEX_HOME/auth.json"; cat FAKE_DIR/cx-rotate > "$CODEX_HOME/auth.json"; fi
+if [ -e FAKE_DIR/cx-rotate-real ]; then printf '{"tokens": "changed-by-other"}\n' > FAKE_DIR/cxreal/auth.json; fi
+o=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done
+[ -n "$o" ] && echo "No findings." > "$o"
+echo "No findings."
+SH
+sed -i.bak "s|FAKE_DIR|$T|g" "$T/fcx/codex"; rm -f "$T/fcx/codex.bak"; chmod +x "$T/fcx/codex"
+cxrun(){ printf '{"tokens": "orig"}\n' > "$T/cxreal/auth.json"; rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fcx:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out ".review-reports/$1" >/dev/null 2>&1; }
+cxrun cxa
+ch="$(cat "$T/cx-home.log" 2>/dev/null)"
+[ -n "$ch" ] && [ "$ch" != "$T/cxreal" ] && [ "$(cat "$T/cx-config.log")" = empty ] && [ "$(cat "$T/cx-auth.log")" = "$T/cxreal/auth.json" ] && [ ! -e "$ch" ] && ok "Codex は空の config.toml と本物の auth.json へのリンクだけの CODEX_HOME で動き、終わったら消す" || ng "cxa: home=$ch config=$(cat "$T/cx-config.log" 2>/dev/null) auth=$(cat "$T/cx-auth.log" 2>/dev/null) $(cat .review-reports/cxa/status.txt)"
+grep -q '"orig"' "$T/cxreal/auth.json" && ! grep -q '^WARN.*auth.json' .review-reports/cxa/status.txt && ok "auth.json が置き換わらなければ、本物はそのまま" || ng "cxa: $(cat "$T/cxreal/auth.json")"
+[ -s "$T/cx-args.log" ] && ! grep -q 'mcp_servers' "$T/cx-args.log" && ok "効かない -c mcp_servers={} は付けない" || ng "codex の引数: $(cat "$T/cx-args.log" 2>/dev/null)"
+printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; cxrun cxb; rm -f "$T/cx-rotate"
+grep -q '"refreshed"' "$T/cxreal/auth.json" && [ "$(stat -f %Lp "$T/cxreal/auth.json" 2>/dev/null || stat -c %a "$T/cxreal/auth.json")" = 600 ] && ! grep -q '^WARN.*auth.json' .review-reports/cxb/status.txt && ok "auth.json が置き換わり、本物が変わっていなければ、0600 で書き戻す" || ng "cxb: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxb/status.txt)"
+printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; touch "$T/cx-rotate-real"; cxrun cxc; rm -f "$T/cx-rotate" "$T/cx-rotate-real"
+grep -q '"changed-by-other"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxc/status.txt && ok "本物の auth.json も変わっていたら、書き戻さずに WARN を残す" || ng "cxc: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxc/status.txt)"
+printf 'not json' > "$T/cx-rotate"; cxrun cxd; rm -f "$T/cx-rotate"
+grep -q '"orig"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxd/status.txt && ok "置き換わった auth.json が正しい JSON でなければ、書き戻さずに WARN を残す" || ng "cxd: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxd/status.txt)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

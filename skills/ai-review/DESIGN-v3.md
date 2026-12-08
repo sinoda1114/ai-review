@@ -146,7 +146,7 @@
 - `scripts/test-isolation.sh`（v2 から継続。レビュアー名だけ v3 に更新）: 作業ツリーの隔離と SHA の照合。
 - 未実施: 実モデルでの通し実行（テストはトークンを使わない方針）。導入後の最初の実行で、`--permission-mode dontAsk` と道具の制限の下で own-review が差分を読めること、Codex の出力の `[P1]`〜`[P3]` の形が想定どおりであることを確かめる。
 
-- Codex がレビュー対象の `.codex/config.toml` を読む経路: 起動に `-c notify=[] -c mcp_servers={}` を付けて notify と MCP は打ち消した。信頼済みリポジトリの worktree で `model_provider`（送信先の差し替え）が読まれるかは未確認（2026-09-24、6 周目の own-security の指摘）。
+- Codex がレビュー対象の `.codex/config.toml` を読む経路: 起動に `-c notify=[]` を付けて notify は打ち消した。MCP は、`-c mcp_servers={}` では利用者が設定したサーバーが消えなかった（2026-12-08、codex 0.171.0 の `mcp list` で 15 件のまま）ので、空の `CODEX_HOME` で動かす形に替えた（下の 2026-12-08 の追記）。信頼済みリポジトリの worktree で `model_provider`（送信先の差し替え）が読まれるかは未確認（2026-09-24、6 周目の own-security の指摘）。
 - 人の承認（`--approve-human`）は、端末（/dev/tty）で項目の ID を打ち込んだときだけ記録する（2026-09-24、7 周目の own-security の指摘）。AI の Bash には端末が無いので誤って書く経路は塞げるが、疑似端末（python の pty など）を作れば AI でも通せる。技術的な強制ではなく、手順と記録で担保する前提は変わらない。
 
 ## 追記 2026-10-03: Codex 側のモデルを gpt-6-sol → gpt-6.1-sol
@@ -299,6 +299,7 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 - 秘密情報の判定（`escalation-check.sh`）は、パスを文字どおりに扱い（`GIT_LITERAL_PATHSPECS=1`）、名前の一覧を NUL 区切りで取る（`"`・`\`・制御文字を含む名前も引用を解いた名前でルールに当てる。改行を含む名前は 1 行に表せないので判定失敗にする）。
 - 元のリポジトリに置換の参照（`refs/replace/`）か grafts があれば、Devin を使わずに切り替える（判定は置換後の内容を見るが、Devin のコピーは置換なしで同じ SHA を読む）。
 - 起動の前に、Devin と同じ環境（`env -i`・同じ `PATH`・空の `HOME`・動く場所）で `/bin/sh`・`/bin/bash`・`/bin/zsh` の `-c 'command -v git'` が門番の git に当たることを確かめ、当たらなければ Codex に切り替える（シェルの初期化ファイルが `PATH` を置き換えると、門番を飛ばして書き出しの拒否が効かない）。ログインシェル（`-l`）は確かめていない（macOS の `path_helper` が `PATH` を並べ替えるので、Devin がログインシェルを使うなら門番を飛ばしうる。3000.16.16 では門番を通ることを実機で確かめた）。
+- Codex（`codex-review`・`codex-astra`）は、0700 の一時フォルダを `CODEX_HOME` にして動かす（`config.toml` は空、`auth.json` は本物の `${CODEX_HOME:-$HOME/.codex}/auth.json` へのリンク）。利用者の MCP サーバー・設定を読ませないため（空の `CODEX_HOME` で MCP は 0 件になり、ログインも通ることを確かめた）。起動前に本物の `auth.json` の sha256 を控え、終わったら、一時フォルダの `auth.json` が普通のファイルに置き換わっていた（トークンの更新）ときだけ、本物が起動前と同じで、中身が正しい JSON なら、本物に書き戻す（umask 077 の一時ファイルを mv で置き換える）。条件を満たさなければ書き戻さず、`status.txt` に `WARN` を残す。そのあと一時フォルダを消す（SIGKILL などで残ったものは次の実行で消す）。
 - Devin の一時フォルダ（リンクを解決した実パス）とその祖先に、グループかその他が書き込めるディレクトリか、実行ユーザーでも root でもない人の持ち物のディレクトリ（`install.sh` の置き場所の検査と同じ考え方）があれば、Devin を使わずに Codex に切り替える（共有の `/tmp` などでは、検査と起動の間に他人が `.devin/` を置けるため）。macOS の既定の `TMPDIR`（利用者専用の `/var/folders/...`）では、これまでどおり Devin を使う。
 - ログインを確かめた後、同じ隔離した環境（`HOME`・XDG・`PATH` を本番と同じにして `env -i`、動く場所はその `HOME`）で `devin plugins list --process-model in-process`（レビューと同じ in-process の側で一覧を取る）を 30 秒を上限に動かし、出力がちょうど `No plugins installed.` で終了コードが 0 のときだけ起動する。組織が配る必須のプラグインは、設定で読み込みを切っても読み込まれ、そのフック（`UserPromptSubmit` など）はプロンプト全文を受け取ってコマンドを動かせる。モデルの exec の拒否では止まらないので、入っていれば（一覧を取れないときも）Codex に切り替える。devin 3000.16.16 では、この環境で `No plugins installed.`・終了コード 0 になることを確かめた。
 - `devin auth status` を動かす前に、一時フォルダ（空の `HOME` の親）から / までに設定のディレクトリが無いこと、一時フォルダが git の作業ツリーの中に無いことを確かめる（`TMPDIR` が `.devin/` のあるリポジトリの下を指すときに、認証の確認をそこで動かさない）。

@@ -34,6 +34,8 @@ T="$(mktemp -d "$tmp_base/rr-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { e
 mkdir -m 700 "$T/tmp" && export TMPDIR="$T/tmp" || { echo "一時領域を作れない" >&2; exit 2; }
 # Devin の設定と認証は一時フォルダの下を見る（開発者の本物の ~/.config/devin・~/.local/share/devin を読まない）
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
+# Codex の本物の CODEX_HOME（auth.json）にも触れない
+export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
 # ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない

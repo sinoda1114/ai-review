@@ -305,7 +305,7 @@ cleanup_devin() {
   for d in ${devin_dirs[@]+"${devin_dirs[@]}"}; do case "$d" in */ai-review-devin.*) chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" ;; esac; done
   devin_dirs=()
 }
-cleanup_all() { cleanup_wt; cleanup_devin; }
+cleanup_all() { cleanup_wt; cleanup_devin; codex_finish_homes; }
 # 本体の ignore 済みの項目（node_modules、.env、ビルド成果物など）を worktree に用意する。
 # 共有の info/exclude には書かない。同じリポジトリの他の worktree（別ブランチで .gitignore が
 # 違うことがある）の見え方まで変わり、未追跡ファイルが git add -A から漏れうるため。
@@ -723,6 +723,14 @@ for d in "$tmp_root"/ai-review-devin.*; do
   chmod -R u+w "$d" 2>/dev/null; rm -rf "$d"; reclaimed_devin=1
 done
 [ -z "${reclaimed_devin:-}" ] || git worktree prune >/dev/null 2>&1
+# SIGKILL などで残った Codex の一時の CODEX_HOME も回収する（書き戻しはしない）
+for d in "$tmp_root"/ai-review-codex.*; do
+  { [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; } || continue
+  opid="${d##*/ai-review-codex.}"; opid="${opid%%.*}"
+  case "$opid" in ''|*[!0-9]*) continue ;; esac
+  { kill -0 "$opid" 2>/dev/null || ps -p "$opid" >/dev/null 2>&1; } && continue
+  rm -rf "$d"
+done
 # 止められたら、起動したレビュアーを止めて一時の worktree・フォルダを片付ける（--local でも Devin の一時フォルダがある）
 trap cleanup_all EXIT
 trap 'on_signal 143' TERM
@@ -753,6 +761,43 @@ tree_cfg_dir() {
   return 1
 }
 # 純正の Codex review を起動する（独自の指示は渡さない）。<name> <model>
+# Codex は空の CODEX_HOME（0700 の一時フォルダ。config.toml は空、auth.json は本物へのリンク）で動かす。
+# -c mcp_servers={} では利用者が設定した MCP サーバーが消えない（codex 0.171.0 の mcp list で確かめた）ため。
+# 起動前に本物の auth.json の sha256 を控え、終わったら（codex_finish_homes）トークンの更新だけを書き戻す
+codex_real_home="${CODEX_HOME:-$HOME/.codex}"; codex_real_home="${codex_real_home%/}"
+codex_homes=""
+codex_make_home() {  # <name>。作ったフォルダを codex_home に置く
+  local v h a; v="$(vn "$1")"; codex_home=""
+  h="$(mktemp -d "$tmp_root/ai-review-codex.$$.XXXXXX" 2>/dev/null)" || return 1
+  codex_homes="$codex_homes $1"; eval "cxh_$v=\$h"
+  chmod 700 "$h" && : > "$h/config.toml" || return 1
+  a="$codex_real_home/auth.json"
+  if [ -f "$a" ]; then
+    ln -s "$a" "$h/auth.json" || return 1
+    eval "cxsha_$v=\$(file_sha256 \"\$a\")"
+  fi
+  codex_home="$h"
+}
+# Codex が auth.json のリンクを普通のファイルに置き換えていたら（トークンの更新）、本物が起動前と同じで、置き換わった中身が
+# 正しい JSON のときだけ、本物に書き戻す（umask 077 の一時ファイルを mv で置き換える）。それ以外は WARN を残す。最後にフォルダを消す
+codex_finish_homes() {
+  local n v h sha a nf
+  for n in $codex_homes; do
+    v="$(vn "$n")"; eval "h=\${cxh_$v:-}; sha=\${cxsha_$v:-}"
+    [ -n "$h" ] && [ -d "$h" ] || continue
+    a="$codex_real_home/auth.json"
+    if [ -f "$h/auth.json" ] && [ ! -L "$h/auth.json" ]; then
+      if [ -n "$sha" ] && [ "$(file_sha256 "$a")" = "$sha" ] && "$py" -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$h/auth.json" 2>/dev/null; then
+        nf="$(umask 077; mktemp "$codex_real_home/.auth.json.ai-review.XXXXXX" 2>/dev/null)" &&
+          ( umask 077; cat "$h/auth.json" > "$nf" ) && chmod 600 "$nf" && mv -f "$nf" "$a" ||
+          { [ -n "${nf:-}" ] && rm -f "$nf"; echo "WARN $n Codex が更新した auth.json を本物に書き戻せなかった（codex login status で確かめる）" >> "$status"; }
+      else
+        echo "WARN $n Codex が更新した auth.json を本物に書き戻さなかった（本物が実行中に変わったか、中身が正しい JSON でない。codex login status で確かめる）" >> "$status"
+      fi
+    fi
+    rm -rf "$h"; eval "cxh_$v="
+  done
+}
 start_codex() {
   local name="$1" model="$2"
   # 止めたときは理由に関係なく UNAVAILABLE（gate が未取得の項目にする。1 人だけで PASS にしない）
@@ -764,15 +809,16 @@ start_codex() {
   # 検査するのは Codex が動く木の直下（サブディレクトリから起動しても、直下の設定が読まれうる）
   # 起動位置から木の直下までの各階層を見る（途中の階層の .codex/ も読まれうる）
   if tree_cfg_dir .codex >/dev/null; then echo "UNAVAILABLE $name (codex disabled: レビュー対象に .codex/ がある)" >> "$status"; return; fi
+  if ! codex_make_home "$name"; then echo "UNAVAILABLE $name (codex disabled: Codex 用の空の CODEX_HOME を作れない)" >> "$status"; return; fi
   if [ "$mode" = "local" ]; then
-    run_bg "$name" "$codex_bin" exec review --uncommitted --skip-git-repo-check \
-        -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c mcp_servers={} -c project_doc_max_bytes=0 \
+    run_bg "$name" env CODEX_HOME="$codex_home" "$codex_bin" exec review --uncommitted --skip-git-repo-check \
+        -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
         -o "$out/$name.last"
   else
     [ -n "$base" ] || { echo "base ref not found for codex --base" >> "$status"; }
     # 比較元は、秘密情報の判定に使ったのと同じ SHA を渡す（名前を渡すと、その間の fetch で範囲がずれる）
-    run_bg "$name" "$codex_bin" exec review --base "${base_sha:-$base}" --skip-git-repo-check \
-        -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c mcp_servers={} -c project_doc_max_bytes=0 \
+    run_bg "$name" env CODEX_HOME="$codex_home" "$codex_bin" exec review --base "${base_sha:-$base}" --skip-git-repo-check \
+        -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
         -o "$out/$name.last"
   fi
 }
