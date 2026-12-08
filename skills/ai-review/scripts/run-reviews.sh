@@ -420,6 +420,13 @@ fi
 # 削除したファイルは全文を読めないので除く。バイナリ（numstat が "-"）も判定表に載らないことが多いので除く。
 # パスは常にリポジトリのルートからの相対（git diff の既定、ls-files は -C でルートから）。
 repo_top="$(git rev-parse --show-toplevel)"
+# 比較元は、ここで一度だけ SHA に解決して使い回す（秘密情報の判定・変更ファイルの一覧・Devin のコピー・記録）。
+# 判定の後に名前を解決し直すと、その間の fetch で比較元が動いたとき、判定していない範囲を Devin に渡しうる
+base_sha=""; full_base_sha=""
+if [ "$mode" != "local" ] && [ -n "$base" ]; then
+  base_sha="$(git -C "$repo_top" rev-parse -q --verify "$base^{commit}" 2>/dev/null)"
+  [ -n "${full_base:-}" ] && full_base_sha="$(git -C "$repo_top" rev-parse -q --verify "$full_base^{commit}" 2>/dev/null)"
+fi
 changed="$out/changed-files.txt"; : > "$changed"
 list_numstat() {
   local a d p
@@ -439,11 +446,11 @@ if [ "$mode" = "local" ]; then
       { [ ! -s "$repo_top/$p" ] || LC_ALL=C grep -qI '' "$repo_top/$p" 2>/dev/null; } && printf '%s\n' "$p"
     done >> "$changed"
 elif [ -n "$base" ]; then
-  git -C "$repo_top" diff --numstat --no-renames --diff-filter=d -z "$base...$reviewed_sha" 2>/dev/null | list_numstat >> "$changed"
+  git -C "$repo_top" diff --numstat --no-renames --diff-filter=d -z "${base_sha:-$base}...$reviewed_sha" 2>/dev/null | list_numstat >> "$changed"
   # 削除・名前変更の旧パスも含む一覧（record が差分レビューの fixed の照合に使う）
   # 日本語などのパスを引用形式（"\346..."）にしないよう core.quotePath=false で取る。
   # NUL 区切りのまま残す（改行区切りにすると、改行を含む名前のファイルで別のパスを「差分にある」と見せかけられる）
-  git -C "$repo_top" -c core.quotePath=false diff --name-only --no-renames -z "$base...$reviewed_sha" 2>/dev/null \
+  git -C "$repo_top" -c core.quotePath=false diff --name-only --no-renames -z "${base_sha:-$base}...$reviewed_sha" 2>/dev/null \
     > "$out/changed-files-all.nul"
 fi
 echo "changed_files=$(wc -l < "$changed" | tr -d ' ')" >> "$status"
@@ -460,7 +467,7 @@ if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
   if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "${AI_REVIEW_DRY_ESCALATION:-}" != "real" ]; then
     echo '{"escalate": false, "reasons": [], "secret_paths": [], "dry_run": true}' > "$out/escalation.json"
   else
-    esc_args=(); [ "$mode" = "local" ] && esc_args+=(--local); [ "$mode" != "local" ] && [ -n "$base" ] && esc_args+=(--base "$base")
+    esc_args=(); [ "$mode" = "local" ] && esc_args+=(--local); [ "$mode" != "local" ] && [ -n "$base" ] && esc_args+=(--base "${base_sha:-$base}")
     [ "${no_size:-0}" = "1" ] && esc_args+=(--no-size)
     # 一時ファイルに書き、成功したときだけ置く（失敗で空のファイルを残さない）
     rm -f "$out"/escalation.json.tmp.* 2>/dev/null   # 前に中断した実行の残り
@@ -475,7 +482,7 @@ fi
 # 差分レビューでも、秘密情報の判定はブランチ全体（merge-base から）で行う。差分の外（前の周）で入った .env などを
 # 見落とすと、そのファイルがある作業場所で Codex を起動してしまう（Codex は差分の外のファイルも読める）
 if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
-  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "$full_base" --no-size ) > "$out/escalation-full.json" 2>> "$status"; then
+  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "${full_base_sha:-$full_base}" --no-size ) > "$out/escalation-full.json" 2>> "$status"; then
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-full.json" 2>> "$status" ||
       { echo "WARN: ブランチ全体の秘密情報の判定を足せなかった（Codex を起動しない）" >> "$status"; secret_full_failed=1
         "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"; }
@@ -554,6 +561,7 @@ dry_write() {
     # テスト用: 指定したファイルの index の中身の 1 行目（AI_REVIEW_DRY_INDEX="a.txt"）
     for c in ${AI_REVIEW_DRY_INDEX:-}; do echo "index:$c: $(git show ":$c" 2>/dev/null | head -1)"; done
     # Devin の作業コピーに書き込めるか（読み取り専用で渡すことの確認。ほかのレビュアーの木には書かない）
+    case "$name" in devin-*) [ -n "${devin_base_arg:-}" ] && echo "base_sha: $(git rev-parse -q --verify "${devin_base_arg}^{commit}" 2>/dev/null)" ;; esac
     case "$name" in devin-*) echo "ws_writable: $( ( : > .ai-review-wtest ) 2>/dev/null && { rm -f .ai-review-wtest; echo yes; } || echo no)" ;; esac
     # 隔離環境のシンボリックリンクから、出力先（またはその祖先）へ届くものの数
     local n=0 l t scan="$wt"
@@ -898,7 +906,7 @@ devin_make_copy() {
   # 比較元の参照（origin/main など）を、元のリポジトリで解決した完全な SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動く）
   if [ "$mode" != "local" ] && [ -n "$base" ]; then
     full="$("${devin_git[@]}" -C "$repo_top" rev-parse --symbolic-full-name "$base" 2>>"$log")"
-    bsha="$("${devin_git[@]}" -C "$repo_top" rev-parse -q --verify "$base^{commit}" 2>>"$log")"
+    bsha="$base_sha"   # 秘密情報の判定と同じ SHA（ここで解決し直さない）
     [ -n "$bsha" ] || return 1
     case "$full" in refs/*) "${devin_git[@]}" -C "$ws" update-ref "$full" "$bsha" >/dev/null 2>>"$log" || return 1 ;; esac
     # 名前（origin/HEAD など）がコピーで同じ SHA に引けなければ、指示には SHA を書く
@@ -935,7 +943,10 @@ f, t = sys.argv[1], sys.argv[2]
 r = os.path.normpath(os.path.join(os.path.dirname(f), t))
 sys.exit(1 if os.path.isabs(t) or r == ".." or r.startswith("../") else 0)' "$f" "$lt" || return 1
       elif [ ! -f "$repo_top/$f" ]; then
-        continue
+        # 普通のファイルでない項目（未追跡の入れ子のリポジトリ・FIFO など）は写せない。黙って飛ばすと、Devin が見ないまま
+        # レビューを終えるので、コピーを作れないとして切り替える
+        echo "未追跡の項目を写せない（普通のファイルでもリンクでもない）: $f" >> "$log"
+        return 1
       fi
       # 写し先の途中のディレクトリがコピーの中のリンクなら写さない（リンクをたどってコピーの外に書かない）
       rest="$(dirname "$f")"; p="$ws"
@@ -1005,6 +1016,23 @@ devin_creds_values() {
   local ro=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && ro=(--allow-missing)
   : > "$1/redact-probe.txt" || return 1
   "$py" -I "$gate_py" devin-redact ${ro[@]+"${ro[@]}"} --secrets-from "$devin_data_real/devin/credentials.toml" "$1/redact-probe.txt" >/dev/null 2>&1
+}
+# 一時フォルダ（リンクを解決した実パス）とその祖先に、他人（グループかその他）が書き込めるディレクトリがあれば、その場所を出す。
+# 共有の TMPDIR（/tmp など）では、設定のディレクトリの検査と Devin の起動の間に、他人が .devin/ などを置けるため。<一時フォルダ>
+devin_tmp_shared() {
+  "$py" -I -c 'import os, stat, sys
+p = os.path.realpath(sys.argv[1])
+while True:
+    try:
+        st = os.stat(p)
+    except OSError:
+        print(p); sys.exit(0)
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        print(p); sys.exit(0)
+    if p == os.path.dirname(p):
+        break
+    p = os.path.dirname(p)
+sys.exit(1)' "$1"
 }
 # 一時フォルダから / までのどこかに設定のディレクトリがあれば、その場所を出す（devin auth status を動かす前に見る）。<一時フォルダ>
 devin_cfg_above() {
@@ -1161,6 +1189,8 @@ prep_devin() {
         why="Devin にログインしていない（認証のファイル ${devin_data_real}/devin/credentials.toml が無い）"
       elif ! devin_creds_values "$d"; then
         why="認証のファイルから伏せる値を取れない（形式が変わったかもしれない。出力の伏せ字を確かめられない）"
+      elif c="$(devin_tmp_shared "$d")"; then
+        why="Devin の一時フォルダの祖先（${c}）に、他人が書き込めるディレクトリがある（TMPDIR を利用者専用の場所にする）"
       elif c="$(devin_cfg_above "$d")"; then
         why="$c"   # devin auth status を動かす場所（一時フォルダの HOME）の上にも、プロジェクトの設定を置かせない
       elif git -C "$d" rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -1600,7 +1630,7 @@ echo "elapsed=${elapsed}s base=$base mode=$mode deep=$deep security=$security is
 # 実際に使った比較範囲の起点（merge-base）も残す。record は origin/HEAD との merge-base と一致しなければ拒む
 # （--base HEAD のように範囲を狭めて、未レビューのコミットを通さない）
 if [ -n "${sha_file:-}" ] && [ "$mode" != "local" ] && [ -n "$base" ]; then
-  git -C "$repo_top" merge-base "$base" "$reviewed_sha" > "$base_file" 2>/dev/null || true
+  git -C "$repo_top" merge-base "${base_sha:-$base}" "$reviewed_sha" > "$base_file" 2>/dev/null || true
 fi
 cat "$status"
 exit $rc_all

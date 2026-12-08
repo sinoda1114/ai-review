@@ -1589,5 +1589,25 @@ echo u15 > untracked15.txt
 PATH="$T/lsfail:$PATH" run --local --out .review-reports/dvlsf
 rm -f untracked15.txt
 grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvlsf/status.txt && ok "--local で未追跡の一覧を取れなければ、Devin を起動せずに切り替える" || ng "dvlsf: $(cat .review-reports/dvlsf/status.txt)"
+# ---- 16 周目の指摘 ----
+# 比較元は一度だけ SHA に解決する（秘密情報の判定の後に比較元が動いても、Devin のコピーの比較元は判定と同じ SHA）
+G checkout -q -b dvbs origin/main; echo bs > bs.txt; G add bs.txt; G commit -qm bs
+bs_orig="$(git rev-parse origin/main)"; bs_old="$(git rev-list --max-parents=0 HEAD | head -1)"
+mkdir -p "$T/bsgit"; rm -f "$T/bs-moved"
+printf '#!/bin/sh\nfor a in "$@"; do if [ "$a" = --symbolic-full-name ] && [ ! -e "%s/bs-moved" ]; then touch "%s/bs-moved"; "%s" update-ref refs/remotes/origin/main %s; fi; done\nexec "%s" "$@"\n' "$T" "$T" "$(command -v git)" "$bs_old" "$(command -v git)" > "$T/bsgit/git"; chmod +x "$T/bsgit/git"
+PATH="$T/bsgit:$PATH" run --out .review-reports/dvbs
+G update-ref refs/remotes/origin/main "$bs_orig"; G checkout -q dv1
+[ -e "$T/bs-moved" ] && grep -qx "base_sha: $bs_orig" .review-reports/dvbs/devin-review.md 2>/dev/null && ok "比較元は一度だけ解決し、判定の後に動いても Devin には判定と同じ SHA を渡す" || ng "dvbs: moved=$([ -e "$T/bs-moved" ] && echo y) $(grep '^base_sha' .review-reports/dvbs/devin-review.md 2>/dev/null) want=$bs_orig"
+# --local: 未追跡の入れ子のリポジトリ（普通のファイルでない項目）は写せないので切り替える
+mkdir -p nested16 && ( cd nested16 && git init -q && echo n > n.txt && G add n.txt && G commit -qm n ) >/dev/null 2>&1
+run --local --out .review-reports/dvnest
+rm -rf nested16
+grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvnest/status.txt && ok "--local の未追跡の入れ子のリポジトリは写せないので切り替える" || ng "dvnest: $(cat .review-reports/dvnest/status.txt)"
+# 一時フォルダの祖先に他人が書き込めるディレクトリがあれば、Devin を使わずに切り替える（既定の TMPDIR では使う）
+mkdir -p "$T/shared16"; chmod 1777 "$T/shared16"
+TMPDIR="$T/shared16" run --out .review-reports/dvshr
+grep -q '^FALLBACK devin-review -> codex-review (Devin の一時フォルダの祖先' .review-reports/dvshr/status.txt && ! grep -q '^started devin-review' .review-reports/dvshr/status.txt && ok "一時フォルダの祖先に他人が書けるディレクトリがあれば、Devin を使わずに切り替える" || ng "dvshr: $(cat .review-reports/dvshr/status.txt)"
+run --out .review-reports/dvshr2
+grep -q '^ok devin-review' .review-reports/dvshr2/status.txt && ! grep -q '^FALLBACK devin-review' .review-reports/dvshr2/status.txt && ok "既定の TMPDIR（利用者専用）では、これまでどおり Devin を使う" || ng "dvshr2: $(cat .review-reports/dvshr2/status.txt)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
