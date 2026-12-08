@@ -918,6 +918,9 @@ devin_make_copy() {
     # 未追跡（ignore されていないもの）を写す。リンク・出力置き場（.review-reports と、解決した --out）は写さない
     top_p="$(cd "$repo_top" && pwd -P)"
     case "$out/" in "$top_p"/*) out_rel="${out#"$top_p"/}" ;; esac
+    # 一覧は一時ファイルに取り、git の終了コードを確かめてから写す（プロセス置換の中の失敗は見えず、欠けたコピーになる）。
+    # 秘密情報の判定と同じ除外規則（グローバルの excludesFile も）で取る
+    git -C "$repo_top" -c core.fsmonitor=false ls-files -o --exclude-standard -z > "$d/untracked.lst" 2>>"$log" || return 1
     while IFS= read -r -d '' f; do
       case "/$f/" in */.review-reports/*) continue ;; esac
       if [ -n "$out_rel" ]; then case "$f/" in "$out_rel"/*) continue ;; esac; fi
@@ -947,7 +950,7 @@ sys.exit(1 if os.path.isabs(t) or r == ".." or r.startswith("../") else 0)' "$f"
       else
         mkdir -p "$ws/$(dirname "$f")" && cp -p "$repo_top/$f" "$ws/$f" || return 1
       fi
-    done < <(git -C "$repo_top" -c core.fsmonitor=false ls-files -o --exclude-standard -z 2>>"$log")   # 秘密情報の判定と同じ除外規則（グローバルの excludesFile も）で取る
+    done < "$d/untracked.lst"
     # 写した未追跡のリンクを、コピーが出来てから実際に解決する（途中のリンクをたどってコピーの外を指すものがあれば切り替える）
     if [ ${#links[@]} -gt 0 ]; then
       "$py" -I -c 'import os, sys
@@ -1142,6 +1145,9 @@ prep_devin() {
       why="一時フォルダを作れない"
     else
       devin_dirs+=("$d")
+      # 一時フォルダは認証の確認より前に登録する（準備に失敗したときの記録も、ここの認証のファイルが更新後の普通のファイルに
+      # 置き換わっていれば、その値で伏せる。devin_secret_args0 が読む）
+      eval "dvd_$v=\$d"
       # devin auth status がトークンを更新しても、更新の前の値を伏せられるよう、認証のファイルの写しを先に取る
       # （Devin の一時フォルダの外の、準備の記録のフォルダに 0600 で置き、後片づけで消す）
       if [ -n "$ld" ] && [ -f "$devin_data_real/devin/credentials.toml" ] && ( umask 077; cp "$devin_data_real/devin/credentials.toml" "$ld/creds-before.toml" ) 2>/dev/null; then
@@ -1378,6 +1384,11 @@ for n in $names; do
   reap_devin_pg "$p"   # 検査の前に、グループの残りを止める（検査の後に書き足させない）
   # 生の出力は一時フォルダにある。認証の値を伏せてから出力先へ移す（仕込まれた指示で読ませて書かせる経路）
   eval "dd=\${dvd_$(vn "$n"):-}"
+  # Devin がトークンを更新するときに、認証のファイルのリンクを普通のファイルに置き換えていたら知らせる（更新後の値は一時フォルダに
+  # しか無く、後片づけで消える。本物の認証のファイルには書き戻さないので、次の実行でログインし直しが要ることがある）
+  if [ -n "$dd" ] && [ -f "$dd/data/devin/credentials.toml" ] && [ ! -L "$dd/data/devin/credentials.toml" ]; then
+    echo "WARN $n Devin が認証のファイルのリンクを普通のファイルに置き換えた（更新したトークンは本物の認証のファイルに書き戻されない。次に devin auth status で確かめる）" >> "$status"
+  fi
   sfa=(); while IFS= read -r -d '' a; do sfa+=("$a"); done < <(devin_secret_args0 "$n")
   rr=0; "$py" -I "$gate_py" devin-redact ${redact_opt[@]+"${redact_opt[@]}"} "${sfa[@]}" "$dd/$n.md" "$dd/$n.err" 2>/dev/null || rr=$?
   # 道具の呼び出しで認証のファイルを開こうとした跡（伏せ字は完全一致だけなので、base64 などの形は見つけられない）。

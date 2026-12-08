@@ -1341,8 +1341,12 @@ if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-hang ]; then echo $$ > FAKE_DIR/fa
 # 一覧はレビューと同じ in-process の側で取る。引数がちょうど「plugins list --process-model in-process」のときだけ空と答える
 if [ "$1" = plugins ] && [ "$*" != "plugins list --process-model in-process" ]; then pwd > FAKE_DIR/fake-plugins.log; printf 'Installed plugins:\n  org-hooks (managed, daemon)\n'; exit 0; fi
 if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fake-plugins ]; then printf 'Installed plugins:\n  org-hooks (managed)\n'; elif [ -e FAKE_DIR/fake-plugins-fail ]; then echo "No plugins installed."; exit 1; else echo "No plugins installed."; fi; exit 0; fi
+# 認証の確認の途中で、リンクを更新後の普通のファイルに置き換え、その値をエラー出力に出してから失敗する
+if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-rotate ]; then rm -f ../data/devin/credentials.toml; printf 'token = "RotatedAuthToken0123456789"\n' > ../data/devin/credentials.toml; echo "refreshed RotatedAuthToken0123456789" >&2; echo "Not logged in"; exit 0; fi
 if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; fi; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
+# レビューの途中でトークンを更新し、リンクを普通のファイルに置き換える（rename で差し替える書き方のふり）
+if [ -e FAKE_DIR/fake-run-rotate ]; then rm -f "$XDG_DATA_HOME/devin/credentials.toml"; printf 'token = "RotatedRunToken0123456789"\n' > "$XDG_DATA_HOME/devin/credentials.toml"; fi
 e=""; while [ $# -gt 0 ]; do [ "$1" = --export ] && e="$2"; shift; done
 printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git diff"}}]}]}\n' > "$e"
 echo "No problems found."
@@ -1570,5 +1574,20 @@ mkdir -p src; echo N8 > src/n8.py; G add src/n8.py
 AI_REVIEW_DRY_CAT="src/n8.py" run --local --out .review-reports/dvnp
 G config --unset diff.noprefix; G config --unset color.ui; G reset -q --hard; G checkout -q dv1
 grep -q '^cat:src/n8.py: N8' .review-reports/dvnp/devin-review.md 2>/dev/null && ! grep -q '^FALLBACK devin-review' .review-reports/dvnp/status.txt && ok "--local の差分は diff.noprefix・color.ui に左右されない" || ng "dvnp: $(cat .review-reports/dvnp/status.txt) $(grep '^cat:' .review-reports/dvnp/devin-review.md 2>/dev/null)"
+# ---- 15 周目の指摘 ----
+# 準備（認証の確認）でリンクが更新後の普通のファイルに置き換わり、その値がエラー出力に出てから失敗しても、記録には残さない
+touch "$T/fake-auth-rotate"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrot >/dev/null 2>&1; rm -f "$T/fake-auth-rotate"
+grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvrot/status.txt && [ -e .review-reports/dvrot/devin-review.setup.log ] && ! grep -rq 'RotatedAuthToken0123456789' .review-reports/dvrot && ok "準備に失敗したときの記録でも、更新後の認証の値を伏せる" || ng "dvrot: $(cat .review-reports/dvrot/status.txt) / $(grep -rl RotatedAuthToken .review-reports/dvrot)"
+# 終わった後に認証のファイルがリンクのままでなければ、status に WARN を残す
+touch "$T/fake-run-rotate"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr >/dev/null 2>&1; rm -f "$T/fake-run-rotate"
+grep -q '^WARN devin-review .*認証のファイル' .review-reports/dvrr/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr && ok "Devin が認証のファイルのリンクを普通のファイルに置き換えたら、WARN を残す" || ng "dvrr: $(cat .review-reports/dvrr/status.txt)"
+XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr2 >/dev/null 2>&1
+! grep -q '^WARN devin-review .*認証のファイル' .review-reports/dvrr2/status.txt && grep -q '^ok devin-review' .review-reports/dvrr2/status.txt && ok "認証のファイルがリンクのままなら WARN を残さない" || ng "dvrr2: $(cat .review-reports/dvrr2/status.txt)"
+# --local: 未追跡の一覧を取る git ls-files が失敗したら、欠けたコピーで Devin を起動しない
+mkdir -p "$T/lsfail"; printf '#!/bin/sh\nz=0; o=0; f=0; for a in "$@"; do case "$a" in ls-files) f=1 ;; -o) o=1 ;; core.fsmonitor=false) z=1 ;; esac; done\n[ $f = 1 ] && [ $o = 1 ] && [ $z = 1 ] && { echo "fatal: index file corrupt" >&2; exit 128; }\nexec "%s" "$@"\n' "$(command -v git)" > "$T/lsfail/git"; chmod +x "$T/lsfail/git"
+echo u15 > untracked15.txt
+PATH="$T/lsfail:$PATH" run --local --out .review-reports/dvlsf
+rm -f untracked15.txt
+grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvlsf/status.txt && ok "--local で未追跡の一覧を取れなければ、Devin を起動せずに切り替える" || ng "dvlsf: $(cat .review-reports/dvlsf/status.txt)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
