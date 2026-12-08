@@ -1419,6 +1419,8 @@ shift 2; printf '%s\n' "$*" >> FAKE_DIR/fake-sbx.log
 exec "$@"
 SH
 sed -i.bak "s|FAKE_DIR|$T|g" "$T/fb/sandbox-exec"; rm -f "$T/fb/sandbox-exec.bak"; chmod +x "$T/fb/sandbox-exec"
+# 偽の codesign: devin 本体の署名の ID を devin と答える（偽の devin はシェルのスクリプトで、署名が無い）
+printf '#!/bin/sh\n[ -e "%s/fake-nosign" ] && { echo "code object is not signed at all" >&2; exit 1; }\necho "Identifier=devin" >&2\n' "$T" > "$T/fb/codesign"; chmod +x "$T/fb/codesign"
 # claude・codex は PATH に入れない（/usr/bin と /bin には無い）。自前観点は未導入、Codex も無い状態で Devin だけを動かす
 XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake >/dev/null 2>&1
 st=.review-reports/dvfake/status.txt
@@ -1429,12 +1431,21 @@ sb_rev="$(grep -l 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"; sb_only
 # HOME の外のリポジトリでも、元の作業ツリーと出力先の読み取りを断る（ignore 済みの秘密情報・未コミットの変更・並列の出力）
 rtop="$(pwd -P)"; rout="$(cd .review-reports/dvfake && pwd -P)"
 [ -n "$sb_rev" ] && grep -qF "(subpath \"$rtop\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtop\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rout\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtop\")" "$sb_only" && ok "HOME の外のリポジトリでも、Devin のプロファイルは元の作業ツリーと出力先の読み取りを断る" || ng "作業ツリーの読み取り: $(grep 'file-read' "$sb_rev" 2>/dev/null | cut -c1-300)"
+# 認証のファイルの読み取りとプロキシへの通信は、署名の ID が devin のプロセスだけ（許したシェル・python には許さない）。
+# 一時領域と元の git のディレクトリの読み取りも断る
+rtmp="$(cd "${TMPDIR:-/tmp}" && pwd -P)"; rgd="$(cd "$(G rev-parse --git-common-dir)" && pwd -P)"
+[ -n "$sb_rev" ] && grep -q '(allow file-read\* (require-all (literal "[^"]*credentials.toml") (signing-identifier "devin")))' "$sb_rev" && grep -q '(allow network-outbound (require-all (remote tcp "localhost:[0-9]*") (signing-identifier "devin")))' "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtmp\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rgd\")" "$sb_rev" && ok "認証のファイルとプロキシへの通信は署名の ID が devin のプロセスだけに許し、一時領域と元の git のディレクトリの読み取りを断る" || ng "署名の ID と読み取り: $(grep -E 'signing|deny file-read' "$sb_rev" 2>/dev/null | cut -c1-400)"
 # レビューの Devin の通信は手元のプロキシ（egress-proxy.py）だけにする（任意のホストの 443 番・DNS を許さない）
 pxp="$(sed -n 's/^proxy=http:\/\/127\.0\.0\.1:\([0-9][0-9]*\)|http:\/\/127\.0\.0\.1:[0-9][0-9]*$/\1/p' "$T/fake-proxy.log" 2>/dev/null)"
-[ -n "$pxp" ] && [ -n "$sb_rev" ] && grep -qF "(allow network-outbound (remote tcp \"localhost:$pxp\"))" "$sb_rev" && ! grep -qF '*:443' "$sb_rev" && ! grep -qF 'mDNSResponder' "$sb_rev" && ok "レビューの Devin は HTTPS_PROXY で手元のプロキシを通し、プロファイルはそのポートへの通信だけを許す" || ng "プロキシ: $(cat "$T/fake-proxy.log" 2>/dev/null) $(grep network "$sb_rev" 2>/dev/null)"
+[ -n "$pxp" ] && [ -n "$sb_rev" ] && grep -qF "(allow network-outbound (require-all (remote tcp \"localhost:$pxp\") (signing-identifier \"devin\")))" "$sb_rev" && ! grep -qF '*:443' "$sb_rev" && ! grep -qF 'mDNSResponder' "$sb_rev" && ok "レビューの Devin は HTTPS_PROXY で手元のプロキシを通し、プロファイルはそのポートへの通信だけを許す" || ng "プロキシ: $(cat "$T/fake-proxy.log" 2>/dev/null) $(grep network "$sb_rev" 2>/dev/null)"
 ! pgrep -f "egress-proxy.py --port-file $T" >/dev/null 2>&1 && ok "終わった後に、手元のプロキシを止める" || ng "プロキシが残っている: $(pgrep -fl "egress-proxy.py --port-file $T")"
 [ -n "$sb_only" ] && grep -qx '(deny process-exec)' "$sb_only" && grep -qF "(literal \"$dvreal\")" "$sb_only" && ! grep -qF '/bin/sh' "$sb_only" && ok "auth status・plugins list の Devin のプロファイルは devin の実体だけを許す" || ng "devin だけのプロファイル: $(cat "$sb_only" 2>/dev/null)"
 grep -q 'dvbin/devin --model swe-2-1-high ' "$T/fake-sbx.log" 2>/dev/null && grep -q 'dvbin/devin plugins list --process-model in-process' "$T/fake-sbx.log" && grep -q 'dvbin/devin auth status' "$T/fake-sbx.log" && ok "レビュー・auth status・plugins list の devin を sandbox-exec で包んで起動する" || ng "sandbox-exec で包んでいない: $(cat "$T/fake-sbx.log" 2>/dev/null | cut -c1-200)"
+# devin 本体の署名の ID を読めなければ、Devin を起動せずに切り替える
+: > "$T/fake-nosign"
+XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvnosign >/dev/null 2>&1
+rm -f "$T/fake-nosign"
+grep -q '^FALLBACK devin-review -> codex-review (devin 本体の署名の ID を読めない' .review-reports/dvnosign/status.txt && ok "devin 本体の署名の ID を読めなければ、Devin を使わずに切り替える" || ng "dvnosign: $(cat .review-reports/dvnosign/status.txt)"
 # sandbox-exec が無ければ Devin を起動せず Codex に切り替える
 mkdir -p "$T/nosbx"; for f in /usr/bin/*; do [ "${f##*/}" = sandbox-exec ] || ln -sf "$f" "$T/nosbx/${f##*/}"; done
 rm -f "$T/fb/sandbox-exec.off"; mv "$T/fb/sandbox-exec" "$T/fb/sandbox-exec.off"

@@ -365,6 +365,13 @@ _DEVIN_ANY_HEADING = re.compile(r"^\s*#{1,6}\s")
 _DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
 
 
+# 明示の重大度の書き方（Severity: High・Risk: High.・**Priority**: Critical・high-severity など）。段の行の形でなくても、
+# 他の段の行や「No problems found.」と混ざっていても High として数える
+_DEVIN_EXPLICIT_HIGH = re.compile(
+    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
+    r"|\b(?:high|critical)[\s-]+(?:severity|risk|priority)\b", re.I)
+
+
 def _devin_high_word(l):
     """段の無い位置付きの行に、High に寄せる単語があるか"""
     return bool(_DEVIN_HIGH_WORD.search(_DEVIN_LOC_BARE.sub(" ", _DEVIN_LOC.sub(" ", _devin_unquote(l)))))
@@ -613,6 +620,9 @@ def devin_levels(text):
     if not (c["High"] or c["Medium"] or c["Low"] or loose or (none and not unlabeled)):
         if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in outside):
             loose = loose_high = True
+    # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
+    if any(not devin_line_info(l[:_DEVIN_MAX_LINE])[0] and _DEVIN_EXPLICIT_HIGH.search(l[:_DEVIN_MAX_LINE]) for l in outside):
+        loose = loose_high = True
     c["none"] = none
     c["loose"] = loose
     c["loose_high"] = loose_high
@@ -903,16 +913,23 @@ def cmd_devin_sandbox(a):
         allow_read += [sys.prefix, sys.base_prefix]
     allow_read = _sbx_paths(allow_read)
     allow_file = _sbx_paths(a.allow_read_file)
+    signed_file = _sbx_paths(a.signed_read_file)
     if deny_read:
         # 許したプログラム・場所に至る道の途中のリンク（mise の python/3.14 → 3.14.5 など）は、リンクそのものを読めないと
         # たどれないので、リンクだけを literal で許す（リンクの先は、許した場所か HOME の外にある）
-        for p in [os.path.abspath(x) for x in progs + list(a.allow_read) + list(a.allow_read_file)]:
+        for p in [os.path.abspath(x) for x in progs + list(a.allow_read) + list(a.allow_read_file) + list(a.signed_read_file)]:
             cur = ""
             for part in p.strip("/").split("/"):
                 cur += "/" + part
                 if os.path.islink(cur) and cur not in allow_file:
                     allow_file.append(cur)
-    for p in names + deny_read + allow_read + allow_file + list(a.write_dir) + _sbx_paths(a.write_dir):
+    if a.signed_read_file and not a.signed_id:
+        sys.stderr.write("devin-sandbox: --signed-read-file には --signed-id が要る\n")
+        sys.exit(2)
+    if a.signed_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", a.signed_id):
+        sys.stderr.write("devin-sandbox: 署名の ID に書けない文字がある\n")
+        sys.exit(2)
+    for p in names + deny_read + allow_read + allow_file + signed_file + list(a.write_dir) + _sbx_paths(a.write_dir):
         if not _sbx_ok(p):
             sys.stderr.write("devin-sandbox: プロファイルに書けない文字を含むパス\n")
             sys.exit(2)
@@ -941,7 +958,12 @@ def cmd_devin_sandbox(a):
             if a.proxy_port:
                 # 手元のプロキシ（egress-proxy.py。許したホストの 443 番だけに中継する）のポートだけ。名前はプロキシが引くので
                 # DNS も許さない（シェルの組み込みの /dev/tcp で、ほかのホストへ直接つながせない）
-                f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "localhost:%d"))\n' % a.proxy_port)
+                # --signed-id があれば、その署名の ID のプロセス（devin 本体）だけに許す（許したシェル・python からプロキシを
+                # 通して、利用者の認証で Cognition の API を直接呼ばせない）
+                tgt = '(remote tcp "localhost:%d")' % a.proxy_port
+                if a.signed_id:
+                    tgt = '(require-all %s (signing-identifier %s))' % (tgt, json.dumps(a.signed_id))
+                f.write('(deny network-outbound)\n(allow network-outbound %s)\n' % tgt)
             else:
                 f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "*:443") '
                         '(remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n')
@@ -952,10 +974,14 @@ def cmd_devin_sandbox(a):
             allow = ["(subpath %s)" % json.dumps(x) for x in allow_read] + ["(literal %s)" % json.dumps(x) for x in allow_file]
             if allow:
                 f.write("(allow file-read* %s)\n" % " ".join(allow))
+            # 認証のファイルは、署名の ID が合うプロセス（devin 本体）だけに読ませる（require-all で、パスと ID の両方を条件にする。
+            # 1 つの規則に並べた条件は「どれか」になるので使わない）
+            for x in signed_file:
+                f.write("(allow file-read* (require-all (literal %s) (signing-identifier %s)))\n" % (json.dumps(x), json.dumps(a.signed_id)))
             # 許した場所の祖先のディレクトリは、属性（stat）だけ読めるようにする（git が alternates のパスを正規化するときなどに
             # 祖先をたどる。中身の一覧や読み取り（file-read-data）は許さない）
             anc = []
-            for x in allow_read + allow_file:
+            for x in allow_read + allow_file + signed_file:
                 cur = ""
                 for part in x.strip("/").split("/")[:-1]:
                     cur += "/" + part
@@ -2221,6 +2247,8 @@ def main():
     psb.add_argument("--allow-read", action="append", default=[])
     psb.add_argument("--allow-read-file", action="append", default=[])
     psb.add_argument("--proxy-port", type=int, default=None)
+    psb.add_argument("--signed-id", default="")
+    psb.add_argument("--signed-read-file", action="append", default=[])
     psb.set_defaults(fn=cmd_devin_sandbox)
     pcg = sp.add_parser("codex-guard")
     pcg.add_argument("--config", required=True)

@@ -2,11 +2,11 @@
 """Devin の外への通信を絞る、手元の CONNECT プロキシ（標準ライブラリのみ）。
 
 使い方:
-  egress-proxy.py --port-file <file> --allow <ホスト名の接尾辞> [--allow …] [--log <file>] [--parent-pid <pid>]
+  egress-proxy.py --port-file <file> --allow <ホスト名> [--allow …] [--log <file>] [--parent-pid <pid>]
 
 127.0.0.1 の空いたポートで待ち受け、そのポート番号を --port-file に書く（書き終えてから名前を付け替える）。
-受け付けるのは `CONNECT <host>:443` だけで、<host> が --allow のどれか（そのものか、その下のサブドメイン）に
-当たるときだけ、名前を引いて 443 番へつなぐ。それ以外（ほかのホスト・ほかのポート・IP アドレスの直書き・
+受け付けるのは `CONNECT <host>:443` だけで、<host> が --allow のどれかと
+一致する（サブドメインは含めない）ときだけ、名前を引いて 443 番へつなぐ。それ以外（ほかのホスト・ほかのポート・IP アドレスの直書き・
 CONNECT 以外の要求）は 403 を返して切る。--log には、通した・断った宛先を 1 行ずつ書く（中身は書かない）。
 --parent-pid のプロセスが終わったら、自分も終わる（呼び出し側の後片づけが漏れても残らない）。
 
@@ -28,7 +28,7 @@ _HOST = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?(?:\.[A-Za-z0
 
 
 def allowed(host, allow):
-    """host が allow のどれかそのものか、そのサブドメインなら真。IP アドレスの直書きは断る"""
+    """host が allow のどれかと一致すれば真（サブドメインは含めない）。IP アドレスの直書きは断る"""
     h = host.lower().rstrip(".")
     if not _HOST.match(h):
         return False
@@ -37,7 +37,7 @@ def allowed(host, allow):
         return False
     except ValueError:
         pass
-    return any(h == a or h.endswith("." + a) for a in allow)
+    return h in allow
 
 
 def parse_connect(head):
@@ -149,6 +149,7 @@ def main():
         try:
             c, _ = srv.accept()
         except OSError:
+            time.sleep(0.1)   # ファイル記述子が尽きたときなどに空回りしない
             continue
         threading.Thread(target=proxy.handle, args=(c,), daemon=True).start()
 

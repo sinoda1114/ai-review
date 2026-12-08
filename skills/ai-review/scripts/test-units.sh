@@ -11,6 +11,8 @@ pass=0; fail=0
 ok(){ echo "  PASS $1"; pass=$((pass+1)); }
 ng(){ echo "  FAIL $1"; fail=$((fail+1)); }
 G(){ git -c user.email=t@t -c user.name=t "$@"; }
+# codex-guard（TOML を読む）の検査は、tomllib のある python（3.11 以上）で動かす。無ければそのケースだけ飛ばす
+TOMLPY=""; for c in python3.14 python3.13 python3.12 python3.11 python3; do p="$(command -v "$c" 2>/dev/null)" && "$p" -I -c 'import tomllib' 2>/dev/null && { TOMLPY="$p"; break; }; done
 
 echo "1. gate.py"
 # git が見つからなくても、is_ancestor は例外で落ちずに False を返す
@@ -968,8 +970,9 @@ o39="$(cd "$r39" && bash "$ESC" --local 2>/dev/null)"
 printf '%s' "$o39" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "my \"prod\".pem" in d["secret_paths"], d' 2>/dev/null && ok "--local の判定は、引用符を含む名前も秘密情報にする" || ng "引用符を含む名前（--local）: $o39"
 o39b="$(cd "$r39" && bash "$ESC" --base main 2>/dev/null)"
 printf '%s' "$o39b" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "b\\x.pem" in d["secret_paths"], d' 2>/dev/null && ok "branch の判定は、バックスラッシュを含む名前も秘密情報にする" || ng "バックスラッシュを含む名前（branch）: $o39b"
+if [ -n "$TOMLPY" ]; then
 # gate codex-guard: --ignore-user-config で無視される提供元の設定が効いていれば、Codex を起動しない
-cg(){ printf '%s\n' "$2" > "$T/cg.toml"; python3 -I "$GP" codex-guard --config "$T/cg.toml" >/dev/null 2>&1; r=$?; [ "$r" = "$1" ]; }
+cg(){ printf '%s\n' "$2" > "$T/cg.toml"; "$TOMLPY" -I "$GP" codex-guard --config "$T/cg.toml" >/dev/null 2>&1; r=$?; [ "$r" = "$1" ]; }
 cg 1 'model_provider = "azure"' && ok "codex-guard: 最上位で openai 以外の提供元を選んでいれば止める" || ng "codex-guard: 最上位の提供元"
 cg 1 'profile = "w"
 [profiles.w]
@@ -987,13 +990,14 @@ cg 1 'chatgpt_base_url = "https://example.invalid"' && cg 1 'forced_chatgpt_work
 openai_base_url = "https://example.invalid"' && ok "codex-guard: openai_base_url・chatgpt_base_url・forced_chatgpt_workspace_id があれば止める" || ng "codex-guard: 送り先の設定"
 cg 1 'profile = "missing"' && ok "codex-guard: 選んだプロファイルが無ければ止める" || ng "codex-guard: 無いプロファイル"
 cg 1 'x = [' && ok "codex-guard: 読めなければ止める" || ng "codex-guard: 壊れた TOML"
-rm -f "$T/cg.toml"; python3 -I "$GP" codex-guard --config "$T/cg.toml" >/dev/null 2>&1 && ok "codex-guard: config.toml が無ければ通す（既定の OpenAI）" || ng "codex-guard: 無い config.toml"
+rm -f "$T/cg.toml"; "$TOMLPY" -I "$GP" codex-guard --config "$T/cg.toml" >/dev/null 2>&1 && ok "codex-guard: config.toml が無ければ通す（既定の OpenAI）" || ng "codex-guard: 無い config.toml"
 # プロジェクトの .codex/config.toml も同じ基準で見る（--ignore-user-config では読まれないが、送り先を選んだつもりのリポジトリなので断る）
 printf 'model_provider = "azure"\n' > "$T/cgp.toml"
-python3 -I "$GP" codex-guard --config "$T/none.toml" --project "$T/cgp.toml" >/dev/null 2>&1; [ $? = 1 ] && ok "codex-guard: プロジェクトの設定で提供元を選んでいれば止める" || ng "codex-guard: プロジェクトの提供元"
+"$TOMLPY" -I "$GP" codex-guard --config "$T/none.toml" --project "$T/cgp.toml" >/dev/null 2>&1; [ $? = 1 ] && ok "codex-guard: プロジェクトの設定で提供元を選んでいれば止める" || ng "codex-guard: プロジェクトの提供元"
 printf '[model_providers.azure]\nname = "Azure"\n' > "$T/cgp.toml"
-python3 -I "$GP" codex-guard --config "$T/none.toml" --project "$T/cgp.toml" >/dev/null 2>&1 && ok "codex-guard: プロジェクトの設定が定義だけなら通す" || ng "codex-guard: プロジェクトの定義だけ"
+"$TOMLPY" -I "$GP" codex-guard --config "$T/none.toml" --project "$T/cgp.toml" >/dev/null 2>&1 && ok "codex-guard: プロジェクトの設定が定義だけなら通す" || ng "codex-guard: プロジェクトの定義だけ"
 rm -f "$T/cgp.toml"
+else echo "  SKIP tomllib のある python が無いので、codex-guard のケースを飛ばす"; fi
 # gate devin-sandbox: プログラムの起動を断り、許すものはリンクとその実体を JSON の文字列で書く
 mkdir -p "$T/sbx/real-dir"; printf '#!/bin/sh\n' > "$T/sbx/real-dir/real"; ln -sf "$T/sbx/real-dir/real" "$T/sbx/link"
 rm -f "$T/sbx/p.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/p.sb" --exe "$T/sbx/link" 2>/dev/null
@@ -1022,20 +1026,43 @@ assert "(deny network-outbound)" in t and '(allow network-outbound (remote tcp "
 assert "*:443" not in t and "mDNSResponder" not in t, t
 PY
 rm -f "$T/sbx/px2.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/px2.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" --proxy-port 0 >/dev/null 2>&1 && ng "devin-sandbox: 不正なポートを通した" || ok "devin-sandbox: 不正なプロキシのポートなら作らない"
-# egress-proxy（24 回目）: 許したホスト（とそのサブドメイン）の 443 番の CONNECT だけを通す
+# gate devin-sandbox --signed-id（25 回目）: 認証のファイルの読み取りとプロキシへの通信は、その署名の ID のプロセス（devin）だけに許す
+rm -f "$T/sbx/sg.sb"; printf 'k = 1\n' > "$T/sbx/cred.toml"
+python3 -I "$GP" devin-sandbox --dst "$T/sbx/sg.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" --proxy-port 4321 --signed-id devin --deny-read "$T/sbx" --allow-read "$T/sbx/sub" --signed-read-file "$T/sbx/cred.toml" 2>/dev/null
+python3 -I - "$T/sbx/sg.sb" "$T/sbx/cred.toml" <<'PY' && ok "devin-sandbox: --signed-id では、認証のファイルとプロキシへの通信を署名の ID で絞る" || ng "devin-sandbox --signed-id: $(cat "$T/sbx/sg.sb" 2>/dev/null)"
+import json, os, sys
+t = open(sys.argv[1]).read()
+c = os.path.realpath(sys.argv[2])
+assert '(allow network-outbound (require-all (remote tcp "localhost:4321") (signing-identifier "devin")))' in t, t
+assert '(allow file-read* (require-all (literal %s) (signing-identifier "devin")))' % json.dumps(c) in t, t
+assert "(literal %s)" % json.dumps(c) not in t.replace('(require-all (literal %s)' % json.dumps(c), ""), t
+PY
+python3 -I "$GP" devin-sandbox --dst "$T/sbx/sg2.sb" --exe "$T/sbx/link" --signed-id 'a"b' >/dev/null 2>&1 && ng "devin-sandbox: 書けない文字の署名の ID を通した" || ok "devin-sandbox: 書けない文字の署名の ID なら作らない"
+if command -v sandbox-exec >/dev/null 2>&1; then
+  # 実測: 署名の ID が違うプロセス（cat は com.apple.cat）は、許し直した認証のファイルを読めない
+  rm -f "$T/sbx/sg3.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/sg3.sb" --exe /bin/cat --deny-read "$T/sbx" --signed-id devin --signed-read-file "$T/sbx/cred.toml" 2>/dev/null
+  e="$(sandbox-exec -f "$T/sbx/sg3.sb" /bin/cat "$T/sbx/cred.toml" 2>&1)"
+  case "$e" in *"Operation not permitted"*) ok "sandbox-exec: 署名の ID が devin でないプロセスは、認証のファイルを読めない" ;; *) ng "sandbox-exec の署名の ID: $e" ;; esac
+  rm -f "$T/sbx/sg4.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/sg4.sb" --exe /bin/cat --deny-read "$T/sbx" --signed-id com.apple.cat --signed-read-file "$T/sbx/cred.toml" 2>/dev/null
+  [ "$(sandbox-exec -f "$T/sbx/sg4.sb" /bin/cat "$T/sbx/cred.toml" 2>&1)" = "k = 1" ] && ok "sandbox-exec: 署名の ID が合うプロセスは、認証のファイルを読める" || ng "sandbox-exec の署名の ID（合う側）: $(sandbox-exec -f "$T/sbx/sg4.sb" /bin/cat "$T/sbx/cred.toml" 2>&1)"
+else
+  echo "  SKIP sandbox-exec が無いので、署名の ID の実測を飛ばす"
+fi
+# egress-proxy（24・25 回目）: 許したホスト（完全一致）の 443 番の CONNECT だけを通す
 out="$(python3 -I - "$here" <<'PY' 2>&1
 import importlib.util, os, socket, subprocess, sys, tempfile, time
 here = sys.argv[1]
 spec = importlib.util.spec_from_file_location("ep", os.path.join(here, "egress-proxy.py"))
 ep = importlib.util.module_from_spec(spec); spec.loader.exec_module(ep)
-al = ["codeium.com", "devin.ai"]
-for h, want in (("server.codeium.com", True), ("api.devin.ai", True), ("devin.ai", True), ("API.DEVIN.AI.", True),
-                ("evil.com", False), ("devin.ai.evil.com", False), ("evildevin.ai", False), ("1.2.3.4", False),
+al = ["server.codeium.com", "api.devin.ai"]
+for h, want in (("server.codeium.com", True), ("api.devin.ai", True), ("API.DEVIN.AI.", True),
+                ("devin.ai", False), ("x.api.devin.ai", False), ("other.codeium.com", False),
+                ("evil.com", False), ("api.devin.ai.evil.com", False), ("evildevin.ai", False), ("1.2.3.4", False),
                 ("localhost", False), ("a..devin.ai", False), ("x_y.devin.ai", False)):
     assert ep.allowed(h, al) is want, (h, want)
 d = tempfile.mkdtemp()
 pf = os.path.join(d, "port"); lg = os.path.join(d, "log")
-p = subprocess.Popen([sys.executable, "-I", os.path.join(here, "egress-proxy.py"), "--port-file", pf, "--allow", "devin.ai", "--log", lg])
+p = subprocess.Popen([sys.executable, "-I", os.path.join(here, "egress-proxy.py"), "--port-file", pf, "--allow", "api.devin.ai", "--log", lg])
 try:
     for _ in range(50):
         if os.path.exists(pf):
@@ -1121,15 +1148,17 @@ d="$T/dv22"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' 
 printf '[High] a.py:1 SQL injection\n[Low] c.py:3 naming; [High] d.py:4 command injection\n' > "$d/devin-review.failed.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert any(i["file"]=="a.py" for i in a) and any(i["file"]=="" and i["tier"]=="BLOCK" for i in a), a' 2>/dev/null && ok "gate: 捨てた出力の決めた形ではない High も、決めた形の High と別に自動の項目にする" || ng "gate（22 回目 捨てた High）: $(python3 "$GP" summary --run "$d" | head -c 600)"
+if [ -n "$TOMLPY" ]; then
 # gate codex-guard: 最上位の cli_auth_credentials_store を出す（呼び出し側が -c で引き継ぐ）。知らない値は止める
 printf 'cli_auth_credentials_store = "keyring"\n' > "$T/cgs.toml"
-[ "$(python3 -I "$GP" codex-guard --config "$T/cgs.toml" 2>/dev/null)" = "keyring" ] && ok "codex-guard: 認証の保存方式を出す" || ng "codex-guard: 保存方式: $(python3 -I "$GP" codex-guard --config "$T/cgs.toml" 2>&1)"
+[ "$("$TOMLPY" -I "$GP" codex-guard --config "$T/cgs.toml" 2>/dev/null)" = "keyring" ] && ok "codex-guard: 認証の保存方式を出す" || ng "codex-guard: 保存方式: $("$TOMLPY" -I "$GP" codex-guard --config "$T/cgs.toml" 2>&1)"
 printf 'profile = "p"\n[profiles.p]\ncli_auth_credentials_store = "keyring"\n' > "$T/cgs.toml"
-o="$(python3 -I "$GP" codex-guard --config "$T/cgs.toml" 2>/dev/null)"; r=$?
+o="$("$TOMLPY" -I "$GP" codex-guard --config "$T/cgs.toml" 2>/dev/null)"; r=$?
 [ $r -eq 0 ] && [ -z "$o" ] && ok "codex-guard: 保存方式はプロファイルではなく最上位から取る" || ng "codex-guard: プロファイルの保存方式: rc=$r [$o]"
 printf 'cli_auth_credentials_store = "bogus"\n' > "$T/cgs.toml"
-python3 -I "$GP" codex-guard --config "$T/cgs.toml" >/dev/null 2>&1 && ng "codex-guard: 知らない保存方式を通した" || ok "codex-guard: 知らない保存方式なら止める"
+"$TOMLPY" -I "$GP" codex-guard --config "$T/cgs.toml" >/dev/null 2>&1 && ng "codex-guard: 知らない保存方式を通した" || ok "codex-guard: 知らない保存方式なら止める"
 rm -f "$T/cgs.toml"
+else echo "  SKIP tomllib のある python が無いので、codex-guard のケースを飛ばす"; fi
 # gate devin-sandbox: 本物の HOME の読み取りを断り、要るものだけを後ろで許し直す（SBPL は最後に当たった規則が効く）
 mkdir -p "$T/fh/ok" "$T/fh/repo/.git/objects"; printf 'CANARY-SECRET\n' > "$T/fh/canary"; printf 'fine\n' > "$T/fh/ok/x"; printf 'cred\n' > "$T/fh/cred.toml"
 rm -f "$T/sbx/r.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/r.sb" --exe /bin/cat --write-dir "$T/sbx" \
@@ -1196,11 +1225,34 @@ print("ok")
 PY
 )"
 [ "$out" = "ok" ] && ok "gate: 段の無い 10 万文字の行でも、Devin の出力の読み取りが 3 秒以内に終わる" || ng "gate（24 回目・長い行）: $out"
+# gate（25 回目）: 明示の重大度の書き方（Risk: High. など）は、[Medium] の行や「No problems found.」と混ざっても BLOCK
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+for t in ("[Medium] a.py:1 naming\nThe login handler has an injection. Risk: High.\n",
+          "No problems found.\nThe login handler has an injection. Risk: High.\n",
+          "[Low] a.py:1 typo\n1. SQL injection in app.py line 12. **Severity**: High\n",
+          "No problems found.\nThere is a high-severity injection in app.py.\n",
+          "[Medium] a.py:1 x\nPriority: Critical - command injection\n"):
+    v, lv = gate.devin_verdict(t)
+    assert v == "block", ("mixed", t, v, lv)
+for t in ("No problems found.\nThis is a high-level refactor with no issues.\n",
+          "[Medium] a.py:1 high memory use in the loop\n",
+          "No problems found.\nRisk: Low.\n"):
+    v, lv = gate.devin_verdict(t)
+    assert v != "block", ("not-high", t, v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 明示の重大度の High は、ほかの段の行や No problems found. と混ざっても BLOCK" || ng "gate（25 回目）: $out"
+if [ -n "$TOMLPY" ]; then
 # gate codex-guard: forced_login_method は --ignore-user-config で落ちるので止める
 printf 'forced_login_method = "chatgpt"\n' > "$T/cgf.toml"
-python3 -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: forced_login_method を通した" || ok "codex-guard: forced_login_method があれば止める"
+"$TOMLPY" -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: forced_login_method を通した" || ok "codex-guard: forced_login_method があれば止める"
 printf 'profile = "p"\n[profiles.p]\nforced_login_method = "api"\n' > "$T/cgf.toml"
-python3 -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: プロファイルの forced_login_method を通した" || ok "codex-guard: プロファイルで選んだ forced_login_method も止める"
+"$TOMLPY" -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: プロファイルの forced_login_method を通した" || ok "codex-guard: プロファイルで選んだ forced_login_method も止める"
 rm -f "$T/cgf.toml"
+else echo "  SKIP tomllib のある python が無いので、codex-guard のケースを飛ばす"; fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

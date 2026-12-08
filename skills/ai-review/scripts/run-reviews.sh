@@ -1135,11 +1135,10 @@ devin_git_via_gate() {
   done
   return 0
 }
-# Devin の通信を絞る手元のプロキシ（egress-proxy.py）を起動し、待ち受けのポートを出す。通すのは Cognition のホスト
-# （codeium.com・devin.ai とそのサブドメイン）の 443 番だけ（Devin CLI 3000.16.16 の通信先を実測。DESIGN-v3.md の
-# 2026-12-09 の追記）。親（このスクリプト）が終わればプロキシも終わる。ポートは devin_px_port に置く（サブシェルで
+# Devin の通信を絞る手元のプロキシ（egress-proxy.py）を起動し、待ち受けのポートを出す。通すのは、Devin CLI 3000.16.16 で
+# 実測した Cognition のホスト（完全一致。サブドメインは含めない）の 443 番だけ（DESIGN-v3.md の 2026-12-09 の追記）。親（このスクリプト）が終わればプロキシも終わる。ポートは devin_px_port に置く（サブシェルで
 # 呼ぶと、後片づけの一覧 devin_proxies が親に残らないため）。<一時フォルダ>
-DEVIN_EGRESS_ALLOW="codeium.com devin.ai"
+DEVIN_EGRESS_ALLOW="api.devin.ai server.codeium.com unleash.codeium.com"
 devin_start_proxy() {
   local d="$1" pid i h a=()
   for h in $DEVIN_EGRESS_ALLOW; do a+=(--allow "$h"); done
@@ -1159,15 +1158,41 @@ devin_start_proxy() {
 # 出力先・隔離 worktree の読み取りを断り、Devin が要るものだけを許し直す: 一時フォルダ、本物の認証のファイル、HOME の下にあるときの devin の実体のフォルダと
 # git の本体の置き場所（作業コピーは取り込んだ専用のリポジトリで、元の .git/objects を借りないので許し直さない）。
 # <一時フォルダ> [<作業コピー>]
+# devin 本体の署名の ID（codesign の Identifier）を出す。プロファイルで、認証のファイルの読み取りとプロキシへの通信を
+# この ID のプロセスだけに許す（許したシェル・python には許さない）。取れなければ偽（Devin を起動せずに切り替える）
+devin_sign_id() {
+  local cs id
+  cs="$(command -v codesign 2>/dev/null)" || return 1
+  id="$("$cs" -dv "$devin_bin" 2>&1 | sed -n 's/^Identifier=//p' | head -1)"
+  case "$id" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  echo "$id"
+}
 devin_read_args() {
-  local d="$1" ws="${2:-}" c
+  local d="$1" ws="${2:-}" sid="${3:-}" c g
   printf '%s\0' --deny-read "$HOME" --allow-read "$d"
+  # 一時領域（並行して動く他の Devin の一時フォルダ・他のリポジトリの隔離 worktree・他のツールの一時ファイル）も断り、
+  # 自分の一時フォルダだけを許し直す
+  printf '%s\0' --deny-read "$tmp_root"
+  [ -d /private/tmp ] && printf '%s\0' --deny-read /private/tmp
+  # 元のリポジトリの git のディレクトリ（linked worktree では共通の .git も）と、同じリポジトリのすべての worktree も断る
+  # （HOME の外にあっても、stash・他の枝・本体の作業ツリーの ignore 済みの .env を読ませない）
+  for g in "$("${devin_git[@]}" -C "$repo_top" rev-parse --path-format=absolute --git-dir 2>/dev/null)" \
+           "$("${devin_git[@]}" -C "$repo_top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
+    [ -n "$g" ] && printf '%s\0' --deny-read "$g"
+  done
+  while IFS= read -r g; do
+    case "$g" in "worktree "/*) printf '%s\0' --deny-read "${g#worktree }" ;; esac
+  done < <("${devin_git[@]}" -C "$repo_top" worktree list --porcelain 2>/dev/null)
   # 元の作業ツリー・出力先・自前観点の隔離 worktree も断る（HOME の外にリポジトリがあっても、ignore 済みの秘密情報・
   # 未コミットの変更・並列に書かれている他のレビュアーの出力を読ませない）
   printf '%s\0' --deny-read "$repo_top"
   [ -n "$out" ] && printf '%s\0' --deny-read "$out"
   [ -n "$wt" ] && printf '%s\0' --deny-read "$wt"
-  [ -e "$devin_data_real/devin/credentials.toml" ] && printf '%s\0' --allow-read-file "$devin_data_real/devin/credentials.toml"
+  # 本物の認証のファイル。署名の ID を渡したら、その ID のプロセス（devin 本体）だけに許す
+  if [ -e "$devin_data_real/devin/credentials.toml" ]; then
+    if [ -n "$sid" ]; then printf '%s\0' --signed-id "$sid" --signed-read-file "$devin_data_real/devin/credentials.toml"
+    else printf '%s\0' --allow-read-file "$devin_data_real/devin/credentials.toml"; fi
+  fi
   "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" <<'PYEOF'
 import os, sys
 home = os.path.realpath(sys.argv[1])
@@ -1459,7 +1484,11 @@ seal_devin() {
   fi
   # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
   # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
-  local rra=() a3; while IFS= read -r -d '' a3; do rra+=("$a3"); done < <(devin_read_args "$d" "$ws")
+  local sid
+  if ! sid="$(devin_sign_id)"; then
+    devin_fallback_line "$name" "devin 本体の署名の ID を読めない（codesign）"; eval "dvst_$v=fallback"; return 0
+  fi
+  local rra=() a3; while IFS= read -r -d '' a3; do rra+=("$a3"); done < <(devin_read_args "$d" "$ws" "$sid")
   # 外への通信は手元のプロキシ（egress-proxy.py）を通し、Cognition のホストの 443 番だけにする。プロファイルはそのポート
   # だけを許す（許したシェルの組み込みの /dev/tcp で、任意のホストへ送らせない）
   local pxp
@@ -1468,7 +1497,7 @@ seal_devin() {
     devin_fallback_line "$name" "通信を絞る手元のプロキシを起動できない"; eval "dvst_$v=fallback"; return 0
   fi
   eval "dvpx_$v=\$pxp"
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --exe "$d/dvbin/devin" --exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi
