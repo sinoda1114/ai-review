@@ -1314,7 +1314,8 @@ mkdv(){ d="$T/dv-$1"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT:
 [ "$(mkdv d 'No problems found.')" = "pass " ] && ok "Devin の「No problems found.」だけ → pass" || ng "none"
 [ "$(mkdv e 'The change looks fine to me.')" = "must-address parse:devin-review" ] && ok "Devin の出力を読めなければ must-address（parse の自動項目）" || ng "unreadable: $(mkdv e 'x')"
 [ "$(mkdv e2 'I need your permission to run `git status --short && git branch`. Please approve it to continue.')" = "must-address parse:devin-review" ] && ok "シェルを断られて「許可が要る」とだけ返した短い出力も PASS にしない（must-address の parse）" || ng "許可待ちの返答: $(mkdv e2 'I need your permission to run x.')"
-[ "$(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')" = "pass " ] && ok "コードフェンスの中の [High] は数えない" || ng "fence"
+[ "$(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')" = "block parse:devin-review" ] && ok "外が No problems found. でも、フェンスの中の位置付きの [High] は矛盾として重い側に倒す" || ng "fence: $(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')"
+[ "$(mkdv f2 $'```\n[High] example\n```\nNo problems found.')" = "pass " ] && ok "フェンスの中の位置の無い [High]（例のコード）は数えない" || ng "fence2"
 [ "$(mkdv g 'See the [High] item above: dv.js:1')" = "block parse:devin-review" ] && ok "行の途中の [High] は読めない出力として parse の自動項目にし、段は BLOCK にする" || ng "inline: $(mkdv g 'See the [High] item above: dv.js:1')"
 [ "$(mkdv g2 $'[Medium] dv.js:2 x\nThis relates to the [High] issue at dv.js:1.')" = "block parse:devin-review" ] && ok "読める行があっても、段の語が行の途中にあれば parse の自動項目を付ける（High なら BLOCK）" || ng "混在: $(mkdv g2 $'[Medium] dv.js:2 x\nthe [High] issue')"
 [ "$(mkdv g3 $'No problems found.\n- High: 0\n- Medium: 0\n- Low: 0')" = "pass " ] && ok "集計の行（- High: 0）は指摘として数えない" || ng "集計: $(mkdv g3 $'No problems found.\n- High: 0')"
@@ -1642,5 +1643,16 @@ printf '#!/bin/sh\nwt=0; ad=0; for a in "$@"; do [ "$a" = worktree ] && wt=1; [ 
 PATH="$T/hdgit:$PATH" AI_REVIEW_DRY_ESCALATION=real run --out .review-reports/dvhd
 G checkout -q -f dv1; rm -f .env
 [ -e "$T/hd-moved" ] && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert ".env" in d["secret_paths"], d' .review-reports/dvhd/escalation.json 2>/dev/null && grep -q '^UNAVAILABLE devin-review' .review-reports/dvhd/status.txt && ok "branch の秘密情報の判定は、元の作業ツリーの HEAD が変わってもレビューする SHA で行う" || ng "dvhd: moved=$([ -e "$T/hd-moved" ] && echo y) $(cat .review-reports/dvhd/escalation.json 2>/dev/null) $(grep -E 'devin|codex' .review-reports/dvhd/status.txt)"
+# ---- 18 周目の指摘 ----
+# 元のリポジトリに置換の参照（refs/replace/）があれば、Devin を使わずに切り替える
+G replace "$(git rev-parse HEAD)" "$(git rev-parse origin/main)"
+run --out .review-reports/dvrep
+G replace -d "$(git rev-parse HEAD)" >/dev/null
+grep -q '^FALLBACK devin-review -> codex-review (元のリポジトリに置換の参照' .review-reports/dvrep/status.txt && ! grep -q '^started devin-review' .review-reports/dvrep/status.txt && ok "置換の参照があれば、Devin を使わずに切り替える" || ng "dvrep: $(cat .review-reports/dvrep/status.txt)"
+# Devin の環境のシェルが git を門番に引かなければ（初期化ファイルが PATH を置き換えた形）、起動せずに切り替える
+if [ -x /bin/zsh ]; then
+  AI_REVIEW_DRY_FAIL="devin-review:shellpath" run --out .review-reports/dvsp
+  grep -q '^FALLBACK devin-review -> codex-review (Devin の環境のシェルが git を門番に引かない（/bin/zsh' .review-reports/dvsp/status.txt && ! grep -q '^started devin-review' .review-reports/dvsp/status.txt && ok "Devin の環境のシェルが git を門番に引かなければ、起動せずに切り替える" || ng "dvsp: $(cat .review-reports/dvsp/status.txt)"
+fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

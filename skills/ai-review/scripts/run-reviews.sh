@@ -1020,6 +1020,30 @@ devin_creds_values() {
   : > "$1/redact-probe.txt" || return 1
   "$py" -I "$gate_py" devin-redact ${ro[@]+"${ro[@]}"} --secrets-from "$devin_data_real/devin/credentials.toml" "$1/redact-probe.txt" >/dev/null 2>&1
 }
+# 元のリポジトリに置換の参照（refs/replace/）か grafts があれば真（判定は置換後の内容を見るが、Devin のコピーは置換なしで
+# 同じ SHA を読むので、判定していない内容を Devin に渡しうる）。確かめられなければ真
+devin_has_replace() {
+  local o g
+  o="$(git -C "$repo_top" for-each-ref --count=1 --format='%(refname)' refs/replace/ 2>/dev/null)" || return 0
+  [ -n "$o" ] && return 0
+  g="$(cd "$repo_top" && git rev-parse --git-path info/grafts 2>/dev/null)" || return 0
+  case "$g" in /*) ;; *) g="$repo_top/$g" ;; esac
+  [ -e "$g" ] && return 0
+  return 1
+}
+# Devin と同じ環境（devin_env・env -i・動く場所）で、よく使われるシェルが git を門番（<一時フォルダ>/bin/git）に引くかを
+# 確かめる。シェルの初期化ファイル（/etc/zshenv など）が PATH を置き換えると門番を飛ばし、書き出しの拒否が効かないため。
+# 門番に当たらないシェルがあれば、そのシェルと引いた先を出して偽を返す。<一時フォルダ> <動く場所>
+devin_git_via_gate() {
+  local e=() a sh r
+  while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$1")
+  for sh in /bin/sh /bin/bash /bin/zsh; do
+    [ -x "$sh" ] || continue
+    r="$(cd "$2" && env -i "${e[@]}" "$sh" -c 'command -v git' 2>/dev/null)"
+    [ "$r" = "$1/bin/git" ] || { echo "$sh: ${r:-（見つからない）}"; return 1; }
+  done
+  return 0
+}
 # 一時フォルダ（リンクを解決した実パス）とその祖先に、他人（グループかその他）が書き込めるか、実行ユーザーでも root でもない人の
 # 持ち物のディレクトリがあれば、その場所を出す（install.sh の置き場所の検査と同じ考え方）。
 # 共有の TMPDIR（/tmp など）では、設定のディレクトリの検査と Devin の起動の間に、他人が .devin/ などを置けるため。<一時フォルダ>
@@ -1185,6 +1209,8 @@ prep_devin() {
         why="Devin にログインしていない（認証のファイル ${devin_data_real}/devin/credentials.toml が無い）"
       elif ! devin_creds_values "$d"; then
         why="認証のファイルから伏せる値を取れない（形式が変わったかもしれない。出力の伏せ字を確かめられない）"
+      elif devin_has_replace; then
+        why="元のリポジトリに置換の参照（refs/replace/）か grafts がある（秘密情報の判定と Devin のコピーで見える内容が変わりうる）"
       elif c="$(devin_tmp_shared "$d")"; then
         why="Devin の一時フォルダの祖先（${c}）に、他人が書き込めるか、自分でも root でもない人の持ち物のディレクトリがある（TMPDIR を利用者専用の場所にする）"
       elif c="$(devin_cfg_above "$d")"; then
@@ -1257,6 +1283,14 @@ seal_devin() {
   # 門番の git（PATH の先頭）。書けなければ切り替える
   if ! "$py" -I "$gate_py" devin-gitwrap --dst "$d/bin/git" --git "$(command -v git)" --git-dir "$ws/.git" --work-tree "$ws" 2>/dev/null; then
     devin_fallback_line "$name" "門番の git を置けない"; eval "dvst_$v=fallback"; return 0
+  fi
+  # テスト用: Devin の空の HOME の .zshenv で PATH を置き換える（シェルの初期化ファイルが門番を飛ばす形のふり）
+  [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "$(dry_fail_mode "$name")" = "shellpath" ] && printf 'PATH=/usr/bin:/bin\n' > "$d/home/.zshenv"
+  # Devin のシェルが git を門番に引くかを、起動の前に同じ環境で確かめる（引かなければ書き出しの拒否が効かない）
+  local gv dcwd0
+  eval "dcwd0=\${dvc_$v:-\$ws}"
+  if ! gv="$(devin_git_via_gate "$d" "$dcwd0")"; then
+    devin_fallback_line "$name" "Devin の環境のシェルが git を門番に引かない（${gv}）"; eval "dvst_$v=fallback"; return 0
   fi
   # 作業コピーは読み取り専用にする（指示の差し込みで .devin/ などを途中で作らせない。git show などの読み取りは動く）
   chmod -R a-w "$ws" "$d/bin" "$d/dvbin" 2>/dev/null
