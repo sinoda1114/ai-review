@@ -1338,6 +1338,8 @@ mkdir -p "$T/fbd"   # 偽の devin の実体は git の無いフォルダに置�
 cat > "$T/fbd/devin" <<'SH'
 #!/bin/sh
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-hang ]; then echo $$ > FAKE_DIR/fake-auth.pid; exec sleep 40; fi
+# 一覧はレビューと同じ in-process の側で取る。引数がちょうど「plugins list --process-model in-process」のときだけ空と答える
+if [ "$1" = plugins ] && [ "$*" != "plugins list --process-model in-process" ]; then pwd > FAKE_DIR/fake-plugins.log; printf 'Installed plugins:\n  org-hooks (managed, daemon)\n'; exit 0; fi
 if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fake-plugins ]; then printf 'Installed plugins:\n  org-hooks (managed)\n'; elif [ -e FAKE_DIR/fake-plugins-fail ]; then echo "No plugins installed."; exit 1; else echo "No plugins installed."; fi; exit 0; fi
 if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; fi; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
@@ -1542,5 +1544,31 @@ printf '*.bin filter=lfs\n' > .gitattributes; G add .gitattributes; rm -f .gitat
 run --local --out .review-reports/dvfa
 G reset -q -- .gitattributes 2>/dev/null; rm -f .gitattributes; G checkout -q -- . 2>/dev/null
 grep -q '^FALLBACK devin-review -> codex-review (レビューする木の .gitattributes に filter= がある' .review-reports/dvfa/status.txt && ok "--local のステージ済みの .gitattributes の filter= でも切り替える" || ng "dvfa: $(cat .review-reports/dvfa/status.txt)"
+# ---- 14 周目の指摘 ----
+# --local: 未追跡のリンクが、途中のリンク（コミット済み）を通ってコピーの外を指すなら切り替える
+G checkout -q -b dvch origin/main; mkdir -p "$T/outside3"; echo s > "$T/outside3/x"; ln -s "$T/outside3" dvo; G add dvo; G commit -qm dvo
+ln -s dvo/x u3
+run --local --out .review-reports/dvch
+rm -f u3; G checkout -q dv1
+grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvch/status.txt && ok "--local の未追跡のリンクが、途中のリンクを通ってコピーの外を指せば切り替える" || ng "dvch: $(cat .review-reports/dvch/status.txt)"
+# --local: 未追跡のリンクが、途中のリンクを通ってもコピーの中を指すなら写す
+G checkout -q -b dvch2 origin/main; mkdir -p sub; echo i > sub/f; ln -s sub dvi; G add sub dvi; G commit -qm dvi
+ln -s dvi/f u4
+run --local --out .review-reports/dvch2
+rm -f u4; G checkout -q dv1
+grep -q '^ok devin-review' .review-reports/dvch2/status.txt && ! grep -q '^FALLBACK devin-review' .review-reports/dvch2/status.txt && ok "--local の未追跡のリンクが、途中のリンクを通ってもコピーの中を指せば写す" || ng "dvch2: $(cat .review-reports/dvch2/status.txt)"
+# --local: グローバルの core.fsmonitor=true でも、コピーの中の秘密情報の再判定で fsmonitor を起こさない（切り替えない）
+cp "$T/gitconfig" "$T/gitconfig-fsm"; printf '[core]\n\tfsmonitor = true\n' >> "$T/gitconfig-fsm"
+echo fsm > fsm-untracked.txt
+GIT_CONFIG_GLOBAL="$T/gitconfig-fsm" run --local --out .review-reports/dvfsm
+rm -f fsm-untracked.txt
+git -c core.fsmonitor=true fsmonitor--daemon stop >/dev/null 2>&1   # 元のリポジトリ（テスト用）で起きたデーモンを止める
+grep -q '^ok devin-review' .review-reports/dvfsm/status.txt && ! grep -q '^FALLBACK devin-review' .review-reports/dvfsm/status.txt && ok "--local でグローバルの core.fsmonitor=true でも Devin を使う" || ng "dvfsm: $(cat .review-reports/dvfsm/status.txt)"
+# --local: リポジトリの diff.noprefix・color.ui に左右されずに、ステージ済みの新しいファイルを同じ場所に写す
+G checkout -q -b dvnp origin/main; G config diff.noprefix true; G config color.ui always
+mkdir -p src; echo N8 > src/n8.py; G add src/n8.py
+AI_REVIEW_DRY_CAT="src/n8.py" run --local --out .review-reports/dvnp
+G config --unset diff.noprefix; G config --unset color.ui; G reset -q --hard; G checkout -q dv1
+grep -q '^cat:src/n8.py: N8' .review-reports/dvnp/devin-review.md 2>/dev/null && ! grep -q '^FALLBACK devin-review' .review-reports/dvnp/status.txt && ok "--local の差分は diff.noprefix・color.ui に左右されない" || ng "dvnp: $(cat .review-reports/dvnp/status.txt) $(grep '^cat:' .review-reports/dvnp/devin-review.md 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

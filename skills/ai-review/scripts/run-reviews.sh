@@ -856,10 +856,11 @@ devin_logged_in() {
 }
 # プラグインが入っていないことを確かめる（組織が配る必須のプラグインは、設定で読み込みを切っても読み込まれ、
 # そのフックはプロンプト全文を受け取ってコマンドを動かせる。モデルの exec の拒否では止まらない）。
-# 本番と同じ隔離した環境で一覧を取り、ちょうど「No plugins installed.」で終了コード 0 のときだけ通す。<一時フォルダ> <記録>
+# 本番と同じ隔離した環境で一覧を取り、ちょうど「No plugins installed.」で終了コード 0 のときだけ通す。
+# レビューと同じ in-process の側で取る（既定の daemon に渡ると、常駐プロセス側の一覧になる）。<一時フォルダ> <記録>
 devin_no_plugins() {
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
-  devin_iso_run "$1" "$2" "$1/plugins.out" 30 plugins list || return 1
+  devin_iso_run "$1" "$2" "$1/plugins.out" 30 plugins list --process-model in-process || return 1
   [ "$(cat "$1/plugins.out" 2>/dev/null)" = "No plugins installed." ]
 }
 # Devin のコピーを作る git。呼び出し元の環境（GIT_DIR・GIT_CONFIG_COUNT/KEY/VALUE・GIT_CONFIG_PARAMETERS など）を
@@ -879,7 +880,7 @@ devin_head() {
 # ignore 済みの項目のリンクは置かない。--local は HEAD のコピーに、未コミットの状態を写す
 # （ステージ済みは index と作業ツリーに、未ステージは作業ツリーに、--binary の差分で。未追跡はファイルの写し）
 devin_make_copy() {
-  local d="$1" ws="$1/ai-review-copy.$$.$2" log="$3" f rev full bsha top_p out_rel="" rest p c lt
+  local d="$1" ws="$1/ai-review-copy.$$.$2" log="$3" f rev full bsha top_p out_rel="" rest p c lt links=()
   devin_ws=""
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "$(dry_fail_mode "$2")" = "copyfail" ] && return 1
   rev="$(devin_head)"
@@ -905,8 +906,9 @@ devin_make_copy() {
   fi
   "${devin_git[@]}" -C "$ws" checkout -q --detach "$rev" >/dev/null 2>>"$log" || return 1
   if [ "$mode" = "local" ]; then
-    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --cached --binary --no-ext-diff --no-textconv "$rev" > "$d/staged.patch" 2>>"$log" || return 1
-    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --binary --no-ext-diff --no-textconv > "$d/worktree.patch" 2>>"$log" || return 1
+    # 差分の形はリポジトリの設定（diff.noprefix・color.ui・diff.mnemonicPrefix など）に左右させない（apply の -p1 と合わせる）
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --cached --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "$rev" > "$d/staged.patch" 2>>"$log" || return 1
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ > "$d/worktree.patch" 2>>"$log" || return 1
     if [ -s "$d/staged.patch" ]; then
       "${devin_git[@]}" -C "$ws" apply --index --whitespace=nowarn "$d/staged.patch" >/dev/null 2>>"$log" || return 1
     fi
@@ -920,8 +922,10 @@ devin_make_copy() {
       case "/$f/" in */.review-reports/*) continue ;; esac
       if [ -n "$out_rel" ]; then case "$f/" in "$out_rel"/*) continue ;; esac; fi
       # 未追跡のリンクは、リポジトリの中を指す相対リンクならリンクのまま写す。外を指す（絶対パス・.. で出る）なら
-      # 写せない（黙って外すと Devin が見ないままレビューを終える）ので、コピーを作れないとして切り替える
+      # 写せない（黙って外すと Devin が見ないままレビューを終える）ので、コピーを作れないとして切り替える。
+      # ここは文字列だけで見る（途中のリンクは、コピーが出来てから実際に解決して確かめる）
       if [ -L "$repo_top/$f" ]; then
+        links+=("$f")
         lt="$(readlink "$repo_top/$f")" || return 1
         "$py" -I -c 'import os, sys
 f, t = sys.argv[1], sys.argv[2]
@@ -944,6 +948,16 @@ sys.exit(1 if os.path.isabs(t) or r == ".." or r.startswith("../") else 0)' "$f"
         mkdir -p "$ws/$(dirname "$f")" && cp -p "$repo_top/$f" "$ws/$f" || return 1
       fi
     done < <(git -C "$repo_top" -c core.fsmonitor=false ls-files -o --exclude-standard -z 2>>"$log")   # 秘密情報の判定と同じ除外規則（グローバルの excludesFile も）で取る
+    # 写した未追跡のリンクを、コピーが出来てから実際に解決する（途中のリンクをたどってコピーの外を指すものがあれば切り替える）
+    if [ ${#links[@]} -gt 0 ]; then
+      "$py" -I -c 'import os, sys
+top = os.path.realpath(sys.argv[1])
+for f in sys.argv[2:]:
+    r = os.path.realpath(os.path.join(top, f))
+    if r != top and not r.startswith(top + os.sep):
+        sys.stderr.write("未追跡のリンクがコピーの外を指す: %s\n" % f)
+        sys.exit(1)' "$ws" "${links[@]}" 2>>"$log" || return 1
+    fi
   fi
   devin_ws="$ws"
 }
@@ -1006,7 +1020,10 @@ devin_cfg_above() {
 devin_copy_secrets() {
   local j
   # プロジェクトの秘密情報のルールは、元の作業ツリーのものを当てる（ルールのファイルが ignore されていると、コピーには入らない）
-  j="$( cd "$1" && "$script_dir/escalation-check.sh" --local --no-size --local-rules "$repo_top/.ai-review/escalation-rules.local.txt" 2>/dev/null )" || { echo "?"; return; }
+  # fsmonitor だけを打ち消す（グローバルの core.fsmonitor=true だと、コピーの .git にデーモンのソケットができて一覧を
+  # 確かめられなくなる）。グローバルの excludesFile は秘密情報の判定とそろえたいので、GIT_CONFIG_GLOBAL は外さない
+  j="$( cd "$1" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false \
+        "$script_dir/escalation-check.sh" --local --no-size --local-rules "$repo_top/.ai-review/escalation-rules.local.txt" 2>/dev/null )" || { echo "?"; return; }
   printf '%s' "$j" | "$py" -I -c 'import json, sys
 try:
     sp = json.load(sys.stdin).get("secret_paths")
@@ -1196,31 +1213,43 @@ prep_devin() {
   cp "$d/$name.prompt.md" "$out/$name.prompt.md" 2>/dev/null       # 実際に渡した指示の控え
   eval "dvst_$v=ready"; eval "dvd_$v=\$d"; eval "dvc_$v=\$dcwd"; eval "dvws_$v=\$ws"
 }
-# 準備した Devin を起動する（使えなければ Codex を起動する）。<name> <model>
-# 作業コピーは起動の直前に読み取り専用にする（指示の差し込みで .devin/ などを途中で作らせない。git show などの読み取りは動く）。
-# export（会話の記録。作業コピーの外のファイルを読んだ道具の出力も入りうる）と指示のファイルは一時フォルダに置き、出力先には書かない
-launch_devin() {
-  local name="$1" model="$2" v st d dcwd ws e=() a
+# 準備した Devin の作業コピーを封じる（門番の git を置き、読み取り専用にし、一覧を取る）。どのレビュアーを起動するより前に
+# 呼ぶ（全ファイルのハッシュには時間がかかり、その間は起動済みのレビュアーの上限の時間を見張れないため）。
+# 封じられなければ FALLBACK の行を書き、起動のときに Codex を起動する。<name>
+seal_devin() {
+  local name="$1" v st d ws
   v="$(vn "$name")"
   eval "st=\${dvst_$v:-}"
-  case "$st" in
-    skip|'') return ;;
-    fallback) devin_fallback_start "$name"; return ;;
-  esac
-  eval "d=\$dvd_$v; dcwd=\$dvc_$v; ws=\$dvws_$v"
+  [ "$st" = ready ] || return 0
+  eval "d=\$dvd_$v; ws=\$dvws_$v"
   # 門番の git（PATH の先頭）。書けなければ切り替える
   if ! "$py" -I "$gate_py" devin-gitwrap --dst "$d/bin/git" --git "$(command -v git)" --git-dir "$ws/.git" --work-tree "$ws" 2>/dev/null; then
-    devin_fallback_line "$name" "門番の git を置けない"; devin_fallback_start "$name"; return
+    devin_fallback_line "$name" "門番の git を置けない"; eval "dvst_$v=fallback"; return 0
   fi
+  # 作業コピーは読み取り専用にする（指示の差し込みで .devin/ などを途中で作らせない。git show などの読み取りは動く）
   chmod -R a-w "$ws" "$d/bin" "$d/dvbin" 2>/dev/null
-  # 起動の直前の作業コピーの一覧（.git も含む。git は使わない）。終わった後に比べ、変わっていれば結果を使わない
+  # 起動の前の作業コピーの一覧（.git も含む。git は使わない）。終わった後に比べ、変わっていれば結果を使わない
   # （読み取り専用は同じユーザーなら戻せるので、これだけを守りにしない）
   if ! "$py" -I "$gate_py" devin-manifest --root "$ws" --save "$d/manifest.json" >/dev/null 2>&1; then
-    devin_fallback_line "$name" "作業コピーを確かめられない（普通のファイルとリンク以外がある）"; devin_fallback_start "$name"; return
+    devin_fallback_line "$name" "作業コピーを確かめられない（普通のファイルとリンク以外がある）"; eval "dvst_$v=fallback"; return 0
   fi
   # 一覧そのもののハッシュは親のシェルに持つ（一覧は Devin と同じユーザーが書ける一時フォルダにあるので、作業コピーと
   # 一緒に書き換えられても見つけられるように）
   eval "dvmh_$v=\$(file_sha256 \"\$d/manifest.json\")"
+  eval "dvst_$v=sealed"
+}
+# 封じた Devin を起動する（使えなければ Codex を起動する）。<name> <model>
+# export（会話の記録。作業コピーの外のファイルを読んだ道具の出力も入りうる）と指示のファイルは一時フォルダに置き、出力先には書かない
+launch_devin() {
+  local name="$1" model="$2" v st d dcwd e=() a
+  v="$(vn "$name")"
+  eval "st=\${dvst_$v:-}"
+  case "$st" in
+    sealed) ;;
+    fallback) devin_fallback_start "$name"; return ;;
+    *) return ;;
+  esac
+  eval "d=\$dvd_$v; dcwd=\$dvc_$v"
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$d")
   bg_cwd="$dcwd"; bg_out="$d"
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
@@ -1269,6 +1298,9 @@ else
   devin_head >/dev/null   # レビューする SHA を親のシェルで固定する（$(...) の中で初めて決めると控えが残らない）
   prep_devin devin-review "$DEVIN_MODEL"
   [ $deep -eq 1 ] && prep_devin devin-deep "$DEVIN_DEEP_MODEL"
+  # 作業コピーの一覧（全ファイルのハッシュ）も、全員分を起動の前に取る
+  seal_devin devin-review
+  [ $deep -eq 1 ] && seal_devin devin-deep
   start_own own-review "$CLAUDE_MODEL" "$prompt_review"
   launch_devin devin-review "$DEVIN_MODEL"
   if [ $deep -eq 1 ]; then

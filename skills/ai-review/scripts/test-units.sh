@@ -790,5 +790,17 @@ d="$T/dv-unl"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n
 printf -- '- src/a.py:3 入力を検証していない\n' > "$d/devin-review.failed.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"]=="discarded:devin-review" for i in d["auto_items"]), d' 2>/dev/null && ok "捨てた Devin の出力の段の無い path:line の行も、確かめる項目にする" || ng "dv-unl: $(python3 "$GP" summary --run "$d")"
+# run-reviews.sh: 作業コピーの一覧（ハッシュ）は、どのレビュアーを起動するより前に取る（起動済みの上限の時間を測れなくしない）
+python3 -I - "$RR" <<'PY' && ok "作業コピーの一覧は、全員を起動する前に取る" || ng "作業コピーの一覧を、レビュアーを起動した後に取っている"
+import re, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"^launch_devin\(\) \{\n(.*?)^\}", s, re.S | re.M)
+assert m and "devin-manifest" not in m.group(1), "launch_devin の中で一覧を取っている"
+blk = s[s.index("prep_devin devin-review "):]
+blk = blk[:blk.index("\nfi\n")]
+first_start = min(blk.index(k) for k in ("start_own own-review ", "launch_devin devin-review"))
+for n in ("devin-review", "devin-deep"):
+    assert blk.index("seal_devin " + n) < first_start, n
+PY
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
