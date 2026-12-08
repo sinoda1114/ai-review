@@ -906,5 +906,14 @@ print("ok" if not bad else bad)
 PY2
 )"
 [ "$out" = "ok" ] && ok "gate: 段の行の後半の別の段を数え、理由の文をパスにせず、全体がフェンスの回答を二重に数えない" || ng "gate（17 回目）: $out"
+# 門番の git: 重ねた短いオプション（-pO<path>・-wS<path>）と、サブディレクトリからの相対の値でも作業コピーの外を拒む
+mkdir -p "$T/gwr/sub17"
+for a in "log -pO$T/outside15.txt -1" "blame -wS$T/outside15.txt a" "diff -RO$T/outside15.txt HEAD"; do
+  e17="$( cd "$T/gwr" && "$gw2" $a 2>&1 >/dev/null )"
+  printf '%s' "$e17" | grep -q 'outside the review copy' && ok "門番の git は重ねた短いオプション「${a}」でも外を拒む" || ng "門番の git が「${a}」を拒まない: $e17"
+done
+cp "$T/outside15.txt" "$T/outside17.txt"
+e17="$( cd "$T/gwr/sub17" && "$gw2" blame -S ../outside17.txt a 2>&1 >/dev/null )"
+printf '%s' "$e17" | grep -q 'outside the review copy' && ok "門番の git は作業ツリーの直下から解決した値でも外を拒む" || ng "門番の git がサブディレクトリからの -S ../ を拒まない: $e17"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

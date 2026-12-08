@@ -737,13 +737,18 @@ for a in sys.argv[3:]:
     if a.startswith("--") and "=" in a:
         cands.append(a.split("=", 1)[1])
     elif a.startswith("-") and not a.startswith("--") and len(a) > 2:
-        cands.append(a[2:])
+        # 重ねた短いオプション（-pO<path>・-wS<path>）では、どの位置から値が始まるかは git しか知らないので、後ろの部分をすべて見る
+        cands += [a[i:] for i in range(2, len(a))]
     for c in cands:
-        if c and os.path.lexists(c):
-            r = os.path.realpath(c)
-            if r != top and not r.startswith(top.rstrip(os.sep) + os.sep):
-                sys.stderr.write("ai-review: path %s is outside the review copy\n" % c)
-                sys.exit(2)
+        if not c:
+            continue
+        # 今いる場所からと、作業ツリーの直下からの両方で解決する（blame -S などは直下から読むことがある）
+        for q in (c, os.path.join(top, c)):
+            if os.path.lexists(q):
+                r = os.path.realpath(q)
+                if r != top and not r.startswith(top.rstrip(os.sep) + os.sep):
+                    sys.stderr.write("ai-review: path %s is outside the review copy\n" % c)
+                    sys.exit(2)
 """
 
 
