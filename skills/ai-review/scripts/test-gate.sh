@@ -1389,7 +1389,6 @@ if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
 # レビューの途中でトークンを更新し、リンクを普通のファイルに置き換える（rename で差し替える書き方のふり）
 if [ -e FAKE_DIR/fake-run-rotate ]; then rm -f "$XDG_DATA_HOME/devin/credentials.toml"; printf 'token = "RotatedRunToken0123456789"\n' > "$XDG_DATA_HOME/devin/credentials.toml"; fi
-if [ -e FAKE_DIR/fake-run-rotate-real ]; then printf 'token = "OtherUpdate0123456789"\n' > FAKE_DIR/xdata/devin/credentials.toml; fi
 e=""; while [ $# -gt 0 ]; do [ "$1" = --export ] && e="$2"; shift; done
 printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git diff"}}]}]}\n' > "$e"
 echo "No problems found."
@@ -1647,10 +1646,7 @@ grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしてい�
 # 終わった後に認証のファイルがリンクのままでなければ、status に WARN を残す
 cp "$T/xdata/devin/credentials.toml" "$T/creds-orig.toml"
 touch "$T/fake-run-rotate"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr >/dev/null 2>&1; rm -f "$T/fake-run-rotate"
-grep -q 'RotatedRunToken0123456789' "$T/xdata/devin/credentials.toml" && [ ! -L "$T/xdata/devin/credentials.toml" ] && [ "$(stat -f %Lp "$T/xdata/devin/credentials.toml" 2>/dev/null || stat -c %a "$T/xdata/devin/credentials.toml")" = 600 ] && ! grep -q '^WARN devin-review .*認証' .review-reports/dvrr/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr && ok "Devin が認証のファイルのリンクを普通のファイルに置き換えたら、本物が起動前のままなら 0600 で書き戻す（値は出力に出さない）" || ng "dvrr: $(grep -c Rotated "$T/xdata/devin/credentials.toml") $(cat .review-reports/dvrr/status.txt)"
-cp "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml"
-touch "$T/fake-run-rotate" "$T/fake-run-rotate-real"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr3 >/dev/null 2>&1; rm -f "$T/fake-run-rotate" "$T/fake-run-rotate-real"
-grep -q 'OtherUpdate0123456789' "$T/xdata/devin/credentials.toml" && grep -q '^WARN devin-review .*認証' .review-reports/dvrr3/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr3 && ok "本物の認証も実行中に変わっていたら、書き戻さずに WARN を残す" || ng "dvrr3: $(cat .review-reports/dvrr3/status.txt)"
+cmp -s "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml" && grep -q '^WARN devin-review .*devin auth status' .review-reports/dvrr/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr && ok "Devin が認証のファイルを別の中身に置き換えたら、本物には書き戻さず WARN だけを残す（値は出さない）" || ng "dvrr: $(cat .review-reports/dvrr/status.txt)"
 cp "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml"
 XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr2 >/dev/null 2>&1
 ! grep -q '^WARN devin-review .*認証のファイル' .review-reports/dvrr2/status.txt && grep -q '^ok devin-review' .review-reports/dvrr2/status.txt && ok "認証のファイルがリンクのままなら WARN を残さない" || ng "dvrr2: $(cat .review-reports/dvrr2/status.txt)"

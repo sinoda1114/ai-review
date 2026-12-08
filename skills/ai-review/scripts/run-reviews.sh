@@ -1049,41 +1049,6 @@ devin_cfg_below() {
   [ -n "$o" ] && printf '%s\n' "$o"
   return 0
 }
-# Devin が置き換えた認証のファイル（<一時フォルダ>/data/devin/credentials.toml）を本物へ書き戻す。本物が起動前に控えた値
-# （creds-before.toml）のままのときだけ、同じフォルダの一時ファイル（0600、fsync）を os.replace で置き換える。
-# 置き換わった中身が控えと同じなら何もしない。値は出力しない。<name> <一時フォルダ>
-devin_cred_sync() {
-  local cb; eval "cb=\${dvcb_$(vn "$1"):-}"
-  [ -n "$cb" ] && [ -f "$cb" ] || return 1
-  "$py" -I - "$2/data/devin/credentials.toml" "$cb" "$devin_data_real/devin/credentials.toml" <<'PYEOF' 2>/dev/null
-import os, sys, tempfile
-pc, before, real = sys.argv[1], sys.argv[2], sys.argv[3]
-new = open(pc, "rb").read()
-old = open(before, "rb").read()
-if new == old:
-    sys.exit(0)
-if not new.strip() or len(new) > 65536:
-    sys.exit(1)
-target = os.path.realpath(real)
-if open(target, "rb").read() != old:
-    sys.exit(1)
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".credentials.ai-review.")
-try:
-    os.fchmod(fd, 0o600)
-    rest = new
-    while rest:
-        rest = rest[os.write(fd, rest):]
-    os.fsync(fd)
-    os.close(fd)
-    os.replace(tmp, target)
-except Exception:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    sys.exit(1)
-PYEOF
-}
 # 伏せ字に使う認証のファイルの引数（今のものと、devin auth status の前に取った写し）を NUL 区切りで出す。<name>
 devin_secret_args0() {
   local cb v; v="$(vn "$1")"; eval "cb=\${dvcb_$v:-}"
@@ -1555,10 +1520,14 @@ for n in $names; do
   reap_devin_pg "$p"   # 検査の前に、グループの残りを止める（検査の後に書き足させない）
   # 生の出力は一時フォルダにある。認証の値を伏せてから出力先へ移す（仕込まれた指示で読ませて書かせる経路）
   eval "dd=\${dvd_$(vn "$n"):-}"
-  # Devin がトークンを更新するときに、認証のファイルのリンクを普通のファイルに置き換えていたら、本物に書き戻す（更新後の値は
-  # 一時フォルダにしか無く、後片づけで消える）。書き戻せなければ知らせる
-  if [ -n "$dd" ] && [ -f "$dd/data/devin/credentials.toml" ] && [ ! -L "$dd/data/devin/credentials.toml" ] && ! devin_cred_sync "$n" "$dd"; then
-    echo "WARN $n Devin が認証のファイルのリンクを普通のファイルに置き換えたが、本物に書き戻さなかった（本物も実行中に変わったか、起動前の値を控えていない。次に devin auth status で確かめる）" >> "$status"
+  # Devin が認証のファイルのリンクを、起動前の写しと違う中身の普通のファイルに置き換えていたら、知らせるだけにする（値は出さない）。
+  # 本物には書き戻さない（Devin の認証は長く使う API キーで、回るトークンではない。書き戻しは、書きかけのファイルの取り込み・
+  # 漏れの照合との形式の食い違い・同時に書く者との競合を招いた。2026-12-08 に決めた）
+  if [ -n "$dd" ] && [ -f "$dd/data/devin/credentials.toml" ] && [ ! -L "$dd/data/devin/credentials.toml" ]; then
+    eval "cb=\${dvcb_$(vn "$n"):-}"
+    if [ -z "$cb" ] || ! cmp -s "$cb" "$dd/data/devin/credentials.toml"; then
+      echo "WARN $n Devin が認証のファイルを別の中身に置き換えた（本物には書き戻さない。devin auth status で確かめ、通らなければ devin auth login をやり直す）" >> "$status"
+    fi
   fi
   sfa=(); while IFS= read -r -d '' a; do sfa+=("$a"); done < <(devin_secret_args0 "$n")
   rr=0; "$py" -I "$gate_py" devin-redact ${redact_opt[@]+"${redact_opt[@]}"} "${sfa[@]}" "$dd/$n.md" "$dd/$n.err" 2>/dev/null || rr=$?
