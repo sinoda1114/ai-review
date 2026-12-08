@@ -830,7 +830,12 @@ codex_guard() {
   # tomllib のある python（3.11 以上）が無ければ起動しない。行の形の検査では、TOML の書き方（引用符の鍵・複数行・
   # 表の中の鍵）を読み落としうるため（DESIGN-v3.md の 2026-12-08 の追記）
   [ -n "$gp" ] || { echo "Codex の設定の送り先を確かめられない（tomllib のある python 3.11 以上が無い）"; return 1; }
-  "$gp" -I "$gate_py" codex-guard --config "$codex_real_cfg" ${args[@]+"${args[@]}"} 2>/dev/null
+  local st sk
+  st="$("$gp" -I "$gate_py" codex-guard --config "$codex_real_cfg" ${args[@]+"${args[@]}"} 2>/dev/null)" || { printf '%s\n' "$st"; return 1; }
+  # 利用者が skills.config で無効にしたスキル（--ignore-user-config では無効化が捨てられる）。1 行目に認証の保存方式、
+  # 2 行目に skills.config の値（TOML の 1 行）を出す（30 周目の追加）
+  sk="$("$gp" -I "$gate_py" codex-skills --config "$codex_real_cfg" 2>/dev/null)" || { printf '%s\n' "${sk:-Codex の設定の skills.config を読めない}"; return 1; }
+  printf '%s\n%s\n' "$st" "$sk"
 }
 start_codex() {
   local name="$1" model="$2"
@@ -847,25 +852,31 @@ start_codex() {
   if ! why="$(codex_guard)"; then
     echo "UNAVAILABLE $name (codex disabled: ${why:-Codex の設定の送り先を確かめられない})" >> "$status"; return
   fi
-  # 通したときの出力は、利用者の設定の認証の保存方式（--ignore-user-config では無視されるので -c で引き継ぐ）
-  case "$why" in
+  # 通したときの出力は、1 行目が利用者の設定の認証の保存方式、2 行目が skills.config（どちらも --ignore-user-config では
+  # 無視されるので -c で引き継ぐ）
+  local store skv
+  store="$(printf '%s\n' "$why" | sed -n 1p)"; skv="$(printf '%s\n' "$why" | sed -n 2p)"
+  case "$store" in
     '') ;;
-    file|keyring|auto|ephemeral) auth=(-c "cli_auth_credentials_store=\"$why\"") ;;
+    file|keyring|auto|ephemeral) auth=(-c "cli_auth_credentials_store=\"$store\"") ;;
     *) echo "UNAVAILABLE $name (codex disabled: 認証の保存方式を読めない)" >> "$status"; return ;;
   esac
+  [ -z "$skv" ] || auth+=(-c "skills.config=$skv")
   # シェルに渡す環境変数は core（PATH・HOME など）だけ、ウェブ検索は使わせない。利用者・プロジェクトの .rules を
-  # 読ませず（--ignore-rules）、セッションの記録も残さない（--ephemeral）
+  # 読ませず（--ignore-rules）、セッションの記録も残さない（--ephemeral）。ChatGPT の連携ツール（mcp__codex_apps__ の
+  # gmail・github など。Codex 本体が呼ぶのでシェルのサンドボックスの外）を切る（--disable apps。codex 0.171.0 の
+  # exec review で、無ければ 15 種が提示され、付ければ無くなることを 2026-12-09 に確かめた）
   if [ "$mode" = "local" ]; then
     run_bg "$name" "$codex_bin" exec review --ignore-user-config --uncommitted --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
-        -c 'shell_environment_policy.inherit="core"' -c 'web_search="disabled"' --ignore-rules --ephemeral \
+        -c 'shell_environment_policy.inherit="core"' -c 'web_search="disabled"' --ignore-rules --ephemeral --disable apps \
         ${auth[@]+"${auth[@]}"} -o "$out/$name.last"
   else
     [ -n "$base" ] || { echo "base ref not found for codex --base" >> "$status"; }
     # 比較元は、秘密情報の判定に使ったのと同じ SHA を渡す（名前を渡すと、その間の fetch で範囲がずれる）
     run_bg "$name" "$codex_bin" exec review --ignore-user-config --base "${base_sha:-$base}" --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
-        -c 'shell_environment_policy.inherit="core"' -c 'web_search="disabled"' --ignore-rules --ephemeral \
+        -c 'shell_environment_policy.inherit="core"' -c 'web_search="disabled"' --ignore-rules --ephemeral --disable apps \
         ${auth[@]+"${auth[@]}"} -o "$out/$name.last"
   fi
 }
@@ -965,6 +976,20 @@ devin_logged_in() {
   o="$(cat "$1/auth.out" 2>/dev/null)"
   case "$o" in "Logged in"*) return 0 ;; esac
   return 1
+}
+# ログインしているアカウントが個人のプラン（Devin Free・Trial・Pro）か。devin_logged_in の後に、その出力（auth.out）で見る。
+# 組織が配る必須のプラグインは起動の前の一覧に出ず、そのフックはプロンプト全文を受け取ってコマンドを動かせるので、
+# 組織のアカウント（Devin Teams・Enterprise）では使わない。Enterprise: no の行があり、Enterprise: yes の行が無く、
+# Tier が個人のプランのときだけ通す（欄が読めなければ通さない）。Team ID の欄は個人にも出るので見ない。
+# devin 3000.16.16 の形（Account: の下の「  Tier:              Devin Pro」「  Enterprise:        no」）を 2026-12-09 に確かめた
+# <一時フォルダ>
+devin_personal_plan() {
+  [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
+  local o
+  o="$(cat "$1/auth.out" 2>/dev/null)" || return 1
+  printf '%s\n' "$o" | grep -qE '^[[:space:]]*Enterprise:[[:space:]]*no[[:space:]]*$' || return 1
+  printf '%s\n' "$o" | grep -qiE '^[[:space:]]*Enterprise:[[:space:]]*yes' && return 1
+  printf '%s\n' "$o" | grep -qE '^[[:space:]]*Tier:[[:space:]]*Devin (Free|Trial|Pro)[[:space:]]*$'
 }
 # プラグインが入っていないことを確かめる（組織が配る必須のプラグインは、設定で読み込みを切っても読み込まれ、
 # そのフックはプロンプト全文を受け取ってコマンドを動かせる。モデルの exec の拒否では止まらない）。
@@ -1449,6 +1474,8 @@ prep_devin() {
         why="本物の認証のファイルの写しを取れない"
       elif ! devin_logged_in "$d" "$log"; then
         why="Devin にログインしていない（devin auth login）"
+      elif ! devin_personal_plan "$d"; then
+        why="Devin のアカウントが個人のプラン（Devin Free・Trial・Pro）と確かめられない（devin auth status の Tier・Enterprise。組織のアカウントが配る必須のプラグインのフックは止められない）"
       elif ! devin_no_plugins "$d" "$log"; then
         why="Devin にプラグインが入っている、または一覧を取れない（devin plugins list。組織が配るプラグインのフックは止められない）"
       elif ! devin_make_copy "$d" "$name" "$log" || [ -z "$devin_ws" ]; then

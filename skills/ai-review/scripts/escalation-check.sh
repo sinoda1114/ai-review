@@ -52,7 +52,9 @@ export GIT_LITERAL_PATHSPECS=1
 # 出て、秘密情報のルールに当たらない）。git が失敗するか、改行を含む名前があれば（1 行に表せない）失敗を返す
 _ztmp="$(mktemp "${TMPDIR:-/tmp}/escalation-names.XXXXXX" 2>/dev/null)" || { echo '{"error":"一時ファイルを作れない"}'; exit 2; }
 _mtmp="$(mktemp "${TMPDIR:-/tmp}/escalation-merges.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
-trap 'rm -f "$_ztmp" "$_mtmp"' EXIT
+# 改名・複写の組（元と先を 1 行ずつ交互に）。秘密情報のファイルの改名先・複写先も秘密情報にするのに使う（30 周目の指摘）
+_pairs="$(mktemp "${TMPDIR:-/tmp}/escalation-pairs.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp" "$_mtmp"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
+trap 'rm -f "$_ztmp" "$_mtmp" "$_pairs"' EXIT
 names_z() {  # <サブコマンド> <引数…>
   local sub="$1"; shift
   git "$sub" -z "$@" > "$_ztmp" 2>/dev/null || return 1
@@ -68,17 +70,33 @@ if [ -n "$exclude_file" ] && ! grep -qs '^\.review-reports/\?$' "$exclude_file" 
   mkdir -p "$(dirname "$exclude_file")"; echo '.review-reports/' >> "$exclude_file"
 fi
 
+# 改名・複写の組を $_pairs に足す。<サブコマンド> <引数…>（-z -M -C --name-status は足す）。名前に改行があれば失敗を返す
+pairs_z() {
+  local sub="$1" st a b; shift
+  git "$sub" -z -M -C --name-status "$@" > "$_ztmp" 2>/dev/null || return 1
+  [ "$(LC_ALL=C tr -cd '\n' < "$_ztmp" | wc -c | tr -d ' ')" = 0 ] || return 1
+  while IFS= read -r -d '' st; do
+    case "$st" in
+      R[0-9]*|C[0-9]*) IFS= read -r -d '' a || return 1; IFS= read -r -d '' b || return 1; printf '%s\n%s\n' "$a" "$b" >> "$_pairs" || return 1 ;;
+      [ACDMTUXB]*) IFS= read -r -d '' a || return 1 ;;
+      *) ;;   # コミットの区切り（空の項目）
+    esac
+  done < "$_ztmp"
+}
+
 # 一覧を取る git が失敗したら、判定失敗（error）を返して止める。stdout は呼び出し側が失敗時に捨てるので stderr にも出す
 # 履歴の名前（比較元から <head> までのコミットで変わったファイルの名前）。<比較元 or 空> <head>。比較元が空なら <head> の履歴のすべて。
 # マージでないコミットは親との差分（git log --no-merges）。マージのコミットは、比較元の祖先である親との差分だけを数える
 # （比較元の側から取り込んだ変更は、もともと判定の範囲の外。どの親も比較元の祖先でなければ、すべての親との差分を数える）。
 # マージの差分は git log -m に頼らず git diff で取る（log.diffMerges=off で -m がマージの差分を出さなくなる）。
 # 署名の検証の出力（log.showSignature）を名前に混ぜない。名前の変更は元の名前も数える（--no-renames）
-# （2026-12-09 の 27・28 周目の指摘）
+# （2026-12-09 の 27・28 周目の指摘）。ルートコミットも数える（--root。log.showRoot=false でも。30 周目の指摘）。
+# 改名・複写の組は $_pairs に足す
 hist_names() {
   local hb="$1" hh="$2" range line m ps p sel all out="" mlist n
   if [ -n "$hb" ]; then range="$hb..$hh"; else range="$hh"; fi
-  out="$(names_z log --no-merges --no-show-signature --no-renames --name-only --format= "$range")" || return 1
+  out="$(names_z log --root --no-merges --no-show-signature --no-renames --name-only --format= "$range")" || return 1
+  pairs_z log --root --no-merges --no-show-signature --format= "$range" || return 1
   mlist="$(git rev-list --merges --parents "$range" 2>/dev/null)" || return 1
   : > "$_mtmp" || return 1
   while IFS= read -r line; do
@@ -99,6 +117,7 @@ MERGES
     n="$(names_z diff-tree -r --no-renames --name-only --no-commit-id --stdin < "$_mtmp")" || return 1
     out="$out
 $n"
+    pairs_z diff-tree -r --no-commit-id --stdin < "$_mtmp" || return 1
   fi
   printf '%s\n' "$out"
 }
@@ -107,6 +126,40 @@ git_fail() {
   echo "ERROR: $1 が失敗した（変更の一覧を取れない）" >&2
   printf '{"error":"%s が失敗した（変更の一覧を取れない）"}\n' "$1"
   exit 2
+}
+
+# 自動で選んだ比較元が手元の枝（main・master。リモート追跡でない）なら、push 前の履歴は比較元からでは決まらない。
+# 今の枝の上流（@{upstream}）を、リモート追跡の参照に着くまでたどり、その SHA を出す（上流が手元の枝なら、その上流をたどる）。
+# 着かなければ空（履歴のすべてを見る）。比較元がリモート追跡の参照なら、その SHA を出す（30 周目の指摘）
+pushed_base() {  # <比較元 or 空>
+  local r="$1" full i=0
+  if [ -n "$r" ]; then
+    full="$(git rev-parse -q --symbolic-full-name "$r" 2>/dev/null)" || full=""
+    case "$full" in refs/remotes/*) git rev-parse -q --verify "$r^{commit}" 2>/dev/null; return 0 ;; esac
+  fi
+  r='@{upstream}'
+  while [ $i -lt 10 ]; do
+    full="$(git rev-parse -q --symbolic-full-name "$r" 2>/dev/null)" || return 0
+    case "$full" in
+      refs/remotes/*) git rev-parse -q --verify "$r^{commit}" 2>/dev/null; return 0 ;;
+      refs/heads/*) r="${full#refs/heads/}@{upstream}" ;;
+      *) return 0 ;;
+    esac
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# 履歴の判定の比較元（hist_mb）を決める。<比較元の SHA or 空> <head>。共通の祖先が無い（終了コード 1。orphan の枝など）か、
+# 比較元が空なら空（<head> の履歴のすべてを見る）。それ以外の失敗は判定の失敗にする（29 周目の指摘）
+set_hist_mb() {
+  local hb="$1" hh="$2" mbrc
+  hist_mb=""
+  [ -n "$hb" ] || return 0
+  hist_mb="$(git merge-base "$hb" "$hh" 2>/dev/null)"; mbrc=$?
+  [ $mbrc -eq 0 ] && [ -z "$hist_mb" ] && git_fail "git merge-base"
+  [ $mbrc -eq 0 ] || [ $mbrc -eq 1 ] || git_fail "git merge-base"
+  [ $mbrc -eq 0 ] || hist_mb=""
 }
 
 resolve_base() {
@@ -120,7 +173,8 @@ resolve_base() {
 }
 
 if [ "$mode" = "branch" ]; then
-  [ -n "$base" ] || base="$(resolve_base)"
+  base_auto=false
+  [ -n "$base" ] || { base="$(resolve_base)"; base_auto=true; }
   if [ -z "$base" ]; then
     echo '{"error":"base ref not found. run: git remote set-head origin -a"}'; exit 2
   fi
@@ -128,11 +182,21 @@ if [ "$mode" = "branch" ]; then
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
   # 改名は元の名前も数える（--no-renames。改名の検出で改名先しか出ないと、改名した秘密情報のファイルを見落とす。29 周目の指摘）
   files="$(names_z diff --no-renames --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
+  pairs_z diff "$merge_base" "$head" || git_fail "git diff --name-status"
   # 秘密情報のルールは、枝の途中のコミットで足して消したファイルの名前にも当てる（Devin のコピーと隔離 worktree は
   # 履歴ごと渡すので、最終の差分に無くても git log -p で読める。2026-12-09 の 26 周目の指摘）
   # マージのコミットも数える（既定の git log はマージの差分を出さず、マージで足して別のマージで消したファイルを見落とす。
   # 2026-12-09 の 27 周目の指摘）。数え方は hist_names
-  hist="$(hist_names "$merge_base" "$head")" || git_fail "git log --name-only"
+  # 自動で選んだ比較元が手元の main・master なら、push 前の履歴を上流から（無ければすべてを）見る（pushed_base。30 周目の指摘）
+  hist_mb="$merge_base"
+  if [ "$base_auto" = true ]; then
+    case "$(git rev-parse -q --symbolic-full-name "$base" 2>/dev/null)" in
+      refs/remotes/*) ;;
+      *) set_hist_mb "$(pushed_base "$base")" "$head" ;;
+    esac
+  fi
+  hist="$(hist_names "$hist_mb" "$head")" || git_fail "git log --name-only"
+  hist_mb=""   # hist_base は --local の判定でだけ出す
   secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
   d_all="$(git diff "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
   added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
@@ -158,6 +222,8 @@ else
   t_wt="$(names_z diff --no-renames --name-only "$cmp")" || git_fail "git diff --name-only HEAD"
   t_ix="$(names_z diff --cached --no-renames --name-only "$cmp")" || git_fail "git diff --cached --name-only HEAD"
   tracked="$(printf '%s\n%s\n' "$t_wt" "$t_ix" | awk 'NF && !seen[$0]++')"
+  pairs_z diff "$cmp" || git_fail "git diff --name-status HEAD"
+  pairs_z diff --cached "$cmp" || git_fail "git diff --cached --name-status HEAD"
   untracked="$(names_z ls-files --others --exclude-standard)" || git_fail "git ls-files --others"
   if [ -n "$extra_files" ]; then
     # 足す名前も NUL 区切りで読む。読めないか、改行を含む名前があれば（1 行に表せない）判定失敗にする
@@ -171,18 +237,11 @@ else
   # HEAD の履歴のすべてを見る（2026-12-09 の 27 周目の指摘）
   hist=""
   if [ "$cmp" = HEAD ]; then
-    [ -n "$hist_base" ] || hist_base="$(resolve_base)"
-    # 比較元の候補が無ければ、今の枝の上流（@{upstream}）を比較元にする（29 周目の指摘）
-    [ -n "$hist_base" ] || hist_base="$(git rev-parse -q --verify '@{upstream}^{commit}' 2>/dev/null)"
-    hist_mb=""
-    if [ -n "$hist_base" ]; then
-      # 共通の祖先が無い（終了コード 1。orphan の枝など）なら、HEAD の履歴のすべてを未 push として見る。
-      # それ以外の失敗は判定の失敗にする（29 周目の指摘）
-      hist_mb="$(git merge-base "$hist_base" HEAD 2>/dev/null)"; mbrc=$?
-      [ $mbrc -eq 0 ] && [ -z "$hist_mb" ] && git_fail "git merge-base"
-      [ $mbrc -eq 0 ] || [ $mbrc -eq 1 ] || git_fail "git merge-base"
-      [ $mbrc -eq 0 ] || hist_mb=""
-    fi
+    # 比較元を渡されなければ、自動で選んだ比較元（リモート追跡の参照）か、今の枝の上流をリモート追跡の参照までたどったもの。
+    # 手元の main・master は比較元にしない（main の上では範囲が空になり、push 前の履歴を見ない。30 周目の指摘）。
+    # どれも無ければ HEAD の履歴のすべて（29 周目の指摘）
+    [ -n "$hist_base" ] || hist_base="$(pushed_base "$(resolve_base)")"
+    set_hist_mb "$hist_base" HEAD
     if [ -n "$hist_mb" ]; then
       hist="$(hist_names "$hist_mb" HEAD)" || git_fail "git log --name-only"
     else
@@ -318,6 +377,45 @@ done <<EXEOF
 $secret_exempts
 EXEOF
 secret_paths="$(printf '%s\n%s\n' "$secret_paths" "$local_secret_paths" | awk 'NF && !seen[$0]++')"
+
+# 秘密情報のファイルの改名先・複写先も秘密情報にする（改名先が秘密情報のルールに当たらない名前でも、本文は秘密情報のまま。
+# 本文のルールに当てて理由に載せない。secret_exempt にも外させない。30 周目の指摘）。改名の連なり（.env → a → b）もたどる
+secret_closure() {
+  [ -s "$_pairs" ] || { printf '%s\n' "$secret_paths"; return; }
+  printf '%s\n' "$secret_paths" | awk -v pf="$_pairs" '
+    NF { s[$0] = 1; print }
+    END {
+      n = 0
+      while ((getline a < pf) > 0) { if ((getline b < pf) <= 0) break; n++; src[n] = a; dst[n] = b }
+      do {
+        ch = 0
+        for (i = 1; i <= n; i++) if ((src[i] in s) && !(dst[i] in s)) { s[dst[i]] = 1; print dst[i]; ch = 1 }
+      } while (ch)
+    }'
+}
+# --local の未追跡のファイルで、中身が秘密情報のファイル（HEAD か index の写し）と同じもの（git を通さない mv・cp）も秘密情報にする
+if [ "$mode" = "local" ] && [ -n "$(printf '%s' "$secret_paths" | tr -d '[:space:]')" ] && [ -n "$(printf '%s' "$untracked" | tr -d '[:space:]')" ]; then
+  sblobs="$(while IFS= read -r sp; do
+      [ -n "$sp" ] || continue
+      [ "$cmp" = HEAD ] && git rev-parse -q --verify "HEAD:$sp" 2>/dev/null
+      git rev-parse -q --verify ":$sp" 2>/dev/null
+    done <<SPEOF
+$secret_paths
+SPEOF
+)"
+  if [ -n "$sblobs" ]; then
+    ulist="$(printf '%s\n' "$untracked" | while IFS= read -r f; do [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$f"; done)"
+    if [ -n "$ulist" ]; then
+      uhash="$(printf '%s\n' "$ulist" | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
+      [ "$(printf '%s\n' "$uhash" | wc -l)" = "$(printf '%s\n' "$ulist" | wc -l)" ] || git_fail "git hash-object"
+      same="$(paste -d '\n' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | SBLOBS="$sblobs" awk '
+        BEGIN { m = split(ENVIRON["SBLOBS"], x, "\n"); for (i = 1; i <= m; i++) if (x[i] != "") b[x[i]] = 1 }
+        NR % 2 == 1 { h = $0; next } (h in b) { print }')"
+      [ -n "$same" ] && secret_paths="$(printf '%s\n%s\n' "$secret_paths" "$same" | awk 'NF && !seen[$0]++')"
+    fi
+  fi
+fi
+secret_paths="$(secret_closure)"
 
 content_lines="$added_lines"
 if [ -n "$(printf '%s' "$secret_paths" | tr -d '[:space:]')" ]; then

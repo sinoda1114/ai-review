@@ -130,6 +130,9 @@ run --out .review-reports/r1l --local
 run --out .review-reports/r1lc --local --no-devin
 grep -qx '対象: 未コミットの変更（ステージ済み・未ステージ・未追跡）' .review-reports/r1l/own-review.prompt.md && ok "--local の対象行" || ng "--local の対象行"
 grep -q -- 'exec review --ignore-user-config --uncommitted' .review-reports/r1lc/codex-review.md && ok "--local の Codex は --uncommitted" || ng "--local の codex"
+# ChatGPT の連携ツール（mcp__codex_apps__。gmail・github など）は Codex 本体が呼ぶのでサンドボックスの外にある。
+# --ignore-user-config でも提示されるので、--local と branch のどちらの Codex にも --disable apps を渡す（30 周目の追加）
+grep -q -- '--uncommitted .* --disable apps' .review-reports/r1lc/codex-review.md && grep -q -- '--base .* --disable apps' .review-reports/r1c/codex-review.md && ok "Codex の連携ツール（apps）を --local と branch のどちらでも切る" || ng "--disable apps: $(grep -o 'exec review.*' .review-reports/r1lc/codex-review.md | head -1 | cut -c1-300)"
 # 認証の保存方式は、--local と branch のどちらの起動でも -c で引き継ぐ
 printf 'cli_auth_credentials_store = "keyring"\n' > "$CODEX_HOME/config.toml"
 run --out .review-reports/r1lcs --local --no-devin; run --out .review-reports/r1cs --no-devin
@@ -1407,7 +1410,9 @@ if [ "$1" = plugins ] && [ "$*" != "plugins list --process-model in-process" ]; 
 if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fake-plugins ]; then printf 'Installed plugins:\n  org-hooks (managed)\n'; elif [ -e FAKE_DIR/fake-plugins-fail ]; then echo "No plugins installed."; exit 1; else [ -e FAKE_DIR/fake-plugins-stderr ] && echo "warning: update available" >&2; echo "No plugins installed."; fi; exit 0; fi
 # 認証の確認の途中で、リンクを更新後の普通のファイルに置き換え、その値をエラー出力に出してから失敗する
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-rotate ]; then rm -f ../data/devin/credentials.toml; printf 'token = "RotatedAuthToken0123456789"\n' > ../data/devin/credentials.toml; echo "refreshed RotatedAuthToken0123456789" >&2; echo "Not logged in"; exit 0; fi
-if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; fi; exit 0; fi
+# アカウントの種別の欄（devin 3000.16.16 の形）。env -i で起動するので、種別はファイルで渡す（fake-tier に Tier の値、
+# fake-ent に Enterprise の値、fake-nofields があれば欄を出さない）
+if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; if [ ! -e FAKE_DIR/fake-nofields ]; then tier="Devin Pro"; ent=no; [ -s FAKE_DIR/fake-tier ] && tier="$(cat FAKE_DIR/fake-tier)"; [ -s FAKE_DIR/fake-ent ] && ent="$(cat FAKE_DIR/fake-ent)"; printf 'Account:\n  Team ID:           t-1\n  Tier:              %s\n  Enterprise:        %s\n' "$tier" "$ent"; fi; fi; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
 echo "proxy=${HTTPS_PROXY:-}|${https_proxy:-}" > FAKE_DIR/fake-proxy.log
 # レビューの途中でトークンを更新し、リンクを普通のファイルに置き換える（rename で差し替える書き方のふり）
@@ -1468,6 +1473,21 @@ grep -q '^ok devin-review' "$st" && grep -qx 'MODEL devin-review swe-2-1-high' "
 touch "$T/fake-notlogged"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake2 >/dev/null 2>&1
 grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvfake2/status.txt && grep -q 'fake-auth-stderr' .review-reports/dvfake2/devin-review.setup.log && grep -q 'Devin にログインしていない' .review-reports/dvfake2/devin-review.setup.log && ok "準備のエラー出力と失敗の理由を同じ記録に追記する（上書きしない）" || ng "dvfake2: $(cat .review-reports/dvfake2/status.txt) / $(cat .review-reports/dvfake2/devin-review.setup.log 2>/dev/null)"
 rm -f "$T/fake-notlogged"
+# 組織アカウントの Devin は使わない（組織が配る必須のプラグインのフックを止められない）。devin auth status の
+# Enterprise: no で、Tier が Devin Free・Trial・Pro のときだけ使う。それ以外と、欄が読めないときは Codex に切り替える
+for c in "ent-yes|yes|Devin Pro" "teams|no|Devin Teams" "enterprise|no|Devin Enterprise" "nofields||"; do
+  cn="${c%%|*}"; r="${c#*|}"; ce="${r%%|*}"; ct="${r#*|}"
+  rm -f "$T/fake-tier" "$T/fake-ent" "$T/fake-nofields"
+  if [ "$cn" = nofields ]; then : > "$T/fake-nofields"; else printf '%s\n' "$ce" > "$T/fake-ent"; printf '%s\n' "$ct" > "$T/fake-tier"; fi
+  XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out ".review-reports/dvorg-$cn" >/dev/null 2>&1
+  grep -q '^FALLBACK devin-review -> codex-review (Devin のアカウントが個人のプラン' ".review-reports/dvorg-$cn/status.txt" && ! grep -q '^started devin-review' ".review-reports/dvorg-$cn/status.txt" && ok "Devin のアカウントが個人のプランでなければ（${cn}）、Devin を起動せず切り替える" || ng "dvorg-${cn}: $(cat ".review-reports/dvorg-$cn/status.txt")"
+done
+for t in "Devin Free" "Devin Trial"; do
+  rm -f "$T/fake-nofields"; printf 'no\n' > "$T/fake-ent"; printf '%s\n' "$t" > "$T/fake-tier"
+  XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out ".review-reports/dvper-${t#Devin }" >/dev/null 2>&1
+  grep -q '^ok devin-review' ".review-reports/dvper-${t#Devin }/status.txt" && ok "個人のプラン（${t}）なら Devin を使う" || ng "dvper-${t}: $(cat ".review-reports/dvper-${t#Devin }/status.txt")"
+done
+rm -f "$T/fake-tier" "$T/fake-ent" "$T/fake-nofields"
 # 組織が配るプラグインのフックは設定を切っても読み込まれる。一覧がちょうど「No plugins installed.」でなければ起動しない
 case "$(cat "$T/fake-plugins.log" 2>/dev/null)" in */ai-review-devin.*/home) ok "devin plugins list は Devin の一時フォルダ（空の HOME）で動かす" ;; *) ng "plugins list の場所: $(cat "$T/fake-plugins.log" 2>/dev/null)" ;; esac
 touch "$T/fake-plugins"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvplg >/dev/null 2>&1; rm -f "$T/fake-plugins"
@@ -1863,6 +1883,19 @@ grep -q '^UNAVAILABLE codex-review (codex disabled: .*プロジェクト.*model_
 rm -rf "$T/cxup/.codex"
 cxcfg cxst3 'cli_auth_credentials_store = "keyring"'
 grep -q -- '-c cli_auth_credentials_store="keyring"' "$T/cx-args.log" 2>/dev/null && ok "tomllib で読む経路で、認証の保存方式を -c で引き継ぐ（--ignore-user-config では無視されるため）" || ng "cxst3: $(cat "$T/cx-args.log" 2>/dev/null)"
+# 利用者が skills.config で無効にしたスキルは、--ignore-user-config では読み込まれるので -c で引き継ぐ（30 周目の追加）
+cxcfg cxsk 'cli_auth_credentials_store = "keyring"
+[[skills.config]]
+name = "deploy"
+enabled = false
+[[skills.config]]
+path = "/x/y"
+enabled = false'
+grep -qF -- '-c skills.config=[{name = "deploy", enabled = false}, {path = "/x/y", enabled = false}]' "$T/cx-args.log" 2>/dev/null && grep -q -- '-c cli_auth_credentials_store="keyring"' "$T/cx-args.log" && grep -q '^ok codex-review' .review-reports/cxsk/status.txt && ok "利用者の skills.config を -c で引き継ぐ（--ignore-user-config では無効化が捨てられるため）" || ng "cxsk: $(cat "$T/cx-args.log" 2>/dev/null) $(grep codex .review-reports/cxsk/status.txt)"
+cxcfg cxsk2 '[[skills.config]]
+name = "x"
+enabled = "no"'
+grep -q '^UNAVAILABLE codex-review (codex disabled: .*skills.config' .review-reports/cxsk2/status.txt && [ ! -e "$T/cx-args.log" ] && ok "skills.config を読めなければ、Codex を起動しない" || ng "cxsk2: $(grep codex .review-reports/cxsk2/status.txt)"
 rm -f "$T/cxreal/config.toml"
 else echo "  SKIP tomllib のある python が無いので、提供元の判定のケースを飛ばす"; fi
 # tomllib の無い python3（macOS の 3.9 など）しか無ければ、設定を確かめられないので起動しない。python3.11 以上があればそれで確かめる

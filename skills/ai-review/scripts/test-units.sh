@@ -1428,8 +1428,10 @@ r29r="$T/r29r"; mkdir -p "$r29r" && ( cd "$r29r" && git init -q -b main && print
   && git checkout -qb feat && G mv .env config.txt ) >/dev/null 2>&1
 o29r="$(cd "$r29r" && "$ESC" --local 2>/dev/null)"
 printf '%s' "$o29r" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --local: 追跡済みの秘密情報のファイルの未コミットの改名も、元の名前で数える" || ng "escalation-check（29 周目 改名）: $o29r"
-# escalation-check --local: 比較元の候補が無ければ上流（@{upstream}）を比較元にする（履歴のすべてを見ない）
+# escalation-check --local: 比較元の候補が無ければ上流（@{upstream}）を比較元にする（履歴のすべてを見ない）。
+# 上流が手元の枝なら、その上流をリモート追跡の参照までたどる（30 周目の指摘）
 r29u="$T/r29u"; mkdir -p "$r29u" && ( cd "$r29u" && git init -q -b trunk && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm \
+  && git update-ref refs/remotes/up/trunk HEAD && git config remote.up.url . && git config remote.up.fetch '+refs/heads/*:refs/remotes/up/*' && git branch -q --set-upstream-to=up/trunk trunk \
   && git checkout -qb feat && git branch -q --set-upstream-to=trunk && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
 o29u="$(cd "$r29u" && "$ESC" --local 2>/dev/null)"
 printf '%s' "$o29u" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["secret_paths"] == [] and d["hist_base"], d' 2>/dev/null && ok "escalation-check --local: 比較元の候補が無ければ上流を比較元にする" || ng "escalation-check（29 周目 上流）: $o29u"
@@ -1474,5 +1476,79 @@ if command -v sandbox-exec >/dev/null 2>&1 && [ -x /bin/launchctl ]; then
   # 実測: ペーストボードに届かない（中身は表示しない）
   sandbox-exec -f "$T/sbx29/p.sb" /usr/bin/pbpaste >/dev/null 2>&1 && ng "sandbox-exec: ペーストボードに届いた" || ok "sandbox-exec: プロファイルの中からペーストボードに届かない"
 else echo "  SKIP sandbox-exec か launchctl が無いので、29 周目の実測を飛ばす"; fi
+# ---- 30 周目の指摘 ----
+# 判定の結果に秘密情報の本文が入っていないか（eval( は本文のルールに当たる）
+no_secret_body(){ python3 -c 'import json,sys; d=json.load(sys.stdin); want=sys.argv[1]; assert want in d["secret_paths"], d; assert not any("SECRETBODY" in r for r in d["reasons"]), d' "$1"; }
+# escalation-check: 秘密情報のファイルをルールに当たらない名前へ改名しても、改名先の本文を理由に載せない（改名先も秘密情報にする）
+r30a="$T/r30a"; mkdir -p "$r30a" && ( cd "$r30a" && git init -q -b main && printf 'SECRETBODY=eval(1)\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && G mv .env conf.txt && G commit -qm mv ) >/dev/null 2>&1
+o30a="$(cd "$r30a" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o30a" | no_secret_body conf.txt 2>/dev/null && ok "escalation-check: 改名した秘密情報のファイルの改名先も秘密情報にし、本文を理由に載せない" || ng "escalation-check（30 周目 改名 branch）: $o30a"
+# escalation-check: 枝の中で足して改名した秘密情報のファイル（最終の差分では改名先の追加だけ）も同じ
+r30b="$T/r30b"; mkdir -p "$r30b" && ( cd "$r30b" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && printf 'SECRETBODY=eval(1)\n' > .env && G add -f .env && G commit -qm env && G mv .env notes.txt && G commit -qm mv ) >/dev/null 2>&1
+o30b="$(cd "$r30b" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o30b" | no_secret_body notes.txt 2>/dev/null && ok "escalation-check: 枝の中で足して改名した秘密情報のファイルの改名先も秘密情報にする" || ng "escalation-check（30 周目 履歴の改名）: $o30b"
+# escalation-check: 枝の中で秘密情報のファイルを複写した先も秘密情報にする
+r30c="$T/r30c"; mkdir -p "$r30c" && ( cd "$r30c" && git init -q -b main && printf 'SECRETBODY=eval(1)\nA=1\nB=2\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && cp .env copy.txt && printf 'C=3\n' >> .env && G add -f .env copy.txt && G commit -qm cp ) >/dev/null 2>&1
+o30c="$(cd "$r30c" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o30c" | no_secret_body copy.txt 2>/dev/null && ok "escalation-check: 秘密情報のファイルの複写先も秘密情報にする" || ng "escalation-check（30 周目 複写）: $o30c"
+# escalation-check --local: ステージした改名と、git を通さない改名（未追跡の同じ中身）も同じ
+r30d="$T/r30d"; mkdir -p "$r30d" && ( cd "$r30d" && git init -q -b main && printf 'SECRETBODY=eval(1)\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && G mv .env conf.txt ) >/dev/null 2>&1
+o30d="$(cd "$r30d" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o30d" | no_secret_body conf.txt 2>/dev/null && ok "escalation-check --local: ステージした改名の改名先も秘密情報にする" || ng "escalation-check（30 周目 --local ステージ）: $o30d"
+r30e="$T/r30e"; mkdir -p "$r30e" && ( cd "$r30e" && git init -q -b main && printf 'SECRETBODY=eval(1)\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && mv .env conf.txt ) >/dev/null 2>&1
+o30e="$(cd "$r30e" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o30e" | no_secret_body conf.txt 2>/dev/null && ok "escalation-check --local: git を通さない改名（未追跡の同じ中身）も秘密情報にする" || ng "escalation-check（30 周目 --local mv）: $o30e"
+# escalation-check: 比較元の候補が手元の main（リモート追跡でない）なら、push 前の履歴を見る（上流が無ければ履歴のすべて）
+r30f="$T/r30f"; mkdir -p "$r30f" && ( cd "$r30f" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init \
+  && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm ) >/dev/null 2>&1
+o30f="$(cd "$r30f" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o30f" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --local: 手元の main の上でも、push 前の履歴を見る" || ng "escalation-check（30 周目 手元の main --local）: $o30f"
+( cd "$r30f" && git checkout -qb feat && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+o30g="$(cd "$r30f" && "$ESC" 2>/dev/null)"
+printf '%s' "$o30g" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check: 比較元が手元の main なら、main の push 前の履歴も見る" || ng "escalation-check（30 周目 手元の main branch）: $o30g"
+# 上流があれば、上流までの履歴（push 済み）は見ない
+r30h="$T/r30h"; mkdir -p "$r30h" && ( cd "$r30h" && git init -q -b main && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm \
+  && git update-ref refs/remotes/up/main HEAD && git config remote.up.url . && git config remote.up.fetch '+refs/heads/*:refs/remotes/up/*' \
+  && git config branch.main.remote up && git config branch.main.merge refs/heads/main \
+  && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+o30h="$(cd "$r30h" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o30h" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and d["secret_paths"] == [] and d["hist_base"], d' 2>/dev/null && ok "escalation-check --local: 手元の main に上流があれば、上流から先の履歴だけを見る" || ng "escalation-check（30 周目 手元の main 上流）: $o30h"
+# escalation-check: log.showRoot=false でも、ルートコミットで足した秘密情報のファイルを数える
+# （比較元と共通の祖先が無い枝で、履歴のすべてを見る形。ルートコミットが範囲に入る）
+r30r="$T/r30r"; mkdir -p "$r30r" && ( cd "$r30r" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -q --orphan gh && git rm -rqf . && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && echo p > p.txt && G add p.txt && G commit -qm p ) >/dev/null 2>&1
+o30r="$(cd "$r30r" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=log.showRoot GIT_CONFIG_VALUE_0=false "$ESC" --local 2>/dev/null)"
+printf '%s' "$o30r" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check: log.showRoot=false でも、ルートコミットの秘密情報のファイルを数える" || ng "escalation-check（30 周目 showRoot）: $o30r"
+# gate: 段の行の後ろの理由の文の high-risk・high severity は明示の High にしない（Risk: High の形だけ数える）
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] a.py:1 rename the helper; this is a high-risk operation only in name.\n")
+assert v == "must-address", ("tail-prose", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x; also b.py:2 y. Risk: High.\n")
+assert v == "block", ("tail-explicit", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x\nNo CSRF token on this form, high severity.\n")
+assert v == "block", ("other-line", v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 段の行の後ろは Risk: High の形だけを明示の High にする" || ng "gate（30 周目）: $out"
+# gate codex-skills: 利用者の skills.config を -c に渡せる TOML の 1 行にする（30 周目の追加）
+if [ -n "$TOMLPY" ]; then
+  printf '[[skills.config]]\nname = "a\\"b"\nenabled = false\n' > "$T/sk.toml"
+  o="$("$TOMLPY" -I "$GP" codex-skills --config "$T/sk.toml" 2>/dev/null)"; rc=$?
+  [ $rc -eq 0 ] && [ "$o" = '[{name = "a\"b", enabled = false}]' ] && ok "codex-skills: skills.config を TOML の 1 行で出す" || ng "codex-skills: rc=$rc [$o]"
+  printf 'model = "m"\n' > "$T/sk.toml"
+  o="$("$TOMLPY" -I "$GP" codex-skills --config "$T/sk.toml" 2>/dev/null)"; rc=$?
+  [ $rc -eq 0 ] && [ -z "$o" ] && ok "codex-skills: skills.config が無ければ何も出さない" || ng "codex-skills（無し）: rc=$rc [$o]"
+  printf '[skills]\nconfig = "x"\n' > "$T/sk.toml"
+  "$TOMLPY" -I "$GP" codex-skills --config "$T/sk.toml" >/dev/null 2>&1 && ng "codex-skills: 読めない形を通した" || ok "codex-skills: 読めない形なら失敗する"
+else echo "  SKIP tomllib のある python が無いので、codex-skills を飛ばす"; fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

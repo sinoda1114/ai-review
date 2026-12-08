@@ -389,6 +389,10 @@ _DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
 _DEVIN_EXPLICIT_HIGH = re.compile(
     r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
     r"|\b(?:high|critical)[\s-]+(?:severity|risk|priority)\b", re.I)
+# 段の行の後ろ（理由の文）では、ラベルの形（Risk: High・Severity: Critical）だけを明示の High にする。理由の文の
+# 「this is a high-risk operation」を数えると、[Low] 1 件で BLOCK になる（30 周目の指摘）
+_DEVIN_EXPLICIT_HIGH_LABEL = re.compile(
+    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b", re.I)
 # 打ち消しの言い方（no high-severity issues・not any high-risk changes）。否定の語が直前の数語にあれば明示の High にしない。
 # 範囲の言い方は、High の直前に続けて書いたもの（focused on the high-risk areas）だけを打ち消しにする。any・on the のような
 # 否定でない語は打ち消しにしない（any unauthenticated user, high severity を数える。2026-12-09 の 27 周目の指摘）
@@ -399,12 +403,12 @@ _DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|zero|nothing|never)\s+"
                              r"|\bfocus(?:ed|ing)?\s+on(?:\s+the)?\s*$", re.I)
 
 
-def _devin_explicit_high(l):
+def _devin_explicit_high(l, label_only=False):
     """行（段の行なら段の後ろ）に、打ち消されていない明示の重大度の High があるか。インラインコード（`risk: high` など、
-    設定や表示の引用）は数えない"""
+    設定や表示の引用）は数えない。label_only なら、ラベルの形（Risk: High）だけを数える（段の行の後ろ）"""
     # 位置（path:line）も外す（src/high-risk/policy.py:12 のディレクトリ名を重大度にしない。29 周目の指摘）
     l = _DEVIN_LOC_BARE.sub(" ", _DEVIN_LOC.sub(" ", _devin_unquote(l)))
-    for m in _DEVIN_EXPLICIT_HIGH.finditer(l):
+    for m in (_DEVIN_EXPLICIT_HIGH_LABEL if label_only else _DEVIN_EXPLICIT_HIGH).finditer(l):
         if m.group(0)[:1].lower() in "hc" and _DEVIN_NEGATION.search(l[:m.start()]):
             continue
         return True
@@ -661,10 +665,10 @@ def devin_levels(text):
             loose = loose_high = True
     # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
     # フェンスの中の行も同じに扱う（26 周目の指摘。フェンスの外の [Low] とフェンスの中の Risk: High. の混在）
-    # 段の行も、段の後ろ（1 行にまとめた別の指摘の Risk: High など）を見る（28 周目の指摘）
+    # 段の行も、段の後ろ（1 行にまとめた別の指摘の Risk: High など）を見る（28 周目の指摘）。段の後ろはラベルの形だけ（30 周目）
     def _explicit(l):
         sev, _, tail = devin_line_info(l)
-        return _devin_explicit_high(tail if sev else l)
+        return _devin_explicit_high(tail, label_only=True) if sev else _devin_explicit_high(l)
     if any(_explicit(l[:_DEVIN_MAX_LINE]) for l in outside + fenced):
         loose = loose_high = True
     c["none"] = none
@@ -920,6 +924,60 @@ def cmd_codex_guard(a):
             store = v
     if store:
         print(store)
+    sys.exit(0)
+
+
+# 利用者の config.toml の skills.config（スキルごとの有効・無効）を、-c skills.config=<値> に渡せる TOML の 1 行で出す。
+# --ignore-user-config ではこの無効化も捨てられ、利用者が切ったスキルが読み込まれる（codex 0.171.0 で、-c で渡せば一覧からも
+# $名前 の言及からも外れることを確かめた。2026-12-09）。無ければ何も出さない。読めない・形が違えば理由を出して 1
+_TOML_BARE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _toml_inline(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)   # JSON の文字列のエスケープは TOML の基本の文字列でも読める
+    raise ValueError(type(v).__name__)
+
+
+def cmd_codex_skills(a):
+    if not os.path.exists(a.config):
+        sys.exit(0)
+    try:
+        import tomllib
+        with open(a.config, "rb") as f:
+            cfg = tomllib.load(f)
+    except Exception:
+        print("Codex の設定（config.toml）の skills.config を読めない")
+        sys.exit(1)
+    sk = cfg.get("skills")
+    if sk is None or (isinstance(sk, dict) and "config" not in sk):
+        sys.exit(0)
+    items = sk.get("config") if isinstance(sk, dict) else None
+    if not isinstance(items, list):
+        print("Codex の設定（config.toml）の skills.config を読めない（表の並びでない）")
+        sys.exit(1)
+    out = []
+    try:
+        for it in items:
+            if not isinstance(it, dict) or ("enabled" in it and not isinstance(it["enabled"], bool)):
+                raise ValueError("entry")
+            kv = []
+            for k, v in it.items():
+                kk = k if _TOML_BARE.fullmatch(k) else json.dumps(k, ensure_ascii=False)
+                kv.append("%s = %s" % (kk, _toml_inline(v)))
+            out.append("{" + ", ".join(kv) + "}")
+    except ValueError:
+        print("Codex の設定（config.toml）の skills.config を読めない（項目の形が違う）")
+        sys.exit(1)
+    line = "[" + ", ".join(out) + "]"
+    if "\n" in line or "\r" in line:
+        print("Codex の設定（config.toml）の skills.config を読めない（改行を含む）")
+        sys.exit(1)
+    print(line)
     sys.exit(0)
 
 
@@ -2326,6 +2384,9 @@ def main():
     pcg.add_argument("--config", required=True)
     pcg.add_argument("--project", action="append", default=[])
     pcg.set_defaults(fn=cmd_codex_guard)
+    pck = sp.add_parser("codex-skills")
+    pck.add_argument("--config", required=True)
+    pck.set_defaults(fn=cmd_codex_skills)
     ptc = sp.add_parser("devin-tmp-check")
     ptc.add_argument("--path", required=True)
     ptc.set_defaults(fn=cmd_devin_tmp_check)
