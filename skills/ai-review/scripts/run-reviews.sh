@@ -506,6 +506,17 @@ if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$out/escalation.json"
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"
   fi
 fi
+# --base を明示したときも、既定の比較元（origin/HEAD など）からの枝の履歴で秘密情報を判定して足す（Devin のコピーと
+# 隔離 worktree は HEAD の履歴ごと渡すので、HEAD に近い比較元を渡すと、その手前の push 前のコミットを判定しないまま送る。
+# 2026-12-09 の 29 周目の指摘）。既定の比較元が無いか、判定できなければ外部モデルを止める
+if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
+  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) > "$out/escalation-default.json" 2>> "$status"; then
+    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-default.json" 2>> "$status" ||
+      { echo "WARN: 既定の比較元からの秘密情報の判定を足せなかった（外部モデルを起動しない）" >> "$status"; secret_full_failed=1; }
+  else
+    echo "WARN: 既定の比較元からの秘密情報の判定ができない（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
+  fi
+fi
 # --local の履歴の判定に使った比較元の merge-base（Devin のコピーの再判定に渡す。コピーには比較元の参照が無いので、渡さないと
 # HEAD の履歴のすべてを見る）。読めなければ空のまま（すべてを見る側に倒す）
 local_hist_base=""
@@ -658,6 +669,8 @@ dry_write() {
     devin-*:tampermf) local ddm; eval "ddm=\${dvd_$(vn "$name"):-}"; chmod u+w . && echo x > .ai-review-tampered && "$py" -I "$gate_py" devin-manifest --root "$PWD" --save "$ddm/manifest.json" >/dev/null 2>&1 ;;
     devin-*:fifo) chmod u+w . && mkfifo .ai-review-fifo ;;
     # テスト用: Devin の一時フォルダ（Devin が書ける場所）の出力の名前を、リンクに置き換える
+    # テスト用: Devin の一時フォルダの manifest.json を FIFO に置き換える（後処理が開いて止まらないか）
+    devin-*:mffifo) local ddf; eval "ddf=\${dvd_$(vn "$name"):-}"; [ -n "$ddf" ] && rm -f "$ddf/manifest.json" && mkfifo "$ddf/manifest.json" ;;
     devin-*:outlink) local ddw; eval "ddw=\${dvd_$(vn "$name"):-}"; [ -n "$ddw" ] && ln -sf "${AI_REVIEW_DRY_LINK:-/dev/null}" "$ddw/$name.md" ;;
   esac
   # `[ ] && cp` で終えると codex 以外で偽になり、終了コード 1 で「失敗」扱いになるので if で書く
@@ -712,7 +725,7 @@ run_bg() {
         # 上限まで終わらない Devin。SIGTERM を無視する子を持たせ、プロセスグループごと SIGKILL で止まるかを試す
         devin-*:timeout) : > "$rout/$name.md"; h="${AI_REVIEW_DRY_HANG:-6123}"; case "$h" in ''|*[!0-9]*) h=6123 ;; esac
           ( exec "${devin_wrap[@]}" sh -c "trap '' TERM; sleep $h & exec sleep $((h + 1))" ) & ;;
-        devin-*:model|devin-*:tamper|devin-*:tampermf|devin-*:fifo|devin-*:noexport|devin-*:outlink) ( dry_write "$name" "$@" ) & ;;
+        devin-*:model|devin-*:tamper|devin-*:tampermf|devin-*:fifo|devin-*:noexport|devin-*:outlink|devin-*:mffifo) ( dry_write "$name" "$@" ) & ;;
         *) ( dry_fail "$name" ) & ;;
       esac
     elif [ "${AI_REVIEW_DRY_EMPTY:-0}" = "1" ]; then
@@ -1543,14 +1556,22 @@ seal_devin() {
   fi
   # 作業コピーは読み取り専用にする（指示の差し込みで .devin/ などを途中で作らせない。git show などの読み取りは動く）
   chmod -R a-w "$ws" "$d/bin" "$d/dvbin" 2>/dev/null
+  # 親だけが書けるフォルダ（一時領域の別のフォルダ。プロファイルは書き込みを $d の下だけに許す）。標準出力・標準エラーと
+  # 作業コピーの一覧（manifest）を置く。$d に置くと、Devin がリンクや FIFO に置き換えて、サンドボックスの外の後処理
+  # （伏せ字・移動・一覧の比較）にリンクの先を読み書きさせたり、止めたりしうる（2026-12-09 の 27・29 周目の指摘）
+  local o
+  o="$(mktemp -d "$tmp_root/ai-review-devin.$$.XXXXXX" 2>/dev/null)" || o=""
+  if [ -z "$o" ]; then
+    devin_fallback_line "$name" "Devin の出力の置き場を作れない"; eval "dvst_$v=fallback"; return 0
+  fi
+  devin_dirs+=("$o"); eval "dvo_$v=\$o"
   # 起動の前の作業コピーの一覧（.git も含む。git は使わない）。終わった後に比べ、変わっていれば結果を使わない
   # （読み取り専用は同じユーザーなら戻せるので、これだけを守りにしない）
-  if ! "$py" -I "$gate_py" devin-manifest --root "$ws" --save "$d/manifest.json" >/dev/null 2>&1; then
+  if ! "$py" -I "$gate_py" devin-manifest --root "$ws" --save "$o/manifest.json" >/dev/null 2>&1; then
     devin_fallback_line "$name" "作業コピーを確かめられない（普通のファイルとリンク以外がある）"; eval "dvst_$v=fallback"; return 0
   fi
-  # 一覧そのもののハッシュは親のシェルに持つ（一覧は Devin と同じユーザーが書ける一時フォルダにあるので、作業コピーと
-  # 一緒に書き換えられても見つけられるように）
-  eval "dvmh_$v=\$(file_sha256 \"\$d/manifest.json\")"
+  # 一覧そのもののハッシュも親のシェルに持つ（置き場を書き換えられても見つけられるように）
+  eval "dvmh_$v=\$(file_sha256 \"\$o/manifest.json\")"
   eval "dvst_$v=sealed"
 }
 # 封じた Devin を起動する（使えなければ Codex を起動する）。<name> <model>
@@ -1569,15 +1590,13 @@ launch_devin() {
   # 手元のプロキシを通す（プロファイルはそのポートへの通信だけを許す）
   [ -n "$pxp" ] && e+=("HTTPS_PROXY=http://127.0.0.1:$pxp" "https_proxy=http://127.0.0.1:$pxp" "HTTP_PROXY=http://127.0.0.1:$pxp" \
                        "http_proxy=http://127.0.0.1:$pxp" "ALL_PROXY=http://127.0.0.1:$pxp" "all_proxy=http://127.0.0.1:$pxp" "NO_PROXY=" "no_proxy=")
-  # 標準出力・標準エラーは、Devin が書けないフォルダ（一時領域の別のフォルダ。プロファイルは書き込みを $d の下だけに許す）に
-  # 置く。親のシェルが起動の前に開いて渡すので、Devin に書き込みの権限は要らない。$d に置くと、Devin がリンクに置き換えて、
-  # サンドボックスの外の後処理（伏せ字・移動）にリンクの先を読み書きさせうる（2026-12-09 の 27 周目の指摘）
+  # 標準出力・標準エラーは、封じるときに作った、Devin が書けないフォルダに置く（親のシェルが起動の前に開いて渡すので、
+  # Devin に書き込みの権限は要らない）
   local o
-  o="$(mktemp -d "$tmp_root/ai-review-devin.$$.XXXXXX" 2>/dev/null)" || o=""
+  eval "o=\${dvo_$v:-}"
   if [ -z "$o" ]; then
-    devin_fallback_line "$name" "Devin の出力の置き場を作れない"; devin_fallback_start "$name"; return
+    devin_fallback_line "$name" "Devin の出力の置き場が無い"; devin_fallback_start "$name"; return
   fi
-  devin_dirs+=("$o"); eval "dvo_$v=\$o"
   bg_cwd="$dcwd"; bg_out="$o"
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
   # 渡ると、env -i の隔離が効かない
@@ -1588,9 +1607,14 @@ launch_devin() {
 }
 # 終わった Devin の結果を使えない理由を出す（使えれば何も出さない）。モデルの確認の結果は status に残す
 # （export そのものは出力先に写さない）。$(...) の中で呼ぶので、status への追記はここで行う。<name>
-file_sha256() { "$py" -I -c 'import hashlib, sys
+# リンクを辿らず、普通のファイルだけを読む（FIFO を開いて止まらない）
+file_sha256() { "$py" -I -c 'import hashlib, os, stat, sys
 try:
-    print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError("not a regular file")
+        print(hashlib.sha256(f.read()).hexdigest())
 except OSError:
     print("unreadable")' "$1"; }
 devin_check() {
@@ -1601,8 +1625,9 @@ devin_check() {
   eval "d=\${dvd_$(vn "$n"):-}"
   eval "ws=\${dvws_$(vn "$n"):-}"
   eval "mh=\${dvmh_$(vn "$n"):-}"
-  if [ -z "$mh" ] || [ "$(file_sha256 "$d/manifest.json")" != "$mh" ]; then echo "作業コピーの一覧（manifest）が Devin の実行の間に変わった（結果を使わない）"; return; fi
-  case "$("$py" -I "$gate_py" devin-manifest --root "$ws" --compare "$d/manifest.json" 2>/dev/null)" in
+  local o; eval "o=\${dvo_$(vn "$n"):-}"
+  if [ -z "$mh" ] || [ -z "$o" ] || [ "$(file_sha256 "$o/manifest.json")" != "$mh" ]; then echo "作業コピーの一覧（manifest）が Devin の実行の間に変わった（結果を使わない）"; return; fi
+  case "$("$py" -I "$gate_py" devin-manifest --root "$ws" --compare "$o/manifest.json" 2>/dev/null)" in
     match) ;;
     changed) echo "作業コピーが Devin の実行の間に変わった（結果を使わない）"; return ;;
     *) echo "作業コピーを確かめられない（普通のファイルとリンク以外ができた）"; return ;;

@@ -1006,7 +1006,7 @@ import json, os, sys
 t = open(sys.argv[1]).read().splitlines()
 lit = "(allow process-exec (literal %s) (literal %s))" % (json.dumps(os.path.abspath(sys.argv[2])), json.dumps(os.path.realpath(sys.argv[2])))
 assert t[:4] == ["(version 1)", "(allow default)", "(deny process-exec)", lit], t
-assert t[4:6] == ["(deny lsopen)", "(deny appleevent-send)"] and t[6].startswith("(deny mach-lookup ") and len(t) == 7, t
+assert t[4:6] == ["(deny lsopen)", "(deny appleevent-send)"] and t[6].startswith("(deny mach-lookup ") and t[7] == "(deny job-creation)" and t[8].startswith("(deny mach-lookup ") and len(t) == 9, t
 PY
 # gate devin-sandbox --write-dir: 書き込みは指定のフォルダ（とその実体）と /dev の一部だけ、通信は 443 の TCP と DNS だけにする
 rm -f "$T/sbx/w.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/w.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" 2>/dev/null
@@ -1422,6 +1422,35 @@ print("ok")
 PY
 )"
 [ "$out" = "ok" ] && ok "gate: 段の行の後ろの明示の High を数え、引用の中は数えず、打ち消しは否定の語と限定の語だけ" || ng "gate（28 周目）: $out"
+# ---- 29 周目の指摘 ----
+# escalation-check --local: 追跡済みの秘密情報のファイルを未コミットで改名しても、元の名前を数える
+r29r="$T/r29r"; mkdir -p "$r29r" && ( cd "$r29r" && git init -q -b main && printf 'K=1\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && G mv .env config.txt ) >/dev/null 2>&1
+o29r="$(cd "$r29r" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o29r" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --local: 追跡済みの秘密情報のファイルの未コミットの改名も、元の名前で数える" || ng "escalation-check（29 周目 改名）: $o29r"
+# escalation-check --local: 比較元の候補が無ければ上流（@{upstream}）を比較元にする（履歴のすべてを見ない）
+r29u="$T/r29u"; mkdir -p "$r29u" && ( cd "$r29u" && git init -q -b trunk && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm \
+  && git checkout -qb feat && git branch -q --set-upstream-to=trunk && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+o29u="$(cd "$r29u" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o29u" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["secret_paths"] == [] and d["hist_base"], d' 2>/dev/null && ok "escalation-check --local: 比較元の候補が無ければ上流を比較元にする" || ng "escalation-check（29 周目 上流）: $o29u"
+# escalation-check --local: 比較元と共通の祖先が無い枝（orphan）でも失敗せず、HEAD の履歴のすべてを見る
+r29o="$T/r29o"; mkdir -p "$r29o" && ( cd "$r29o" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -q --orphan gh && git rm -rqf . && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm && echo p > p.txt ) >/dev/null 2>&1
+o29o="$(cd "$r29o" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o29o" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --local: 共通の祖先が無い枝でも失敗せず、HEAD の履歴のすべてを見る" || ng "escalation-check（29 周目 orphan）: $o29o"
+# gate: 段の行の位置（パス）の中の high-risk を明示の High にしない
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] src/high-risk/policy.py:12 naming is inconsistent\n")
+assert v == "must-address", ("path", v, lv)
+v, lv = gate.devin_verdict("[Low] src/high-risk/policy.py:12 x. Risk: High.\n")
+assert v == "block", ("path+explicit", v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 段の行のパスの中の high-risk は明示の High にしない" || ng "gate（29 周目）: $out"
 # gate devin-sandbox: LaunchServices・Apple Events でサンドボックスの外にプログラムを起動させない
 mkdir -p "$T/sbx28"; rm -f "$T/sbx28/p.sb"
 python3 -I "$GP" devin-sandbox --dst "$T/sbx28/p.sb" --exe /usr/bin/open --write-dir "$T/sbx28" 2>/dev/null
@@ -1431,5 +1460,19 @@ if command -v sandbox-exec >/dev/null 2>&1 && [ -x /usr/bin/open ]; then
   e="$(sandbox-exec -f "$T/sbx28/p.sb" /usr/bin/open "x-ai-review-test-nonexistent-scheme://t" 2>&1)"
   case "$e" in *-10814*|*kLSApplicationNotFoundErr*) ng "sandbox-exec: LaunchServices に届いた: $e" ;; *) ok "sandbox-exec: プロファイルの中から LaunchServices に届かない" ;; esac
 else echo "  SKIP sandbox-exec か open が無いので、LaunchServices の実測を飛ばす"; fi
+# gate devin-sandbox（29 周目）: launchd へのジョブの登録・ペーストボード・nsurlsessiond・キーチェーンにも頼ませない
+mkdir -p "$T/sbx29"; rm -f "$T/sbx29/p.sb"
+python3 -I "$GP" devin-sandbox --dst "$T/sbx29/p.sb" --exe /bin/launchctl --exe /usr/bin/pbpaste --write-dir "$T/sbx29" 2>/dev/null
+grep -qx '(deny job-creation)' "$T/sbx29/p.sb" && grep -q '^(deny mach-lookup .*com.apple.pasteboard.1.*com.apple.nsurlsessiond.*com.apple.securityd' "$T/sbx29/p.sb" && ok "devin-sandbox: job-creation と、ペーストボード・nsurlsessiond・キーチェーンへの接続を断る" || ng "devin-sandbox（29 周目）: $(cat "$T/sbx29/p.sb" 2>/dev/null)"
+if command -v sandbox-exec >/dev/null 2>&1 && [ -x /bin/launchctl ]; then
+  # 実測: プロファイルの中から launchd にジョブ（/usr/bin/true）を登録できない。登録できてしまったら消す
+  jl="ai-review-units-job.$$"
+  sandbox-exec -f "$T/sbx29/p.sb" /bin/launchctl submit -l "$jl" -- /usr/bin/true >/dev/null 2>&1; jrc=$?
+  if launchctl list 2>/dev/null | grep -q "$jl"; then launchctl remove "$jl" 2>/dev/null; ng "sandbox-exec: launchd にジョブを登録できた"
+  elif [ $jrc -ne 0 ]; then ok "sandbox-exec: プロファイルの中から launchd にジョブを登録できない"
+  else ng "sandbox-exec: launchctl submit が成功を返した"; fi
+  # 実測: ペーストボードに届かない（中身は表示しない）
+  sandbox-exec -f "$T/sbx29/p.sb" /usr/bin/pbpaste >/dev/null 2>&1 && ng "sandbox-exec: ペーストボードに届いた" || ok "sandbox-exec: プロファイルの中からペーストボードに届かない"
+else echo "  SKIP sandbox-exec か launchctl が無いので、29 周目の実測を飛ばす"; fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

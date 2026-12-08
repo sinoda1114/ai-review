@@ -1629,7 +1629,8 @@ grep -q '^FALLBACK devin-review -> codex-review (認証のファイルから伏�
 
 # 作業コピーと一緒に一覧（manifest）も書き換えられたら、一覧のハッシュの違いで見つけて切り替える
 AI_REVIEW_DRY_FAIL="devin-review:tampermf" run --out .review-reports/dvtm2
-grep -q '^FALLBACK devin-review -> codex-review (作業コピーの一覧（manifest）が Devin の実行の間に変わった' .review-reports/dvtm2/status.txt && ok "作業コピーと一緒に一覧も書き換えられたら切り替える" || ng "dvtm2: $(cat .review-reports/dvtm2/status.txt)"
+# 一覧は Devin が書けない場所にある（29 周目から）。Devin の一時フォルダの同じ名前を書き換えても、作業コピーの比較で見つける
+grep -q '^FALLBACK devin-review -> codex-review (作業コピーが Devin の実行の間に変わった' .review-reports/dvtm2/status.txt && ok "作業コピーと一緒に一時フォルダの一覧を書き換えても、作業コピーの比較で見つけて切り替える" || ng "dvtm2: $(cat .review-reports/dvtm2/status.txt)"
 # ---- 11 周目の指摘 ----
 # --local: コピーの再判定にも、元の作業ツリーのプロジェクトの秘密情報のルールを当てる（ルールのファイルが ignore されていても）
 mkdir -p .ai-review; printf 'secret (^|/)mykey\\.cfg$\n' > .ai-review/escalation-rules.local.txt
@@ -1793,6 +1794,16 @@ grep -q '^FALLBACK devin-review -> codex-review' .review-reports/dv27wl/status.t
 mkdir -p "$T/xd27/devin"; printf 'token = "test-token-r27-9999"\n' > "$T/xd27/devin/credentials.toml"; cp "$T/xd27/devin/credentials.toml" "$T/cred27.bak"
 XDG_DATA_HOME="$T/xd27" AI_REVIEW_DRY_FAIL="devin-review:outlink" AI_REVIEW_DRY_LINK="$T/xd27/devin/credentials.toml" run --out .review-reports/dv27o
 cmp -s "$T/xd27/devin/credentials.toml" "$T/cred27.bak" && [ ! -L .review-reports/dv27o/devin-review.md ] && grep -q '^ok devin-review' .review-reports/dv27o/status.txt && ok "Devin が一時フォルダの出力をリンクに置き換えても、後処理は本物の認証のファイルを書き換えず、出力を使える" || ng "dv27o: creds=$(cmp -s "$T/xd27/devin/credentials.toml" "$T/cred27.bak" && echo same || echo changed) $(grep -E 'devin|FALLBACK|DISCARD' .review-reports/dv27o/status.txt)"
+# ---- 29 周目の指摘 ----
+# --base に HEAD に近いコミットを渡しても、既定の比較元からの枝の履歴（足して消した秘密情報のファイル）で外部モデルを止める
+G checkout -q -b dv29b origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env29; G rm -q .env; G commit -qm rm29
+echo a29 > a29.txt; G add a29.txt; G commit -qm a29; echo b29 > b29.txt; G add b29.txt; G commit -qm b29
+AI_REVIEW_DRY_ESCALATION=real run --base HEAD~1 --out .review-reports/dv29b
+grep -q '^UNAVAILABLE devin-review' .review-reports/dv29b/status.txt && ! grep -q '^started devin\|^started codex' .review-reports/dv29b/status.txt && ok "--base に近いコミットを渡しても、既定の比較元からの枝の履歴の秘密情報で外部モデルを止める" || ng "dv29b: $(grep -E 'devin|codex|WARN' .review-reports/dv29b/status.txt)"
+G checkout -q dv27b
+# 作業コピーの一覧（manifest）は Devin が書けない場所に置く（Devin の一時フォルダの同じ名前を FIFO にされても、後処理が止まらない）
+perl -e 'alarm 240; exec @ARGV' env AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_FAIL="devin-review:mffifo" bash "$RR" --out .review-reports/dv29f >/dev/null 2>&1
+grep -q '^elapsed=' .review-reports/dv29f/status.txt && grep -q '^ok devin-review' .review-reports/dv29f/status.txt && ok "Devin の一時フォルダの manifest.json を FIFO にされても、後処理は止まらずに結果を使う" || ng "dv29f: $(grep -E 'devin|elapsed|FALLBACK' .review-reports/dv29f/status.txt)"
 G checkout -q "$back27"
 # ---- Codex は --ignore-user-config で動かす（利用者の config.toml の MCP サーバー・notify を読ませない）----
 # tomllib のある python（3.11 以上）。無い環境（Ubuntu 22.04 の 3.10 など）では、それを前提にするケースを飛ばす

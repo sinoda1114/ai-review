@@ -402,7 +402,8 @@ _DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|zero|nothing|never)\s+"
 def _devin_explicit_high(l):
     """行（段の行なら段の後ろ）に、打ち消されていない明示の重大度の High があるか。インラインコード（`risk: high` など、
     設定や表示の引用）は数えない"""
-    l = _devin_unquote(l)
+    # 位置（path:line）も外す（src/high-risk/policy.py:12 のディレクトリ名を重大度にしない。29 周目の指摘）
+    l = _DEVIN_LOC_BARE.sub(" ", _DEVIN_LOC.sub(" ", _devin_unquote(l)))
     for m in _DEVIN_EXPLICIT_HIGH.finditer(l):
         if m.group(0)[:1].lower() in "hc" and _DEVIN_NEGATION.search(l[:m.start()]):
             continue
@@ -992,6 +993,13 @@ def cmd_devin_sandbox(a):
         f.write('(deny lsopen)\n(deny appleevent-send)\n'
                 '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name-prefix "com.apple.lsd.")'
                 ' (global-name "com.apple.coreservices.appleevents"))\n')
+        # ペーストボードと、代わりに通信するデーモン（nsurlsessiond）にも頼ませない（29 周目の指摘。プロキシを通らない送信と、
+        # 端末に貼られる文字列のすり替えの経路）
+        # launchd へのジョブの登録（launch_msg・launchctl submit）も断る（launchd が起動するジョブはサンドボックスの外で動く）。
+        # キーチェーン（securityd）にも頼ませない
+        f.write('(deny job-creation)\n'
+                '(deny mach-lookup (global-name "com.apple.pasteboard.1") (global-name-prefix "com.apple.nsurlsessiond")'
+                ' (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd"))\n')
         if a.write_dir:
             # 書き込みは指定のフォルダ（Devin の一時フォルダ。HOME・TMPDIR・設定・export がある）と /dev の一部だけにする。
             # 通信は 443 の TCP と DNS（mDNSResponder）だけにする（Devin は Cognition の API に HTTPS で話す）。

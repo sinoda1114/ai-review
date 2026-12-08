@@ -51,7 +51,8 @@ export GIT_LITERAL_PATHSPECS=1
 # 名前の一覧は NUL 区切りで取り、改行区切りにして出す（core.quotePath=false でも、" ・\・制御文字を含む名前は引用符付きで
 # 出て、秘密情報のルールに当たらない）。git が失敗するか、改行を含む名前があれば（1 行に表せない）失敗を返す
 _ztmp="$(mktemp "${TMPDIR:-/tmp}/escalation-names.XXXXXX" 2>/dev/null)" || { echo '{"error":"一時ファイルを作れない"}'; exit 2; }
-trap 'rm -f "$_ztmp"' EXIT
+_mtmp="$(mktemp "${TMPDIR:-/tmp}/escalation-merges.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
+trap 'rm -f "$_ztmp" "$_mtmp"' EXIT
 names_z() {  # <サブコマンド> <引数…>
   local sub="$1"; shift
   git "$sub" -z "$@" > "$_ztmp" 2>/dev/null || return 1
@@ -79,6 +80,7 @@ hist_names() {
   if [ -n "$hb" ]; then range="$hb..$hh"; else range="$hh"; fi
   out="$(names_z log --no-merges --no-show-signature --no-renames --name-only --format= "$range")" || return 1
   mlist="$(git rev-list --merges --parents "$range" 2>/dev/null)" || return 1
+  : > "$_mtmp" || return 1
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     m="${line%% *}"; ps="${line#* }"
@@ -88,14 +90,16 @@ hist_names() {
       [ -n "$hb" ] && git merge-base --is-ancestor "$p" "$hb" 2>/dev/null && sel="$sel $p"
     done
     [ -n "$sel" ] || sel="$all"
-    for p in $sel; do
-      n="$(names_z diff --no-renames --name-only "$p" "$m")" || return 1
-      out="$out
-$n"
-    done
+    for p in $sel; do printf '%s %s\n' "$m" "$p"; done >> "$_mtmp" || return 1
   done <<MERGES
 $mlist
 MERGES
+  # マージの差分は 1 つの git diff-tree --stdin でまとめて取る（マージごとにプロセスを起動しない。29 周目の指摘）
+  if [ -s "$_mtmp" ]; then
+    n="$(names_z diff-tree -r --no-renames --name-only --no-commit-id --stdin < "$_mtmp")" || return 1
+    out="$out
+$n"
+  fi
   printf '%s\n' "$out"
 }
 
@@ -122,7 +126,8 @@ if [ "$mode" = "branch" ]; then
   fi
   merge_base="$(git merge-base "$base" "$head" 2>/dev/null || true)"
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
-  files="$(names_z diff --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
+  # 改名は元の名前も数える（--no-renames。改名の検出で改名先しか出ないと、改名した秘密情報のファイルを見落とす。29 周目の指摘）
+  files="$(names_z diff --no-renames --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
   # 秘密情報のルールは、枝の途中のコミットで足して消したファイルの名前にも当てる（Devin のコピーと隔離 worktree は
   # 履歴ごと渡すので、最終の差分に無くても git log -p で読める。2026-12-09 の 26 周目の指摘）
   # マージのコミットも数える（既定の git log はマージの差分を出さず、マージで足して別のマージで消したファイルを見落とす。
@@ -149,8 +154,9 @@ else
   # ステージした後に作業ツリーだけ HEAD に戻したファイルは、作業ツリーと HEAD の差には出ない
   # 名前は NUL 区切りで取る（names_z。引用符付きの名前は秘密情報のルールに当たらない）
   # git が 1 つでも失敗したら（index を読めないなど）判定失敗にする。空や欠けた一覧から「秘密情報なし」を返さない
-  t_wt="$(names_z diff --name-only "$cmp")" || git_fail "git diff --name-only HEAD"
-  t_ix="$(names_z diff --cached --name-only "$cmp")" || git_fail "git diff --cached --name-only HEAD"
+  # 改名は元の名前も数える（--no-renames。追跡済みの秘密情報のファイルを未コミットで改名した形。29 周目の指摘）
+  t_wt="$(names_z diff --no-renames --name-only "$cmp")" || git_fail "git diff --name-only HEAD"
+  t_ix="$(names_z diff --cached --no-renames --name-only "$cmp")" || git_fail "git diff --cached --name-only HEAD"
   tracked="$(printf '%s\n%s\n' "$t_wt" "$t_ix" | awk 'NF && !seen[$0]++')"
   untracked="$(names_z ls-files --others --exclude-standard)" || git_fail "git ls-files --others"
   if [ -n "$extra_files" ]; then
@@ -166,8 +172,18 @@ else
   hist=""
   if [ "$cmp" = HEAD ]; then
     [ -n "$hist_base" ] || hist_base="$(resolve_base)"
+    # 比較元の候補が無ければ、今の枝の上流（@{upstream}）を比較元にする（29 周目の指摘）
+    [ -n "$hist_base" ] || hist_base="$(git rev-parse -q --verify '@{upstream}^{commit}' 2>/dev/null)"
+    hist_mb=""
     if [ -n "$hist_base" ]; then
-      hist_mb="$(git merge-base "$hist_base" HEAD 2>/dev/null)" && [ -n "$hist_mb" ] || git_fail "git merge-base"
+      # 共通の祖先が無い（終了コード 1。orphan の枝など）なら、HEAD の履歴のすべてを未 push として見る。
+      # それ以外の失敗は判定の失敗にする（29 周目の指摘）
+      hist_mb="$(git merge-base "$hist_base" HEAD 2>/dev/null)"; mbrc=$?
+      [ $mbrc -eq 0 ] && [ -z "$hist_mb" ] && git_fail "git merge-base"
+      [ $mbrc -eq 0 ] || [ $mbrc -eq 1 ] || git_fail "git merge-base"
+      [ $mbrc -eq 0 ] || hist_mb=""
+    fi
+    if [ -n "$hist_mb" ]; then
       hist="$(hist_names "$hist_mb" HEAD)" || git_fail "git log --name-only"
     else
       hist="$(hist_names "" HEAD)" || git_fail "git log --name-only"
