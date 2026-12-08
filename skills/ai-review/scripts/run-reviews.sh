@@ -70,6 +70,12 @@ DEVIN_DEEP_TIMEOUT=1800
 DEVIN_CFG_DIRS=".devin .cognition .agents .windsurf"
 # 同じく、作業コピーの中にあれば Devin を起動しないファイル（MCP のサーバーの定義。.vscode/mcp.json なども名前で拾う）
 DEVIN_CFG_FILES=".mcp.json mcp.json"
+# リポジトリのプラグイン。devin 3000.16.16 の本体は、作業フォルダの .claude .cognition .agents .windsurf .devin .cursor .codex
+# .github .codeium .kiro などから .devin-plugin/plugin.json・.claude-plugin/plugin.json・plugin.json を探して読み込み、
+# フック・ルール・MCP サーバーを取り込みうる（本体の文字列 agent-ext/repo-plugins・DiscoverRepoPluginsRequest で確かめた）。
+# read_config_from で止まる根拠が無いので、作業コピーの中（大文字小文字を問わない）と、その上の階層の確認でこれらの名前が
+# 1 つでもあれば起動しない
+DEVIN_PLUGIN_NAMES=".devin-plugin .claude-plugin plugin.json"
 # 自前観点に許す道具（読み取り + 読み取り系の git サブコマンドのみ）と、明示的に禁じる道具。
 # Bash(git:*) にしない: `git -c core.fsmonitor=<cmd> status` などで任意のコマンドを実行でき、
 # git config で共有の .git/config（ai-review.skip、core.hooksPath）も書き換えられる（2026-09-23 に実測）。
@@ -1090,6 +1096,9 @@ devin_cfg_near() {
     for n in $DEVIN_CFG_DIRS; do
       if [ -e "$d/$n" ] || [ -L "$d/$n" ]; then echo "${where}に ${n}/ がある"; return 0; fi
     done
+    for n in $DEVIN_PLUGIN_NAMES; do
+      if [ -e "$d/$n" ] || [ -L "$d/$n" ]; then echo "${where}にリポジトリのプラグイン（${n}）がある"; return 0; fi
+    done
     [ "$d" = "/" ] && break
     [ "$d" = "$top" ] && where="Devin の作業コピーかその親"
     d="$(dirname "$d")"
@@ -1100,7 +1109,7 @@ devin_cfg_near() {
 devin_cfg_below() {
   local n args=()
   # 大文字小文字は問わない（macOS の標準のファイルシステムは区別しないので、.Devin/ や MCP.json も Devin に読まれうる）
-  for n in $DEVIN_CFG_DIRS $DEVIN_CFG_FILES; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-iname "$n"); done
+  for n in $DEVIN_CFG_DIRS $DEVIN_CFG_FILES $DEVIN_PLUGIN_NAMES; do [ ${#args[@]} -eq 0 ] || args+=(-o); args+=(-iname "$n"); done
   # 名前は NUL 区切りで読む（改行を含む名前でも、見つけたものを空にしない）。走査に失敗したら見つけたものとして扱う
   local o rc
   o="$( cd "$1" && find . -path ./.git -prune -o \( "${args[@]}" \) -print0 2>/dev/null | tr '\0\n' '\n?' | sed -n '1s|^\./||p' )"; rc=$?
@@ -1165,6 +1174,9 @@ devin_cfg_above() {
   while :; do
     for n in $DEVIN_CFG_DIRS; do
       if [ -e "$p/$n" ] || [ -L "$p/$n" ]; then echo "Devin の一時フォルダの上（${p}）に ${n}/ がある"; return 0; fi
+    done
+    for n in $DEVIN_PLUGIN_NAMES; do
+      if [ -e "$p/$n" ] || [ -L "$p/$n" ]; then echo "Devin の一時フォルダの上（${p}）にリポジトリのプラグイン（${n}）がある"; return 0; fi
     done
     [ "$p" = "/" ] && break
     p="$(dirname "$p")"

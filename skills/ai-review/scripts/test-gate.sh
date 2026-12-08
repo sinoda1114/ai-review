@@ -20,7 +20,7 @@ safe_tmp_base() {
     # 祖先に Devin の設定のディレクトリがある場所では、Devin を使わずに切り替わるので候補にしない
     d="$(cd "$b" 2>/dev/null && pwd -P)" || continue; bad=""
     while :; do
-      for n in .devin .cognition .agents .windsurf; do [ -e "$d/$n" ] && bad=1; done
+      for n in .devin .cognition .agents .windsurf .devin-plugin .claude-plugin plugin.json; do [ -e "$d/$n" ] && bad=1; done
       [ "$d" = / ] && break; d="$(dirname "$d")"
     done
     [ -z "$bad" ] || continue
@@ -1257,6 +1257,17 @@ for c in .devin .cognition .agents .windsurf; do
   grep -qF "FALLBACK devin-review -> codex-review (レビュー対象に $c/ がある)" ".review-reports/dvc$c/status.txt" && ! grep -q '^started devin' ".review-reports/dvc$c/status.txt" && ok "レビュー対象の木に $c/ があれば Codex に切り替える" || ng "$c: $(cat ".review-reports/dvc$c/status.txt")"
   G rm -rq "$c"; G commit -qm "uncfg $c"
 done
+# リポジトリのプラグイン（Devin の本体が探して読み込む。フックや MCP サーバーが入りうる）があれば切り替える
+for c in .devin-plugin .claude-plugin; do
+  mkdir -p "$c"; echo '{}' > "$c/plugin.json"; G add -A; G commit -qm "plg $c"
+  run --out ".review-reports/dvp$c"
+  grep -q "^FALLBACK devin-review -> codex-review (.*$c" ".review-reports/dvp$c/status.txt" && ! grep -q '^started devin' ".review-reports/dvp$c/status.txt" && ok "レビュー対象に $c/ があれば Devin を起動せず Codex に切り替える" || ng "dvp$c: $(cat ".review-reports/dvp$c/status.txt")"
+  G rm -rq "$c"; G commit -qm "unplg $c"
+done
+mkdir -p tools/x; echo '{}' > tools/x/Plugin.JSON; G add -A; G commit -qm plgjson
+run --out .review-reports/dvp-json
+grep -q '^FALLBACK devin-review -> codex-review (.*Plugin.JSON' .review-reports/dvp-json/status.txt && ! grep -q '^started devin' .review-reports/dvp-json/status.txt && ok "作業コピーのどこかに plugin.json（大文字小文字を問わない）があれば切り替える" || ng "dvp-json: $(cat .review-reports/dvp-json/status.txt)"
+G rm -rq tools; G commit -qm unplgjson
 mkdir -p src/m/.devin src/m/x; echo x > src/m/.devin/config.json; echo 1 > src/m/x/f; G add -A; G commit -qm middevin
 ( cd src/m/x && AI_REVIEW_DRY_RUN=1 bash "$RR" --out ../../../.review-reports/dvc-mid >/dev/null 2>&1 )
 grep -q '^FALLBACK devin-review -> codex-review (レビュー対象に .devin/ がある)' .review-reports/dvc-mid/status.txt && ok "起動位置から木の直下までの途中の .devin/ も検出する" || ng "dvc-mid: $(cat .review-reports/dvc-mid/status.txt)"

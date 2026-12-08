@@ -21,7 +21,7 @@ safe_tmp_base() {
     # 祖先に Devin の設定のディレクトリがある場所では、Devin を使わずに切り替わるので候補にしない
     d="$(cd "$b" 2>/dev/null && pwd -P)" || continue; bad=""
     while :; do
-      for n in .devin .cognition .agents .windsurf; do [ -e "$d/$n" ] && bad=1; done
+      for n in .devin .cognition .agents .windsurf .devin-plugin .claude-plugin plugin.json; do [ -e "$d/$n" ] && bad=1; done
       [ "$d" = / ] && break; d="$(dirname "$d")"
     done
     [ -z "$bad" ] || continue
