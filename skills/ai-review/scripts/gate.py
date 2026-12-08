@@ -330,8 +330,8 @@ def _devin_unquote(t):
 def _devin_loose_tag(tail):
     """段の行の後ろの部分から、先頭の位置（path:line）と引用を外して、括弧・太字の段の語を探す"""
     r = _devin_head_loc(tail)
-    if r:
-        tail = tail[r[2]:]
+    if r and not _DEVIN_LOOSE_TAG.search(_devin_unquote(tail[:r[2]])):
+        tail = tail[r[2]:]   # 外した位置の部分に段の印があれば、外さずに全体を見る（理由の文を位置として飲み込んだとき）
     tail = _devin_unquote(tail)
     found = high = False
     for mm in _DEVIN_LOOSE_TAG.finditer(tail):
@@ -453,7 +453,11 @@ def _devin_loc_at(t, i):
     m = _DEVIN_LOC_AT_SP.match(t, i)
     if m and re.search(r"\s", m.group(1).strip()):
         p = m.group(1).strip()
-        if "/" in p or os.path.isfile(os.path.join(_repo_root(), p)):
+        # 段の印（[High]・(P1) など）を含む候補は、理由の文まで飲み込んでいるので採らない。最初の / より前に空白がある候補
+        # （SQL injection in src/app.py）も、実在しなければ採らない
+        if not _DEVIN_LOOSE_TAG.search(p) and (
+                ("/" in p and not re.search(r"\s", p.split("/", 1)[0]))
+                or os.path.isfile(os.path.join(_repo_root(), p))):
             return p, int(m.group(2)), m.end()
     m = _DEVIN_LOC_AT.match(t, i)
     return (m.group(1), int(m.group(2)), m.end()) if m else None
@@ -523,13 +527,17 @@ def devin_levels(text):
     none = loose = loose_high = unlabeled = False
     # フェンスの外に指摘（段の行）があるときは、フェンスの中の path:line を伴う段の行も、読めない形の指摘として数える
     # （指摘の一覧の一部をフェンスで囲んだ形。外が「No problems found.」だけなら、中は例のコードとして数えない）
-    outer = _devin_lines(text)
-    if any(devin_line_info(l)[0] for l in outer) and len(outer) < len(text.splitlines()):
-        for l in _devin_fenced(text):
+    # 内外が混ざっているかは、実際にフェンスの外にある行だけで見る（回答全体がフェンスなら、中の行は下で 1 回だけ数える）
+    outside = _strip_fences(text.splitlines())
+    fenced = _devin_fenced(text)
+    if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] for l in outside):
+        for l in fenced:
             sev, _, tail = devin_line_info(l)
             if sev and devin_loc(l, tail)[1] is not None:
                 loose = True
                 loose_high = loose_high or sev == "High"
+                f, h = _devin_loose_tag(tail)   # 段の行の後半の別の段も、外と同じく数える
+                loose_high = loose_high or h
             elif not sev and (_DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)):
                 # 決めた形ではない段（[Critical]・[P1] など）を伴う path:line の行も、外と同じ重さで数える
                 f, h = _devin_loose(l)

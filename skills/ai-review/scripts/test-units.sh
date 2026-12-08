@@ -883,5 +883,28 @@ print("ok" if not bad else bad)
 PY2
 )"
 [ "$out" = "ok" ] && ok "gate: ルート直下の空白を含む実在のファイル名を切り詰めない" || ng "gate（16 回目・空白を含むルートのパス）: $out"
+echo "35. Devin（17 回目の指摘）"
+# gate: 段の付いた行の後半の別の段（[High]・(High) など）を、パスの読み取りで飲み込まずに数える。フェンスの中の段の行も同じ
+out="$(python3 -I - "$here" <<'PY2' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("[Medium] Race in cache; [High] SQL injection in src/db/query.py:42", "block"),
+             ("[Low] typo; (High) command injection in src/x.py:3", "block"),
+             ("[Low] a.py:1 x\n```\n[Medium] b.py:2 y; [Critical] c/d.py:3 z\n```", "block"),
+             ("```\n[Medium] a.py:1 入力を検証していない\n```", "must-address")]:
+    v, lv = gate.devin_verdict(t)
+    if v != w or (w == "must-address" and lv["loose"]):
+        bad.append((t, v, w, lv["loose"]))
+for t, f in [("[High] SQL injection in src/app.py:11", "src/app.py"),
+             ("[High] src/auth/role checks.py:42 — x", "src/auth/role checks.py")]:
+    r = gate.devin_findings(t)
+    if not r or r[0][2] != f:
+        bad.append((t, r))
+print("ok" if not bad else bad)
+PY2
+)"
+[ "$out" = "ok" ] && ok "gate: 段の行の後半の別の段を数え、理由の文をパスにせず、全体がフェンスの回答を二重に数えない" || ng "gate（17 回目）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
