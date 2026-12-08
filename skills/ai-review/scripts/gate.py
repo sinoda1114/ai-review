@@ -497,6 +497,10 @@ def devin_levels(text):
             if sev and devin_loc(l, tail)[1] is not None:
                 loose = True
                 loose_high = loose_high or sev == "High"
+            elif not sev and (_DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)):
+                # 決めた形ではない段（[Critical]・[P1] など）を伴う path:line の行も、外と同じ重さで数える
+                f, h = _devin_loose(l)
+                loose, loose_high = loose or f, loose_high or h
     for l in _devin_lines(text):
         sev, summary, tail = devin_line_info(l)
         if summary:
@@ -868,8 +872,8 @@ def cmd_devin_models(a):
 def cmd_devin_count(a):
     """捨てる出力の段の数だけを出す（本文は出さない）"""
     lv = devin_levels(read(a.file))
-    print("high=%d medium=%d low=%d loose=%d loose_high=%d"
-          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"]))
+    print("high=%d medium=%d low=%d loose=%d loose_high=%d unlabeled=%d"
+          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"], lv["unlabeled"]))
 
 
 def summarize(run):
@@ -983,12 +987,22 @@ def summarize(run):
     # 本文は無いので位置は分からないが、High を見つけたことは落とさない
     for st in ("status.txt", "status-security.txt"):
         for l in read(os.path.join(run, st)).splitlines():
-            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)", l)
+            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)(?: unlabeled=(\d+))?", l)
             if not m or m.group(1) not in DEVIN_REVIEWERS:
                 continue
             name = m.group(1)
             h, md, lo, ls, lh = (int(m.group(k)) for k in range(2, 7))
+            unl = int(m.group(7) or 0)
             if not (h or md or lo or ls):
+                if unl:
+                    # 段の無い path:line の行だけ（段を付け忘れた指摘かもしれない）。本文は無いので、回し直すか切り替え先と突き合わせる
+                    raise_to("must-address")
+                    reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
+                    auto_items.append({
+                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                        "summary": "本文を残さずに捨てた %s の実行（%s）は、段の無い path:line の行を出していた。"
+                                   "回し直すか、切り替え先の結果と突き合わせてコードで確かめる" % (name, reason),
+                    })
                 continue
             tier = "BLOCK" if (h or lh) else "MUST-ADDRESS"
             raise_to("block" if tier == "BLOCK" else "must-address")

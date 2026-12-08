@@ -633,7 +633,7 @@ python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.to
 python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.toml --secrets-from "$T/no-such.toml" >/dev/null 2>&1; [ $? -eq 1 ] && ok "認証のファイルを読めなければ export を確かめられない（1）" || ng "export: 読めない認証で通した"
 # 捨てた出力の段だけを数える（本文は出さない）
 printf '[High] a.py:1 x\n[Medium] b.py:2 y\n' > "$T/disc.md"
-[ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
+[ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0 unlabeled=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
 echo "27. Devin（9 回目の指摘）"
 out="$(python3 -I - "$here" <<'PY' 2>&1
 import sys
@@ -807,5 +807,27 @@ echo "33. Devin（15 回目の指摘）"
 r35="$T/r35"; mkdir -p "$r35" && ( cd "$r35" && git init -q -b main && echo 'eval(x)' > a.js && G add a.js && printf 'K=1\n' > .env ) >/dev/null 2>&1
 o35="$(cd "$r35" && bash "$ESC" --local 2>/dev/null)"; rc35=$?
 [ $rc35 -eq 0 ] && printf '%s' "$o35" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert ".env" in d["secret_paths"] and d["files"]==2 and any("eval" in r for r in d["reasons"]), d' 2>/dev/null && ok "--local の判定は、コミットの無いリポジトリでは空の木と比べる" || ng "コミットの無いリポジトリ: rc=$rc35 $o35"
+# gate: 本文を捨てた出力（DISCARDED）でも、段の無い path:line の行（unlabeled）を数え、確かめる項目を残す
+printf -- '- src/a.py:3 入力を検証していない\n' > "$T/unl15.md"
+python3 -I "$GP" devin-count --file "$T/unl15.md" | grep -q 'unlabeled=1' && ok "devin-count は段の無い path:line の行（unlabeled）も数える" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/unl15.md")"
+d="$T/dv-disc-unl"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
+printf 'started devin-review pid=1\nDISCARDED devin-review high=0 medium=0 low=0 loose=0 loose_high=0 unlabeled=1\nFALLBACK devin-review -> codex-review (会話の記録（export）が無いか読めず)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"]=="discarded:devin-review" for i in d["auto_items"]), d' 2>/dev/null && ok "本文を捨てた出力の段の無い path:line の行も、確かめる項目にする" || ng "dv-disc-unl: $(python3 "$GP" summary --run "$d" | head -c 400)"
+# gate: フェンスの中の、位置付きの [Critical]・[P1] も BLOCK にする（フェンスの外に段の行があるとき）
+out="$(python3 -I - "$here" <<'PY2' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("[Low] a.py:1 typo\n```\n[Critical] b.py:2 SQL injection\n```", "block"),
+             ("[Low] a.py:1 typo\n```\n[P1] b.py:2 認証の抜け\n```", "block"),
+             ("No problems found.\n```\n[Critical] a.js:1 例\n```", "pass")]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY2
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の位置付きの Critical・P1 も BLOCK にする" || ng "gate（15 回目・フェンスの中の High 相当）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
