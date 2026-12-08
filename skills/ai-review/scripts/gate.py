@@ -629,6 +629,13 @@ def devin_levels(text):
         sev, summary, tail = devin_line_info(l)
         if _DEVIN_ANY_HEADING.match(l):
             head = _devin_heading_sev(l)
+        hc = _DEVIN_HIGH_COUNT.match(l)
+        if hc:
+            # Critical・Blocker・P0・P1 の集計の行（| P1 | 2 |・Critical: 1 finding）。フェンスの中と同じく、件数が 1 以上なら
+            # High、0 なら集計の行として数えない（31 周目の指摘）
+            if int(hc.group(2)) > 0:
+                loose = loose_high = True
+            continue
         if summary:
             # 集計の行。件数が 1 以上なら、その段の指摘がどこかにある（読めない形で書かれている）
             m = re.search(r"\d+", tail)
@@ -661,7 +668,10 @@ def devin_levels(text):
     # ように段の行の形の外で書いた High を、軽い側に落とさない）。ここで数えるので、通常の結果・捨てた出力・DISCARDED の
     # 数え方のどれでも同じになる。行は他と同じく上限の長さで切る（長い行で正規表現が遅くならないように）
     if not (c["High"] or c["Medium"] or c["Low"] or loose or (none and not unlabeled)):
-        if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in outside):
+        # 集計の行（High: 0 issues・| P1 | 0 |）の段の語は数えない（31 周目の指摘）
+        def _counted(l):
+            return devin_line_info(l)[1] or _DEVIN_HIGH_COUNT.match(l)
+        if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in outside if not _counted(l[:_DEVIN_MAX_LINE])):
             loose = loose_high = True
     # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
     # フェンスの中の行も同じに扱う（26 周目の指摘。フェンスの外の [Low] とフェンスの中の Risk: High. の混在）
@@ -825,27 +835,39 @@ def _sh_quote(x):
     return "'" + x.replace("'", "'\\''") + "'"
 
 
-# 門番の git の、作業コピーの外のパスの検査（python -I -c で動かす。argv: <作業コピー> <サブコマンド> <引数…>）
-_GITWRAP_PATHCHECK = r"""import os, sys
-top = os.path.realpath(sys.argv[1])
-for a in sys.argv[3:]:
-    cands = [a]
-    if a.startswith("--") and "=" in a:
-        cands.append(a.split("=", 1)[1])
-    elif a.startswith("-") and not a.startswith("--") and len(a) > 2:
-        # 重ねた短いオプション（-pO<path>・-wS<path>）では、どの位置から値が始まるかは git しか知らないので、後ろの部分をすべて見る
-        cands += [a[i:] for i in range(2, len(a))]
-    for c in cands:
-        if not c:
-            continue
-        # 今いる場所からと、作業ツリーの直下からの両方で解決する（blame -S などは直下から読むことがある）
-        for q in (c, os.path.join(top, c)):
-            if os.path.lexists(q):
-                r = os.path.realpath(q)
-                if r != top and not r.startswith(top.rstrip(os.sep) + os.sep):
-                    sys.stderr.write("ai-review: path %s is outside the review copy\n" % c)
-                    sys.exit(2)
-"""
+# 門番の git の、作業コピーの外のパスの検査。シェルの組み込みだけで書く（Devin のプロファイルで python の起動を許さない。
+# 許すと、シェルの許可を抜けたときに python から拒否の一覧に無い mach サービスやプロセスグループの外へ出られる。31 周目の指摘）。
+# 引数・=の後ろ・重ねた短いオプションの後ろの部分のうち、今いる場所からか作業ツリーの直下から見て実在する項目を、
+# cd -P と pwd -P で実パスにして、作業コピーの外なら止める。リンクは辿らずに拒む（外のプログラム無しでは先を確かめられない）
+# %(top)s は作業コピー（シェルの引用済み）
+_GITWRAP_PATHCHECK = r"""_ai_top=$(cd -P -- %(top)s 2>/dev/null && pwd -P) || { echo "ai-review: cannot resolve the review copy" >&2; exit 2; }
+_ai_bad() { echo "ai-review: path $1 is outside the review copy" >&2; exit 2; }
+_ai_one() {
+  [ -n "$1" ] || return 0
+  for _ai_q in "$1" "$_ai_top/$1"; do
+    [ -L "$_ai_q" ] && _ai_bad "$1"
+    [ -e "$_ai_q" ] || continue
+    if [ -d "$_ai_q" ]; then
+      _ai_r=$(cd -P -- "$_ai_q" 2>/dev/null && pwd -P) || _ai_bad "$1"
+    else
+      case "$_ai_q" in */*) _ai_d=${_ai_q%%/*}; [ -n "$_ai_d" ] || _ai_d=/ ;; *) _ai_d=. ;; esac
+      _ai_r=$(cd -P -- "$_ai_d" 2>/dev/null && pwd -P) || _ai_bad "$1"
+      _ai_r="${_ai_r%%/}/${_ai_q##*/}"
+    fi
+    case "$_ai_r" in "$_ai_top"|"$_ai_top"/*) ;; *) _ai_bad "$1" ;; esac
+  done
+  return 0
+}
+_ai_first=1
+for _ai_a in "$@"; do
+  if [ $_ai_first = 1 ]; then _ai_first=0; continue; fi
+  _ai_one "$_ai_a"
+  case "$_ai_a" in
+    --*=*) _ai_one "${_ai_a#*=}" ;;
+    --*) ;;
+    -??*) _ai_s=${_ai_a#??}; while [ -n "$_ai_s" ]; do _ai_one "$_ai_s"; _ai_s=${_ai_s#?}; done ;;
+  esac
+done"""
 
 
 def devin_tmp_unsafe(path):
@@ -1139,8 +1161,7 @@ def cmd_devin_gitwrap(a):
         gitenv += "GIT_WORK_TREE=%s " % _sh_quote(a.work_tree)
     pathcheck = ""
     if a.work_tree:
-        pathcheck = "%s -I -c %s %s \"$@\" || exit 2" % (_sh_quote(sys.executable), _sh_quote(_GITWRAP_PATHCHECK),
-                                                       _sh_quote(a.work_tree))
+        pathcheck = _GITWRAP_PATHCHECK % {"top": _sh_quote(a.work_tree)}
     body = _GITWRAP % {"subs": "|".join(DEVIN_GIT_SUBCOMMANDS),
                        "bad": "|".join(pats),
                        "pathcheck": pathcheck,

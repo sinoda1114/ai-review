@@ -12,6 +12,8 @@
 #                    （元の作業ツリーの HEAD が途中で変わっても、判定とレビューの対象をそろえる）
 #     --extra-files <file>  --local で、未追跡の一覧に足す名前（NUL 区切り。ignore の設定に関係なく数える）。
 #                    Devin のコピーの再検査で、実際に写した名前を渡す（コピーの中の除外規則で漏れないように）
+#     --base-auto    --base の値は呼び出し側が自動で選んだ比較元（の SHA）。手元の枝なら、push 前の履歴を上流から（無ければ
+#                    すべてを）見る（run-reviews.sh が渡す。31 周目の指摘）
 #     --no-size      規模（max_files / max_added）では昇格させない。同じブランチの 2 周目以降に使う
 #                    （規模による深掘りは 1 周目で済んでいる。DESIGN-v3.md §10）
 #
@@ -30,6 +32,7 @@ mode="branch"
 no_size=false
 head=HEAD
 extra_files=""
+base_auto_flag=false
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -40,6 +43,7 @@ while [ $# -gt 0 ]; do
     --no-size) no_size=true; shift ;;
     --head) head="$2"; shift 2 ;;
     --extra-files) extra_files="$2"; shift 2 ;;
+    --base-auto) base_auto_flag=true; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -70,10 +74,12 @@ if [ -n "$exclude_file" ] && ! grep -qs '^\.review-reports/\?$' "$exclude_file" 
   mkdir -p "$(dirname "$exclude_file")"; echo '.review-reports/' >> "$exclude_file"
 fi
 
-# 改名・複写の組を $_pairs に足す。<サブコマンド> <引数…>（-z -M -C --name-status は足す）。名前に改行があれば失敗を返す
+# 改名・複写の組を $_pairs に足す。<サブコマンド> <引数…>（-z -M -C --find-copies-harder --name-status は足す）。
+# 変更していないファイルからの複写も見る（--find-copies-harder。-C だけでは同じコミットで変えたファイルしか複写元にしない。
+# 31 周目の指摘）。名前に改行があれば失敗を返す
 pairs_z() {
   local sub="$1" st a b; shift
-  git "$sub" -z -M -C --name-status "$@" > "$_ztmp" 2>/dev/null || return 1
+  git "$sub" -z -M -C --find-copies-harder --name-status "$@" > "$_ztmp" 2>/dev/null || return 1
   [ "$(LC_ALL=C tr -cd '\n' < "$_ztmp" | wc -c | tr -d ' ')" = 0 ] || return 1
   while IFS= read -r -d '' st; do
     case "$st" in
@@ -173,7 +179,7 @@ resolve_base() {
 }
 
 if [ "$mode" = "branch" ]; then
-  base_auto=false
+  base_auto="$base_auto_flag"
   [ -n "$base" ] || { base="$(resolve_base)"; base_auto=true; }
   if [ -z "$base" ]; then
     echo '{"error":"base ref not found. run: git remote set-head origin -a"}'; exit 2
@@ -232,6 +238,25 @@ else
     untracked="$(printf '%s\n%s\n' "$untracked" "$(LC_ALL=C tr '\0' '\n' < "$extra_files")" | awk 'NF && !seen[$0]++')"
   fi
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
+  # 未追跡のファイルで、中身が追跡済みのファイル（HEAD か index）と同じもの（git を通さない mv・cp）を複写の組にする
+  # （複写元が秘密情報なら、下で複写先も秘密情報にする。変更していない秘密情報のファイルの複写も見る。30・31 周目の指摘）
+  ulist="$(printf '%s\n' "$untracked" | while IFS= read -r f; do [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$f"; done)"
+  if [ -n "$ulist" ]; then
+    uhash="$(printf '%s\n' "$ulist" | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
+    [ "$(printf '%s\n' "$uhash" | wc -l)" = "$(printf '%s\n' "$ulist" | wc -l)" ] || git_fail "git hash-object"
+    # 追跡済みの blob と名前（ls-tree は「モード 種類 SHA<TAB>名前」、ls-files -s は「モード SHA 段<TAB>名前」）
+    tblobs="$(
+      if [ "$cmp" = HEAD ]; then names_z ls-tree -r HEAD | awk -F'\t' '{ split($1, x, " "); print x[3] "\t" substr($0, length($1) + 2) }' || exit 1; fi
+      names_z ls-files -s | awk -F'\t' '{ split($1, x, " "); print x[2] "\t" substr($0, length($1) + 2) }' || exit 1
+    )" || git_fail "git ls-tree / ls-files -s"
+    # 空のファイル（どの空のファイルとも同じ中身）は組にしない
+    empty_blob="$(git hash-object -t blob /dev/null 2>/dev/null)"
+    paste -d '\n' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | TBLOBS="$tblobs" EMPTY="$empty_blob" awk '
+      BEGIN { m = split(ENVIRON["TBLOBS"], x, "\n")
+              for (i = 1; i <= m; i++) { t = index(x[i], "\t"); if (t) { h = substr(x[i], 1, t - 1); p = substr(x[i], t + 1); if (!((h, p) in seen)) { seen[h, p] = 1; n[h]++; src[h, n[h]] = p } } } }
+      NR % 2 == 1 { h = $0; next }
+      h != ENVIRON["EMPTY"] && (h in n) { for (k = 1; k <= n[h]; k++) printf "%s\n%s\n", src[h, k], $0 }' >> "$_pairs" || git_fail "複写の組"
+  fi
   # Devin のコピー（と、切り替え先の Codex が読む元のリポジトリ）は HEAD の履歴ごと渡すので、まだ push していないコミット
   # （比較元の merge-base から HEAD まで）で足して消したファイルの名前にも、秘密情報のルールを当てる。比較元が見つからなければ
   # HEAD の履歴のすべてを見る（2026-12-09 の 27 周目の指摘）
@@ -353,6 +378,9 @@ $pat"
 # 2 パス目: 秘密ファイル由来の行を除いた content_lines に対して content ルールを適用する。
 # こうしないと、tracked な .env の行が content ルールに一致したとき、その本文が
 # reasons に入りレポートと外部モデルへ流出する（SKILL.md は「ファイル名だけ」と規定）。
+# 改名・複写の元も、秘密情報のルールを当てる候補にする（変更していない .env からの複写は、元の名前が差分にも履歴にも出ない。
+# 31 周目の指摘）
+[ -s "$_pairs" ] && secret_candidates="$(printf '%s\n%s\n' "$secret_candidates" "$(awk 'NR % 2 == 1' "$_pairs")" | awk 'NF && !seen[$0]++')"
 secret_only=1
 secret_exempts=""
 local_secret_paths=""
@@ -393,28 +421,6 @@ secret_closure() {
       } while (ch)
     }'
 }
-# --local の未追跡のファイルで、中身が秘密情報のファイル（HEAD か index の写し）と同じもの（git を通さない mv・cp）も秘密情報にする
-if [ "$mode" = "local" ] && [ -n "$(printf '%s' "$secret_paths" | tr -d '[:space:]')" ] && [ -n "$(printf '%s' "$untracked" | tr -d '[:space:]')" ]; then
-  sblobs="$(while IFS= read -r sp; do
-      [ -n "$sp" ] || continue
-      [ "$cmp" = HEAD ] && git rev-parse -q --verify "HEAD:$sp" 2>/dev/null
-      git rev-parse -q --verify ":$sp" 2>/dev/null
-    done <<SPEOF
-$secret_paths
-SPEOF
-)"
-  if [ -n "$sblobs" ]; then
-    ulist="$(printf '%s\n' "$untracked" | while IFS= read -r f; do [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$f"; done)"
-    if [ -n "$ulist" ]; then
-      uhash="$(printf '%s\n' "$ulist" | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
-      [ "$(printf '%s\n' "$uhash" | wc -l)" = "$(printf '%s\n' "$ulist" | wc -l)" ] || git_fail "git hash-object"
-      same="$(paste -d '\n' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | SBLOBS="$sblobs" awk '
-        BEGIN { m = split(ENVIRON["SBLOBS"], x, "\n"); for (i = 1; i <= m; i++) if (x[i] != "") b[x[i]] = 1 }
-        NR % 2 == 1 { h = $0; next } (h in b) { print }')"
-      [ -n "$same" ] && secret_paths="$(printf '%s\n%s\n' "$secret_paths" "$same" | awk 'NF && !seen[$0]++')"
-    fi
-  fi
-fi
 secret_paths="$(secret_closure)"
 
 content_lines="$added_lines"

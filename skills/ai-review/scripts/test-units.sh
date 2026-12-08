@@ -1550,5 +1550,44 @@ if [ -n "$TOMLPY" ]; then
   printf '[skills]\nconfig = "x"\n' > "$T/sk.toml"
   "$TOMLPY" -I "$GP" codex-skills --config "$T/sk.toml" >/dev/null 2>&1 && ng "codex-skills: 読めない形を通した" || ok "codex-skills: 読めない形なら失敗する"
 else echo "  SKIP tomllib のある python が無いので、codex-skills を飛ばす"; fi
+# ---- 31 周目の指摘 ----
+# escalation-check: 変更していない秘密情報のファイルの複写先も秘密情報にする（git diff -C は変更していない複写元を調べない）
+r31a="$T/r31a"; mkdir -p "$r31a" && ( cd "$r31a" && git init -q -b main && printf 'SECRETBODY=eval(1)\nA=1\nB=2\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && cp .env plain.txt && G add plain.txt && G commit -qm cp ) >/dev/null 2>&1
+o31a="$(cd "$r31a" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o31a" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check: 変更していない秘密情報のファイルの複写先も秘密情報にする" || ng "escalation-check（31 周目 変更していない複写元）: $o31a"
+# escalation-check --local: 変更していない追跡済みの秘密情報のファイルを、git を通さずに複写した未追跡のファイルも同じ
+r31b="$T/r31b"; mkdir -p "$r31b" && ( cd "$r31b" && git init -q -b main && printf 'SECRETBODY=eval(1)\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && cp .env plain.txt ) >/dev/null 2>&1
+o31b="$(cd "$r31b" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o31b" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check --local: 変更していない秘密情報のファイルの未追跡の複写も秘密情報にする" || ng "escalation-check（31 周目 --local 複写）: $o31b"
+# gate: フェンスの外の集計の行も、フェンスの中と同じに扱う（| P1 | 2 | は High、High: 0 issues だけは High にしない）
+out="$(python3 -I - "$here" <<'PY31' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("No problems found.\n| P1 | 2 |\n")
+assert v == "block", ("p1-count", v, lv)
+v, lv = gate.devin_verdict("Critical: 1 finding\nNo problems found.\n")
+assert v == "block", ("critical-count", v, lv)
+v, lv = gate.devin_verdict("- High: 0 issues\n- Medium: 0 issues\n")
+assert v != "block", ("zero-count", v, lv)
+v, lv = gate.devin_verdict("| P1 | 0 |\nNo problems found.\n")
+assert v == "pass", ("zero-p1", v, lv)
+print("ok")
+PY31
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの外の集計の行（P1・Critical の件数、0 件）をフェンスの中と同じに扱う" || ng "gate（31 周目 集計）: $out"
+# 門番の git: 作業コピーの外のパスの検査に python を使わない（Devin のプロファイルで python の起動を許さない）
+mkdir -p "$T/gw31"; python3 -I "$GP" devin-gitwrap --dst "$T/gw31/git" --git "$(command -v git)" --git-dir "$T/gwr/.git" --work-tree "$T/gwr"
+! grep -q 'python' "$T/gw31/git" && ok "門番の git はパスの検査に python を使わない" || ng "門番の git が python を呼ぶ: $(grep -n python "$T/gw31/git" | head -2)"
+! grep -q 'devin-sandbox .*--with-python' "$RR" && ok "レビューの Devin のプロファイルで python の起動を許さない" || ng "run-reviews.sh が --with-python を渡す"
+# 門番の git: 作業コピーの中のリンクも辿らずに拒む（外のプログラム無しではリンクの先を確かめられない）。中の普通のパスは通す
+ln -sf a "$T/gwr/lnk31"
+e31="$( cd "$T/gwr" && "$gw2" diff lnk31 a 2>&1 >/dev/null )"; rc31=$?
+[ $rc31 -ne 0 ] && printf '%s' "$e31" | grep -q 'outside the review copy' && ok "門番の git は作業コピーの中のリンクも辿らずに拒む" || ng "門番の git がリンクを通した: rc=$rc31 $e31"
+rm -f "$T/gwr/lnk31"
+mkdir -p "$T/gwr/sub31"
+( cd "$T/gwr/sub31" && "$gw2" log -1 --oneline -- ../a >/dev/null 2>&1 ) && ok "門番の git はサブディレクトリからの作業コピーの中の相対パスを通す" || ng "門番の git が ../a を通さない"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -481,6 +481,11 @@ if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
     echo '{"escalate": false, "reasons": [], "secret_paths": [], "dry_run": true}' > "$out/escalation.json"
   else
     esc_args=(); [ "$mode" = "local" ] && esc_args+=(--local); [ "$mode" != "local" ] && [ -n "$base" ] && esc_args+=(--base "${base_sha:-$base}")
+    # 比較元を自動で選び、それが手元の枝（main・master。リモート追跡でない）なら、そのことを渡す（SHA を渡すと、
+    # escalation-check.sh は明示の比較元として扱い、push 前の履歴を上流から見る判定を通らない。31 周目の指摘）
+    if [ "$mode" != "local" ] && [ -n "$base" ] && [ "$base_given" != 1 ]; then
+      case "$(git -C "$repo_top" rev-parse -q --symbolic-full-name "$base" 2>/dev/null)" in refs/remotes/*) ;; *) esc_args+=(--base-auto) ;; esac
+    fi
     # 判定するコミットはレビューする SHA（元の作業ツリーの HEAD が途中で変わっても、判定とレビューの対象をそろえる）
     [ "$mode" != "local" ] && [ -n "$reviewed_sha" ] && esc_args+=(--head "$reviewed_sha")
     [ "${no_size:-0}" = "1" ] && esc_args+=(--no-size)
@@ -1573,7 +1578,7 @@ seal_devin() {
     devin_fallback_line "$name" "通信を絞る手元のプロキシを起動できない"; eval "dvst_$v=fallback"; return 0
   fi
   eval "dvpx_$v=\$pxp"
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --deny-write "$ws" --deny-write "$d/bin" --deny-write "$d/dvbin" --deny-write "$d/cfg" --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --deny-write "$ws" --deny-write "$d/bin" --deny-write "$d/dvbin" --deny-write "$d/cfg" --exe "$d/dvbin/devin" --exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi

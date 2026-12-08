@@ -1919,5 +1919,11 @@ rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" 
 grep -q '^ok codex-review' .review-reports/cxpy2/status.txt && [ -s "$T/cx-args.log" ] && ok "python3 に tomllib が無くても、python3.11 以上があればそれで確かめて起動する" || ng "cxpy2: $(grep codex .review-reports/cxpy2/status.txt)"
 else echo "  SKIP tomllib のある python が無いので、python3.11 で読むケースを飛ばす"; fi
 rm -f "$T/cxreal/config.toml"
+# ---- 31 周目の指摘: 比較元を自動で手元の main に決めたときも、run-reviews.sh を通して push 前の履歴の秘密情報を判定する ----
+r31n="$T/r31n"; mkdir -p "$r31n" && ( cd "$r31n" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init \
+  && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm \
+  && git checkout -qb feat && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+( cd "$r31n" && AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real bash "$RR" --out .review-reports/r31n >/dev/null 2>&1 )
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert ".env" in d["secret_paths"], d' "$r31n/.review-reports/r31n/escalation.json" 2>/dev/null && ! grep -q '^started codex\|^started devin' "$r31n/.review-reports/r31n/status.txt" && ok "比較元を自動で手元の main に決めても、main の push 前の履歴の秘密情報を判定して外部モデルを止める" || ng "r31n: $(cat "$r31n/.review-reports/r31n/escalation.json" 2>/dev/null) $(cat "$r31n/.review-reports/r31n/status.txt" 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
