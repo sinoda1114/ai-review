@@ -40,6 +40,19 @@ while [ $# -gt 0 ]; do
 done
 
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo '{"error":"not a git repository"}'; exit 2; }
+# パスは文字どおりに扱う（ファイルごとの差分で、a* のような名前がパターンとして秘密情報のファイルにも当たらないように）
+export GIT_LITERAL_PATHSPECS=1
+
+# 名前の一覧は NUL 区切りで取り、改行区切りにして出す（core.quotePath=false でも、" ・\・制御文字を含む名前は引用符付きで
+# 出て、秘密情報のルールに当たらない）。git が失敗するか、改行を含む名前があれば（1 行に表せない）失敗を返す
+_ztmp="$(mktemp "${TMPDIR:-/tmp}/escalation-names.XXXXXX" 2>/dev/null)" || { echo '{"error":"一時ファイルを作れない"}'; exit 2; }
+trap 'rm -f "$_ztmp"' EXIT
+names_z() {  # <サブコマンド> <引数…>
+  local sub="$1"; shift
+  git "$sub" -z "$@" > "$_ztmp" 2>/dev/null || return 1
+  [ "$(LC_ALL=C tr -cd '\n' < "$_ztmp" | wc -c | tr -d ' ')" = 0 ] || return 1
+  LC_ALL=C tr '\0' '\n' < "$_ztmp"
+}
 
 # .review-reports/ をここで先に除外する。--local の初回実行では run ディレクトリが既に作られており、
 # 除外前に untracked として拾うと自分の生成物が対象に混ざる（git add -A で stage もされる）。
@@ -73,7 +86,7 @@ if [ "$mode" = "branch" ]; then
   fi
   merge_base="$(git merge-base "$base" "$head" 2>/dev/null || true)"
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
-  files="$(git -c core.quotePath=false diff --name-only "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff --name-only"
+  files="$(names_z diff --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
   d_all="$(git diff "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
   added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
   # 規模判定は Git の追加行数（空行を含む）。本文行を数えると空行の大量追加が漏れる
@@ -91,12 +104,12 @@ else
   fi
   # ステージ済み（index と HEAD の差）と未ステージ（作業ツリーと HEAD の差）を別々に取って合わせる。
   # ステージした後に作業ツリーだけ HEAD に戻したファイルは、作業ツリーと HEAD の差には出ない
-  # 名前は引用しない形で取る（core.quotePath で日本語の名前が引用符付きになると、秘密情報のルールに当たらない）
+  # 名前は NUL 区切りで取る（names_z。引用符付きの名前は秘密情報のルールに当たらない）
   # git が 1 つでも失敗したら（index を読めないなど）判定失敗にする。空や欠けた一覧から「秘密情報なし」を返さない
-  t_wt="$(git -c core.quotePath=false diff --name-only "$cmp" 2>/dev/null)" || git_fail "git diff --name-only HEAD"
-  t_ix="$(git -c core.quotePath=false diff --cached --name-only "$cmp" 2>/dev/null)" || git_fail "git diff --cached --name-only HEAD"
+  t_wt="$(names_z diff --name-only "$cmp")" || git_fail "git diff --name-only HEAD"
+  t_ix="$(names_z diff --cached --name-only "$cmp")" || git_fail "git diff --cached --name-only HEAD"
   tracked="$(printf '%s\n%s\n' "$t_wt" "$t_ix" | awk 'NF && !seen[$0]++')"
-  untracked="$(git -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null)" || git_fail "git ls-files --others"
+  untracked="$(names_z ls-files --others --exclude-standard)" || git_fail "git ls-files --others"
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
   # 追加行は、ステージ済み（index と HEAD の差）と作業ツリー（作業ツリーと HEAD の差）を合わせて取る
   # （ステージした後に作業ツリーだけ HEAD に戻した変更も、Devin のコピーには index として入る）

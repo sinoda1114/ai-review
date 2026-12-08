@@ -958,5 +958,15 @@ print("ok" if not bad else bad)
 PY2
 )"
 [ "$out" = "ok" ] && ok "gate: フェンスの中の位置付きの指摘にも明示の段と見出しの段を当て、内外を 1 つの規則で分ける" || ng "gate（18 回目）: $out"
+# escalation-check: ファイルごとの差分は、パスを文字どおりに扱う（a* が秘密情報の a.pem に当たらない）
+r38="$T/r38"; mkdir -p "$r38" && ( cd "$r38" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && printf 'eval(TOPSECRET12345)\n' > a.pem && printf 'hello\n' > 'a*' && G add -f a.pem 'a*' ) >/dev/null 2>&1
+o38="$(cd "$r38" && bash "$ESC" --local 2>/dev/null)"
+printf '%s' "$o38" | grep -q '"secret_paths":\["a.pem"\]' && ! printf '%s' "$o38" | grep -q TOPSECRET12345 && ok "escalation-check: ファイルごとの差分でパスを文字どおりに扱い、秘密情報の中身を理由に載せない" || ng "literal pathspec: $o38"
+# escalation-check: 引用符・バックスラッシュを含む名前も、引用を解いた名前で秘密情報にする
+r39="$T/r39"; mkdir -p "$r39" && ( cd "$r39" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && echo k > 'my "prod".pem' && git checkout -qb feat && echo k > 'b\x.pem' && G add -f 'b\x.pem' && G commit -qm b ) >/dev/null 2>&1
+o39="$(cd "$r39" && bash "$ESC" --local 2>/dev/null)"
+printf '%s' "$o39" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "my \"prod\".pem" in d["secret_paths"], d' 2>/dev/null && ok "--local の判定は、引用符を含む名前も秘密情報にする" || ng "引用符を含む名前（--local）: $o39"
+o39b="$(cd "$r39" && bash "$ESC" --base main 2>/dev/null)"
+printf '%s' "$o39b" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert "b\\x.pem" in d["secret_paths"], d' 2>/dev/null && ok "branch の判定は、バックスラッシュを含む名前も秘密情報にする" || ng "バックスラッシュを含む名前（branch）: $o39b"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
