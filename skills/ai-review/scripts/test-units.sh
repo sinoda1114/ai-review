@@ -1013,6 +1013,81 @@ assert "(deny file-write*)" in t and "(subpath %s)" % json.dumps(d) in t and "(s
 assert "(deny network-outbound)" in t and '(remote tcp "*:443")' in t, t
 assert t.index("(deny file-write*)") < t.index("(allow file-write*") and t.index("(deny network-outbound)") < t.index("(allow network-outbound"), t
 PY
+# gate devin-sandbox --proxy-port（24 回目）: 通信は手元のプロキシのポートだけにする（任意のホストの 443 番・DNS を許さない）
+rm -f "$T/sbx/px.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/px.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" --proxy-port 4321 2>/dev/null
+python3 -I - "$T/sbx/px.sb" <<'PY' && ok "devin-sandbox: --proxy-port では、通信を 127.0.0.1 のそのポートだけにする" || ng "devin-sandbox --proxy-port: $(cat "$T/sbx/px.sb" 2>/dev/null)"
+import sys
+t = open(sys.argv[1]).read()
+assert "(deny network-outbound)" in t and '(allow network-outbound (remote tcp "localhost:4321"))' in t, t
+assert "*:443" not in t and "mDNSResponder" not in t, t
+PY
+rm -f "$T/sbx/px2.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/px2.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" --proxy-port 0 >/dev/null 2>&1 && ng "devin-sandbox: 不正なポートを通した" || ok "devin-sandbox: 不正なプロキシのポートなら作らない"
+# egress-proxy（24 回目）: 許したホスト（とそのサブドメイン）の 443 番の CONNECT だけを通す
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import importlib.util, os, socket, subprocess, sys, tempfile, time
+here = sys.argv[1]
+spec = importlib.util.spec_from_file_location("ep", os.path.join(here, "egress-proxy.py"))
+ep = importlib.util.module_from_spec(spec); spec.loader.exec_module(ep)
+al = ["codeium.com", "devin.ai"]
+for h, want in (("server.codeium.com", True), ("api.devin.ai", True), ("devin.ai", True), ("API.DEVIN.AI.", True),
+                ("evil.com", False), ("devin.ai.evil.com", False), ("evildevin.ai", False), ("1.2.3.4", False),
+                ("localhost", False), ("a..devin.ai", False), ("x_y.devin.ai", False)):
+    assert ep.allowed(h, al) is want, (h, want)
+d = tempfile.mkdtemp()
+pf = os.path.join(d, "port"); lg = os.path.join(d, "log")
+p = subprocess.Popen([sys.executable, "-I", os.path.join(here, "egress-proxy.py"), "--port-file", pf, "--allow", "devin.ai", "--log", lg])
+try:
+    for _ in range(50):
+        if os.path.exists(pf):
+            break
+        time.sleep(0.1)
+    port = int(open(pf).read())
+    def ask(req):
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.sendall(req)
+        r = s.recv(200)
+        s.close()
+        return r
+    for req in (b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n", b"CONNECT api.devin.ai:80 HTTP/1.1\r\n\r\n",
+                b"CONNECT 93.184.216.34:443 HTTP/1.1\r\n\r\n", b"GET http://api.devin.ai/ HTTP/1.1\r\n\r\n"):
+        assert ask(req).startswith(b"HTTP/1.1 403"), req
+    time.sleep(0.2)
+    t = open(lg).read()
+    assert "deny evil.example:443" in t and "deny api.devin.ai:80" in t and "deny non-connect" in t, t
+finally:
+    p.kill()
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "egress-proxy: 許したホストの 443 番の CONNECT のほかは 403 で断る" || ng "egress-proxy: $out"
+# egress-proxy（24 回目）: 親のプロセスが終わったら、プロキシも終わる（後片づけが漏れても残らない）
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import os, subprocess, sys, tempfile, time
+here = sys.argv[1]
+d = tempfile.mkdtemp(); pf = os.path.join(d, "port"); cf = os.path.join(d, "child")
+parent = subprocess.Popen(["/bin/sh", "-c", '"$0" -I "$1" --port-file "$2" --allow devin.ai --parent-pid $$ & echo $! > "$3"; sleep 1',
+                           sys.executable, os.path.join(here, "egress-proxy.py"), pf, cf])
+parent.wait()
+pid = int(open(cf).read())
+for _ in range(60):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        print("ok"); break
+    time.sleep(0.1)
+else:
+    os.kill(pid, 9); print("alive")
+PY
+)"
+[ "$out" = "ok" ] && ok "egress-proxy: --parent-pid の親が終わったら、プロキシも終わる" || ng "egress-proxy の親: $out"
+# sandbox-exec の実測（24 回目）: --proxy-port のプロファイルでは、シェルの組み込み（/dev/tcp）でほかのホストの 443 番へつなげない
+if command -v sandbox-exec >/dev/null 2>&1; then
+  rm -f "$T/sbx/px3.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/px3.sb" --exe /bin/bash --write-dir "$T/sbx" --proxy-port 4321 2>/dev/null
+  e="$(sandbox-exec -f "$T/sbx/px3.sb" /bin/bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>&1)"
+  case "$e" in *"Operation not permitted"*) ok "sandbox-exec: プロキシのポートのほかへの /dev/tcp は断られる" ;; *) ng "sandbox-exec の /dev/tcp: $e" ;; esac
+else
+  echo "  SKIP sandbox-exec が無いので、/dev/tcp の実測を飛ばす"
+fi
 # gate（21 回目）: フェンスの中の、段の無い位置付きの行も unlabeled にする。確定した path:line の中の [high] は段に数えない
 out="$(python3 -I - "$here" <<'PY' 2>&1
 import sys
@@ -1102,6 +1177,25 @@ print("ok")
 PY
 )"
 [ "$out" = "ok" ] && ok "gate: フェンスの中の Critical の集計と、段の行の形の外の High を BLOCK にする" || ng "gate（23 回目）: $out"
+# gate（24 回目）: 捨てた出力（.failed.md）と DISCARDED の数え方でも、段の行の形の外の High を落とさない
+d="$T/dv-loose24"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
+printf 'The login handler has an injection. Risk: High.\n' > "$d/devin-review.failed.md"
+printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="block", d' 2>/dev/null && ok "捨てた出力（.failed.md）の段の行の形の外の High（Risk: High.）も BLOCK にする" || ng "dv-loose24: $(python3 "$GP" summary --run "$d" | head -c 300)"
+python3 -I "$GP" devin-count --file "$d/devin-review.failed.md" | grep -q 'loose_high=1' && ok "devin-count（DISCARDED）も、段の行の形の外の High を High に数える" || ng "devin-count（24 回目）: $(python3 -I "$GP" devin-count --file "$d/devin-review.failed.md")"
+# gate（24 回目）: 段の無い長い行でも、読み取りに時間がかからない（行の長さの上限を当てる）
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import gate
+t = time.time()
+v, lv = gate.devin_verdict("a" * 100000 + "\n")
+dt = time.time() - t
+assert dt < 3, ("slow", dt)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 段の無い 10 万文字の行でも、Devin の出力の読み取りが 3 秒以内に終わる" || ng "gate（24 回目・長い行）: $out"
 # gate codex-guard: forced_login_method は --ignore-user-config で落ちるので止める
 printf 'forced_login_method = "chatgpt"\n' > "$T/cgf.toml"
 python3 -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: forced_login_method を通した" || ok "codex-guard: forced_login_method があれば止める"

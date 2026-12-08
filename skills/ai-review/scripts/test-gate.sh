@@ -1177,15 +1177,20 @@ echo "14. Devin（SWE-2.1）と、使えないときの Codex への切り替え
 rm -rf .ai-review
 G checkout -q -b dv1 origin/main
 echo 'q = "SELECT * FROM t WHERE id=" + id' > dv.js; G add dv.js; G commit -qm dv
-run --out .review-reports/dv1; rc=$?
+# レビューしない枝と stash だけにあるコミット（Devin のコピーに持ち込ませない）
+G stash list >/dev/null 2>&1; echo 'SECRET=stash-only' > stash-only.txt; G add stash-only.txt; G stash -q
+probe="$(G rev-parse -q --verify refs/stash)"
+AI_REVIEW_DRY_PROBE_SHA="$probe" run --out .review-reports/dv1; rc=$?
 st=.review-reports/dv1/status.txt
+grep -qx 'alternates: no' .review-reports/dv1/devin-review.md && grep -qx 'fetch_head: no' .review-reports/dv1/devin-review.md && grep -qx 'probe: absent' .review-reports/dv1/devin-review.md && ok "Devin のコピーは元のオブジェクトを借りず（alternates なし）、レビューしない stash のコミットを持たない" || ng "Devin のコピーのオブジェクト: $(grep -E '^(alternates|fetch_head|probe):' .review-reports/dv1/devin-review.md) probe=$probe"
+G stash drop -q
 [ $rc -eq 0 ] && grep -q '^ok devin-review ' "$st" && ! grep -q '^FALLBACK' "$st" && ok "devin-review が起動・完了し、切り替えない" || ng "dv1: rc=$rc $(cat "$st")"
 cmd="$(grep '^cmd:' .review-reports/dv1/devin-review.md)"
 case "$cmd" in *" env -i PATH="*"/ai-review-devin."*"/bin:"*" HOME="*"/ai-review-devin."*"/home XDG_CONFIG_HOME="*"/ai-review-devin."*"/cfg XDG_DATA_HOME="*"/ai-review-devin."*"/data TMPDIR="*"/ai-review-devin."*"/tmp/ LANG=en_US.UTF-8 TERM=dumb GIT_PAGER=cat PAGER=cat "*) ok "env -i で HOME・XDG_CONFIG_HOME・XDG_DATA_HOME・TMPDIR をレビュアーごとの一時フォルダにし、PATH の先頭に門番の git を置く" ;; *) ng "環境: $cmd" ;; esac
 case "$cmd" in *" -c import os, sys; os.setsid(); "*" env -i "*) ok "Devin は自分のプロセスグループで起動する（子のシェルもまとめて止められる）" ;; *) ng "プロセスグループ: $cmd" ;; esac
 dcwd="$(sed -n 's/^cwd: //p' .review-reports/dv1/devin-review.md)"
 case "$dcwd" in */ai-review-devin.*/ai-review-copy.*.devin-review) ok "Devin は自分専用の使い捨てのコピーで動く" ;; *) ng "Devin の cwd: $dcwd" ;; esac
-grep -qx 'copy_kind: clone' .review-reports/dv1/devin-review.md && grep -qx 'copy_kind: worktree' .review-reports/dv1/own-review.md && ok "Devin のコピーは worktree ではなく --shared の clone（元の .git の設定を読まず、シェルの git の書き込みも元の .git に届かない）" || ng "コピーの種類: devin=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/devin-review.md) own=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/own-review.md)"
+grep -qx 'copy_kind: clone' .review-reports/dv1/devin-review.md && grep -qx 'copy_kind: worktree' .review-reports/dv1/own-review.md && ok "Devin のコピーは worktree ではなく、取り込んだ専用のリポジトリ（元の .git の設定を読まず、シェルの git の書き込みも元の .git に届かない）" || ng "コピーの種類: devin=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/devin-review.md) own=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/own-review.md)"
 [ "$dcwd" != "$(sed -n 's/^cwd: //p' .review-reports/dv1/own-review.md)" ] && [ ! -e "$dcwd" ] && ok "Devin の worktree は自前観点のものと別で、終わったら消す" || ng "Devin の worktree: $dcwd"
 case "$cmd" in *" --model swe-2-1-high --process-model in-process --permission-mode normal --respect-workspace-trust false --export "*"/ai-review-devin."*"/devin-review.export.json --prompt-file "*"/ai-review-devin."*"/devin-review.prompt.md -p") ok "devin は swe-2-1-high・normal（許可していないシェルは断る）・export・プロンプトのファイル（どちらも一時フォルダ）で起動する" ;; *) ng "引数: $cmd" ;; esac
 case "$cmd" in *" --sandbox "*|*" autonomous "*) ng "autonomous（シェルを確認なしで通す）で起動した: $cmd" ;; *) ok "autonomous で起動しない（limited のサンドボックスは DNS と生の TCP を止めない）" ;; esac
@@ -1397,6 +1402,7 @@ if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fa
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-rotate ]; then rm -f ../data/devin/credentials.toml; printf 'token = "RotatedAuthToken0123456789"\n' > ../data/devin/credentials.toml; echo "refreshed RotatedAuthToken0123456789" >&2; echo "Not logged in"; exit 0; fi
 if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; fi; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
+echo "proxy=${HTTPS_PROXY:-}|${https_proxy:-}" > FAKE_DIR/fake-proxy.log
 # レビューの途中でトークンを更新し、リンクを普通のファイルに置き換える（rename で差し替える書き方のふり）
 if [ -e FAKE_DIR/fake-run-rotate ]; then rm -f "$XDG_DATA_HOME/devin/credentials.toml"; printf 'token = "RotatedRunToken0123456789"\n' > "$XDG_DATA_HOME/devin/credentials.toml"; fi
 e=""; while [ $# -gt 0 ]; do [ "$1" = --export ] && e="$2"; shift; done
@@ -1420,6 +1426,13 @@ st=.review-reports/dvfake/status.txt
 dvreal="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/fbd/devin")"
 sb_rev="$(grep -l 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"; sb_only="$(grep -L 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"
 [ -n "$sb_rev" ] && grep -qx '(deny process-exec)' "$sb_rev" && grep -qF "(literal \"$dvreal\")" "$sb_rev" && grep -qF '(literal "/bin/bash")' "$sb_rev" && ! grep -qF '/bin/zsh' "$sb_rev" && grep -qx '(deny file-write\*)' "$sb_rev" && grep -qx '(deny network-outbound)' "$sb_rev" && grep -qx '(deny file-write\*)' "$sb_only" && grep -qF "(deny file-read* (subpath \"$HOME\")" "$sb_rev" && grep -qF "(deny file-read* (subpath \"$HOME\")" "$sb_only" && grep -q '(allow file-read\* .*ai-review-devin\.' "$sb_rev" && ok "Devin のプロファイルは、プログラムの起動を断り（devin の実体・bash・門番の git だけを許す）、書き込みを一時フォルダに、通信を 443 と DNS に絞る" || ng "レビューのプロファイル: $(cat "$sb_rev" 2>/dev/null)"
+# HOME の外のリポジトリでも、元の作業ツリーと出力先の読み取りを断る（ignore 済みの秘密情報・未コミットの変更・並列の出力）
+rtop="$(pwd -P)"; rout="$(cd .review-reports/dvfake && pwd -P)"
+[ -n "$sb_rev" ] && grep -qF "(subpath \"$rtop\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtop\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rout\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtop\")" "$sb_only" && ok "HOME の外のリポジトリでも、Devin のプロファイルは元の作業ツリーと出力先の読み取りを断る" || ng "作業ツリーの読み取り: $(grep 'file-read' "$sb_rev" 2>/dev/null | cut -c1-300)"
+# レビューの Devin の通信は手元のプロキシ（egress-proxy.py）だけにする（任意のホストの 443 番・DNS を許さない）
+pxp="$(sed -n 's/^proxy=http:\/\/127\.0\.0\.1:\([0-9][0-9]*\)|http:\/\/127\.0\.0\.1:[0-9][0-9]*$/\1/p' "$T/fake-proxy.log" 2>/dev/null)"
+[ -n "$pxp" ] && [ -n "$sb_rev" ] && grep -qF "(allow network-outbound (remote tcp \"localhost:$pxp\"))" "$sb_rev" && ! grep -qF '*:443' "$sb_rev" && ! grep -qF 'mDNSResponder' "$sb_rev" && ok "レビューの Devin は HTTPS_PROXY で手元のプロキシを通し、プロファイルはそのポートへの通信だけを許す" || ng "プロキシ: $(cat "$T/fake-proxy.log" 2>/dev/null) $(grep network "$sb_rev" 2>/dev/null)"
+! pgrep -f "egress-proxy.py --port-file $T" >/dev/null 2>&1 && ok "終わった後に、手元のプロキシを止める" || ng "プロキシが残っている: $(pgrep -fl "egress-proxy.py --port-file $T")"
 [ -n "$sb_only" ] && grep -qx '(deny process-exec)' "$sb_only" && grep -qF "(literal \"$dvreal\")" "$sb_only" && ! grep -qF '/bin/sh' "$sb_only" && ok "auth status・plugins list の Devin のプロファイルは devin の実体だけを許す" || ng "devin だけのプロファイル: $(cat "$sb_only" 2>/dev/null)"
 grep -q 'dvbin/devin --model swe-2-1-high ' "$T/fake-sbx.log" 2>/dev/null && grep -q 'dvbin/devin plugins list --process-model in-process' "$T/fake-sbx.log" && grep -q 'dvbin/devin auth status' "$T/fake-sbx.log" && ok "レビュー・auth status・plugins list の devin を sandbox-exec で包んで起動する" || ng "sandbox-exec で包んでいない: $(cat "$T/fake-sbx.log" 2>/dev/null | cut -c1-200)"
 # sandbox-exec が無ければ Devin を起動せず Codex に切り替える
@@ -1704,10 +1717,10 @@ PATH="$T/cpspy:$PATH" XDG_DATA_HOME="$T/xd22" TMPDIR="$T/shared16" run --out .re
 grep -q '^FALLBACK devin-review -> codex-review (Devin の一時フォルダの祖先' .review-reports/dvshr3/status.txt && [ ! -s "$T/cpspy.log" ] && ok "共有の一時領域では、本物の認証の写しを取る前に切り替える" || ng "dvshr3: cp=$(cat "$T/cpspy.log" 2>/dev/null) $(grep FALLBACK .review-reports/dvshr3/status.txt)"
 rm -f "$T/cpspy.log"; PATH="$T/cpspy:$PATH" XDG_DATA_HOME="$T/xd22" run --out .review-reports/dvshr4
 [ -s "$T/cpspy.log" ] && grep -q '^ok devin-review' .review-reports/dvshr4/status.txt && ok "利用者専用の一時領域では、認証の写しを取ってから Devin を使う" || ng "dvshr4: cp=$(cat "$T/cpspy.log" 2>/dev/null) $(grep devin .review-reports/dvshr4/status.txt)"
-# Devin のコピーの ref を消せなければ（clone で写ったブランチ・タグが残れば）、コピーを作れないとして切り替える
-mkdir -p "$T/urgit"; printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = update-ref ] && { for b in "$@"; do [ "$b" = -d ] && exit 1; done; }; done\nexec "%s" "$@"\n' "$(command -v git)" > "$T/urgit/git"; chmod +x "$T/urgit/git"
+# Devin のコピーにレビューするコミットを取り込めなければ（fetch の失敗）、コピーを作れないとして切り替える
+mkdir -p "$T/urgit"; printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = fetch ] && exit 1; done\nexec "%s" "$@"\n' "$(command -v git)" > "$T/urgit/git"; chmod +x "$T/urgit/git"
 PATH="$T/urgit:$PATH" run --out .review-reports/dvur
-grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvur/status.txt && ! grep -q '^started devin-review' .review-reports/dvur/status.txt && ok "コピーの ref を消せなければ、Devin を使わずに切り替える" || ng "dvur: $(grep -E 'devin|FALLBACK' .review-reports/dvur/status.txt)"
+grep -q '^FALLBACK devin-review -> codex-review (Devin 用の作業コピーを作れない' .review-reports/dvur/status.txt && ! grep -q '^started devin-review' .review-reports/dvur/status.txt && ok "コピーにレビューするコミットを取り込めなければ、Devin を使わずに切り替える" || ng "dvur: $(grep -E 'devin|FALLBACK' .review-reports/dvur/status.txt)"
 # ---- 17 周目の指摘 ----
 # 切り替え先の Codex（branch）にも、秘密情報の判定に使った比較元の SHA を渡す
 AI_REVIEW_DRY_FAIL="devin-review:fail" run --out .review-reports/dvcb

@@ -30,6 +30,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 | `scripts/escalation-check.sh` | 昇格判定（パス／追加行／規模／秘密情報）。JSON を返す。モデル不使用 |
 | `scripts/run-reviews.sh` | レビュアーの並列起動、判定表の検査と 1 回の再実行。`--security` で own-security 単独、`--deep` で 5 本 |
 | `scripts/gate.py` | 結論の下限（floor）・判定表の検査・記録・項目の処理の下請け（python3 標準ライブラリのみ） |
+| `scripts/egress-proxy.py` | Devin の通信を Cognition のホストの 443 番だけに絞る手元の CONNECT プロキシ（python3 標準ライブラリのみ） |
 | `scripts/record-gate.sh` | `latest.json` を書く（pre-push フックが読む）。置き場所は `$(git rev-parse --absolute-git-dir)/ai-review/latest.json`（チェックアウトや reset では作れない場所。作業ツリーの `.review-reports` に置くと、祖先のコミットに仕込んだ偽の記録が残りうる） |
 | `scripts/resolve-item.sh` | MUST-ADDRESS の 1 件の処理（fixed / accepted / 検証結果 / 人の承認）を記録する |
 | `escalation-rules.txt` | 昇格パターンの既定。path ルールは「高リスク」の判定にも使う。プロジェクト追記は `.ai-review/escalation-rules.local.txt` |
@@ -45,7 +46,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 | 名前（出力ファイル名） | 中身 | モデル / effort | いつ |
 |---|---|---|---|
 | `own-review` | `prompts/own-review.md` | claude-opus-5-5 / high | 毎回 |
-| `devin-review` | Devin CLI + 中立の指示（観点は足さず、出力の形だけを決める）。Devin 専用の使い捨てのコピー（`--shared` の clone）で動く | swe-2-1-high | 毎回 |
+| `devin-review` | Devin CLI + 中立の指示（観点は足さず、出力の形だけを決める）。Devin 専用の使い捨てのコピー（レビューするコミットだけを取り込んだリポジトリ）で動く | swe-2-1-high | 毎回 |
 | `own-security` | `prompts/own-security.md` | claude-opus-5-5 / high | 昇格時（`--security`）と `--deep` |
 | `own-review-fable` | `prompts/own-review.md` | claude-fable-5-2 / high | `--deep` |
 | `devin-deep` | Devin CLI + 中立の指示 | swe-2-1-xhigh | `--deep` |

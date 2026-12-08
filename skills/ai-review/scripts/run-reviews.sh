@@ -297,16 +297,19 @@ on_signal() {
   [ -n "${retry_pid:-}" ] && kill -KILL "$retry_pid" 2>/dev/null
   cleanup_all; exit "$rc"
 }
-# Devin の一時フォルダ（HOME・設定・認証へのリンク・TMPDIR。レビュアーごと）と、Devin 専用の使い捨てのコピー（--shared の clone）。
+# Devin の一時フォルダ（HOME・設定・認証へのリンク・TMPDIR。レビュアーごと）と、Devin 専用の使い捨てのコピー（取り込んだ専用のリポジトリ）。
 # パスは配列で持つ（TMPDIR に空白があっても分割しない）。名前の形を確かめてから消す
-devin_dirs=(); devin_wts=(); devin_pgs=""
+devin_dirs=(); devin_wts=(); devin_pgs=""; devin_proxies=""
 cleanup_devin() {
   local d
+  # 手元のプロキシを止める（親の終わりでも自分で終わるが、待たずに止める）
+  for d in ${devin_proxies:-}; do kill "$d" 2>/dev/null; done
+  devin_proxies=""
   # コピーを消す前に、Devin のプロセスグループに残ったもの（子のシェルなど）を止める
   # 生きているグループだけに送る（全員が終わって番号が空いたグループを、別のプロセスが使っているかもしれない）
   for d in ${devin_pgs:-}; do kill -0 -- "-$d" 2>/dev/null && kill -KILL -- "-$d" 2>/dev/null; done
   devin_pgs=""
-  # Devin のコピーは --shared の clone（worktree ではない）なので、フォルダを消すだけでよい
+  # Devin のコピーは取り込んだ専用のリポジトリ（worktree ではない）なので、フォルダを消すだけでよい
   # 作業コピーは起動の前に読み取り専用にしてあるので、書き込みを戻してから消す
   for d in ${devin_wts[@]+"${devin_wts[@]}"}; do
     case "$d" in */ai-review-devin.*/ai-review-copy.*) chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" ;; esac
@@ -560,7 +563,13 @@ dry_write() {
   {
     echo "# DRY RUN: $name"
     # プロンプト本文は長く、表の行も含む（判定表の検査を惑わす）ので長さだけ出す
-    printf 'cmd:'; for a in "$@"; do if [ ${#a} -gt 1000 ]; then printf ' <prompt %s chars>' "${#a}"; else printf ' %s' "$a"; fi; done; echo
+    # プロキシの番地（127.0.0.1:<ポート>）は path:line の形に見えるので、名前だけを出す
+    printf 'cmd:'; for a in "$@"; do
+      case "$a" in
+        *_PROXY=http://127.0.0.1:*|*_proxy=http://127.0.0.1:*) printf ' %s=<proxy>' "${a%%=*}" ;;
+        *) if [ ${#a} -gt 1000 ]; then printf ' <prompt %s chars>' "${#a}"; else printf ' %s' "$a"; fi ;;
+      esac
+    done; echo
     echo "cwd: $(pwd -P)"
     echo "head: $(git rev-parse --short HEAD)"
     echo "uncommitted: $(git status --porcelain | wc -l | tr -d ' ')"
@@ -587,6 +596,12 @@ dry_write() {
     fi
     echo "out_leak: $n"
     echo "copy_kind: $([ -d "$(git rev-parse --show-toplevel 2>/dev/null)/.git" ] && echo clone || echo worktree)"
+    case "$name" in devin-*)
+      # テスト用: コピーが元のオブジェクトを借りていないか（alternates）と、レビューしない ref だけにあるコミットを持たないか
+      echo "alternates: $([ -e "$(git rev-parse --git-dir 2>/dev/null)/objects/info/alternates" ] && echo yes || echo no)"
+      echo "fetch_head: $([ -e "$(git rev-parse --git-dir 2>/dev/null)/FETCH_HEAD" ] && echo yes || echo no)"
+      [ -n "${AI_REVIEW_DRY_PROBE_SHA:-}" ] && echo "probe: $(git cat-file -e "${AI_REVIEW_DRY_PROBE_SHA}^{commit}" 2>/dev/null && echo present || echo absent)" ;;
+    esac
     case "$name" in
       own-*)
         local skip=0 f first=1
@@ -842,7 +857,7 @@ start_codex() {
 # limited のサンドボックスは DNS と生の TCP を止めない（Devin CLI 3000.16.16 で実測。DESIGN-v3.md の 2026-12-07 の追記）。
 # PATH の先頭には門番の git（gate.py devin-gitwrap）を置き、書き出し・外部コマンドのオプションを拒む。
 # それでも Devin には、他のレビュアーが読む木とも利用者の作業ツリーとも別の、Devin 専用の使い捨てのコピー
-# （--shared の clone）を渡し、起動の前後で中身を比べる（変わっていれば結果を使わない）。終わったら消す。
+# （レビューするコミットだけを取り込んだリポジトリ）を渡し、起動の前後で中身を比べる（変わっていれば結果を使わない）。終わったら消す。
 devin_data_real="${XDG_DATA_HOME:-$HOME/.local/share}"      # 本物の認証（devin/credentials.toml）の置き場所
 devin_real_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/devin/config.json"
 # Devin は自分の置き場所のフォルダを、シェルの PATH の前の方に置く（/opt/homebrew/bin から起動すると、門番の git より
@@ -949,7 +964,7 @@ devin_head() {
   [ -n "$devin_rev" ] || devin_rev="${reviewed_sha:-$("${devin_git[@]}" -C "$repo_top" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)}"
   printf '%s' "$devin_rev"
 }
-# Devin 専用の使い捨てのコピー（--shared の clone）を作り、そのパスを devin_ws に置く。<一時フォルダ> <name> <記録>
+# Devin 専用の使い捨てのコピー（レビューするコミットだけを取り込んだリポジトリ）を作り、そのパスを devin_ws に置く。<一時フォルダ> <name> <記録>
 # （$(...) の中で呼ばない。devin_wts への登録が親に残らず、後片づけで消せなくなる）
 # ignore 済みの項目のリンクは置かない。--local は HEAD のコピーに、未コミットの状態を写す
 # （ステージ済みは index と作業ツリーに、未ステージは作業ツリーに、--binary の差分で。未追跡はファイルの写し）
@@ -959,13 +974,17 @@ devin_make_copy() {
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "$(dry_fail_mode "$2")" = "copyfail" ] && return 1
   rev="$(devin_head)"
   [ -n "$rev" ] || return 1
-  # worktree ではなく --shared の clone にする。worktree は元の .git/config（リポジトリに書いた filter、git-crypt など）を
-  # 読み、Devin のシェルの git の書き込み（refs・index・config）も元の .git に届く。clone は元の設定を写さず、
-  # オブジェクトだけを alternates で借りる
-  "${devin_git[@]}" clone -q --shared --no-checkout "$repo_top" "$ws" >/dev/null 2>>"$log" || return 1
+  # worktree でも --shared の clone でもなく、空のリポジトリにレビューするコミット（と比較元）から辿れるオブジェクトだけを
+  # 取り込む。worktree は元の .git/config（リポジトリに書いた filter、git-crypt など）を読み、Devin のシェルの git の
+  # 書き込み（refs・index・config）も元の .git に届く。--shared の clone は元の .git/objects を alternates で借りるので、
+  # レビューしない枝や stash だけにあるオブジェクトまで読める（2026-12-09 の 24 周目の own-security の指摘）
+  "${devin_git[@]}" init -q "$ws" >/dev/null 2>>"$log" || return 1
   devin_wts+=("$ws")
-  "${devin_git[@]}" -C "$ws" remote remove origin >/dev/null 2>>"$log" || return 1   # 元のリポジトリを指す remote は残さない
-  # clone で写った ref（ブランチ・タグ）を消す。残すのは後で作る比較元の ref だけ（レビューしない履歴を辿らせない）
+  local want=("$rev")
+  [ "$mode" != "local" ] && [ -n "$base_sha" ] && [ "$base_sha" != "$rev" ] && want+=("$base_sha")
+  "${devin_git[@]}" -C "$ws" -c protocol.version=2 fetch -q --no-tags --no-write-fetch-head "$repo_top" "${want[@]}" >/dev/null 2>>"$log" || return 1
+  [ ! -e "$ws/.git/objects/info/alternates" ] || return 1
+  # ref（ブランチ・タグ）が残っていれば消す（取り込みでは作らないが、念のため。残すのは後で作る比較元の ref だけ）
   "${devin_git[@]}" -C "$ws" for-each-ref --format='%(refname)' 2>>"$log" | while IFS= read -r f; do
     "${devin_git[@]}" -C "$ws" update-ref -d "$f" >/dev/null 2>>"$log"
   done
@@ -1116,13 +1135,38 @@ devin_git_via_gate() {
   done
   return 0
 }
-# Devin のプロファイルの読み取りの制限の引数を NUL 区切りで出す。本物の HOME（秘密情報や元の作業ツリーがある）の読み取りを
-# 断り、Devin が要るものだけを許し直す: 一時フォルダ、本物の認証のファイル、HOME の下にあるときの devin の実体のフォルダと
-# git の本体の置き場所、作業コピーが借りるオブジェクトの置き場所（alternates。元の .git/objects。作業ツリーは読ませない）。
+# Devin の通信を絞る手元のプロキシ（egress-proxy.py）を起動し、待ち受けのポートを出す。通すのは Cognition のホスト
+# （codeium.com・devin.ai とそのサブドメイン）の 443 番だけ（Devin CLI 3000.16.16 の通信先を実測。DESIGN-v3.md の
+# 2026-12-09 の追記）。親（このスクリプト）が終わればプロキシも終わる。ポートは devin_px_port に置く（サブシェルで
+# 呼ぶと、後片づけの一覧 devin_proxies が親に残らないため）。<一時フォルダ>
+DEVIN_EGRESS_ALLOW="codeium.com devin.ai"
+devin_start_proxy() {
+  local d="$1" pid i h a=()
+  for h in $DEVIN_EGRESS_ALLOW; do a+=(--allow "$h"); done
+  "$py" -I "$script_dir/egress-proxy.py" --port-file "$d/proxy.port" --log "$d/proxy.log" --parent-pid $$ "${a[@]}" </dev/null >/dev/null 2>&1 &
+  pid=$!
+  devin_proxies="$devin_proxies $pid"
+  for i in $(seq 1 50); do
+    [ -s "$d/proxy.port" ] && break
+    kill -0 "$pid" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  h="$(cat "$d/proxy.port" 2>/dev/null)"; h="${h%%[!0-9]*}"
+  case "$h" in ''|0*) return 1 ;; esac
+  devin_px_port="$h"
+}
+# Devin のプロファイルの読み取りの制限の引数を NUL 区切りで出す。本物の HOME（秘密情報や元の作業ツリーがある）と、元の作業ツリー・
+# 出力先・隔離 worktree の読み取りを断り、Devin が要るものだけを許し直す: 一時フォルダ、本物の認証のファイル、HOME の下にあるときの devin の実体のフォルダと
+# git の本体の置き場所（作業コピーは取り込んだ専用のリポジトリで、元の .git/objects を借りないので許し直さない）。
 # <一時フォルダ> [<作業コピー>]
 devin_read_args() {
   local d="$1" ws="${2:-}" c
   printf '%s\0' --deny-read "$HOME" --allow-read "$d"
+  # 元の作業ツリー・出力先・自前観点の隔離 worktree も断る（HOME の外にリポジトリがあっても、ignore 済みの秘密情報・
+  # 未コミットの変更・並列に書かれている他のレビュアーの出力を読ませない）
+  printf '%s\0' --deny-read "$repo_top"
+  [ -n "$out" ] && printf '%s\0' --deny-read "$out"
+  [ -n "$wt" ] && printf '%s\0' --deny-read "$wt"
   [ -e "$devin_data_real/devin/credentials.toml" ] && printf '%s\0' --allow-read-file "$devin_data_real/devin/credentials.toml"
   "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" <<'PYEOF'
 import os, sys
@@ -1136,21 +1180,6 @@ if under(b):
 g = os.path.realpath(sys.argv[3])
 if os.path.exists(g) and under(g):
     out.append(os.path.dirname(os.path.dirname(g)))      # git の本体の置き場所（libexec・share を読む）
-ws = sys.argv[4]
-seen, todo = set(), [os.path.join(ws, ".git", "objects")] if ws else []
-while todo and len(seen) < 16:
-    o = todo.pop()
-    try:
-        alt = open(os.path.join(o, "info", "alternates"), encoding="utf-8").read().splitlines()
-    except OSError:
-        continue
-    for x in alt:
-        x = x.strip()
-        if not x or x.startswith("#"):
-            continue
-        x = os.path.realpath(os.path.join(o, x))
-        if x not in seen:
-            seen.add(x); todo.append(x); out.append(x)
 for x in out:
     sys.stdout.write("--allow-read\0%s\0" % x)
 PYEOF
@@ -1431,7 +1460,15 @@ seal_devin() {
   # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
   # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
   local rra=() a3; while IFS= read -r -d '' a3; do rra+=("$a3"); done < <(devin_read_args "$d" "$ws")
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  # 外への通信は手元のプロキシ（egress-proxy.py）を通し、Cognition のホストの 443 番だけにする。プロファイルはそのポート
+  # だけを許す（許したシェルの組み込みの /dev/tcp で、任意のホストへ送らせない）
+  local pxp
+  devin_px_port=""
+  if devin_start_proxy "$d"; then pxp="$devin_px_port"; else
+    devin_fallback_line "$name" "通信を絞る手元のプロキシを起動できない"; eval "dvst_$v=fallback"; return 0
+  fi
+  eval "dvpx_$v=\$pxp"
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --exe "$d/dvbin/devin" --exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi
@@ -1454,7 +1491,7 @@ seal_devin() {
 # 封じた Devin を起動する（使えなければ Codex を起動する）。<name> <model>
 # export（会話の記録。作業コピーの外のファイルを読んだ道具の出力も入りうる）と指示のファイルは一時フォルダに置き、出力先には書かない
 launch_devin() {
-  local name="$1" model="$2" v st d dcwd e=() a
+  local name="$1" model="$2" v st d dcwd pxp e=() a
   v="$(vn "$name")"
   eval "st=\${dvst_$v:-}"
   case "$st" in
@@ -1462,8 +1499,11 @@ launch_devin() {
     fallback) devin_fallback_start "$name"; return ;;
     *) return ;;
   esac
-  eval "d=\$dvd_$v; dcwd=\$dvc_$v"
+  eval "d=\$dvd_$v; dcwd=\$dvc_$v; pxp=\${dvpx_$v:-}"
   while IFS= read -r -d '' a; do e+=("$a"); done < <(devin_env "$d")
+  # 手元のプロキシを通す（プロファイルはそのポートへの通信だけを許す）
+  [ -n "$pxp" ] && e+=("HTTPS_PROXY=http://127.0.0.1:$pxp" "https_proxy=http://127.0.0.1:$pxp" "HTTP_PROXY=http://127.0.0.1:$pxp" \
+                       "http_proxy=http://127.0.0.1:$pxp" "ALL_PROXY=http://127.0.0.1:$pxp" "all_proxy=http://127.0.0.1:$pxp" "NO_PROXY=" "no_proxy=")
   bg_cwd="$dcwd"; bg_out="$d"
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
   # 渡ると、env -i の隔離が効かない

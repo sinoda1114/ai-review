@@ -606,6 +606,13 @@ def devin_levels(text):
                 if head:
                     f, h = True, h or head == "high"
             loose, loose_high = loose or f, loose_high or h
+    # 読めない出力（段の行も読める「No problems found.」も無い）でも、フェンスの外のどこかに High に寄せる単語
+    # （High・Critical・Blocker・P0・P1）があれば High として数える（「Severity: High」「Risk: High.」「high severity」の
+    # ように段の行の形の外で書いた High を、軽い側に落とさない）。ここで数えるので、通常の結果・捨てた出力・DISCARDED の
+    # 数え方のどれでも同じになる。行は他と同じく上限の長さで切る（長い行で正規表現が遅くならないように）
+    if not (c["High"] or c["Medium"] or c["Low"] or loose or (none and not unlabeled)):
+        if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in outside):
+            loose = loose_high = True
     c["none"] = none
     c["loose"] = loose
     c["loose_high"] = loose_high
@@ -626,11 +633,7 @@ def devin_verdict(text):
         return "must-address", lv
     if lv["none"] and not lv["unlabeled"]:
         return "pass", lv
-    # 読めない出力でも、フェンスの外のどこかに High に寄せる単語（High・Critical・Blocker・P0・P1）があれば BLOCK にする
-    # （「Severity: High」「Risk: High.」「high severity」のように段の行の形の外で書いた High を、軽い側に落とさない）
-    if any(_devin_high_word(l) for l in _strip_fences(text.splitlines())):
-        lv["loose"] = lv["loose_high"] = True
-        return "block", lv
+    # 段の行の形の外で書いた High は、devin_levels が loose_high に数える（上の block になる）
     return None, lv
 
 
@@ -917,6 +920,9 @@ def cmd_devin_sandbox(a):
         if any(_sbx_under(h, p) for h in deny_read):
             sys.stderr.write("devin-sandbox: 読み取りを断る場所（HOME）そのものかその上を許し直そうとした\n")
             sys.exit(2)
+    if a.proxy_port is not None and not (1 <= a.proxy_port <= 65535):
+        sys.stderr.write("devin-sandbox: プロキシのポートが不正\n")
+        sys.exit(2)
     lit = " ".join("(literal %s)" % json.dumps(x) for x in names)
     with open(a.dst, "x", encoding="utf-8") as f:
         f.write("(version 1)\n(allow default)\n(deny process-exec)\n(allow process-exec %s)\n" % lit)
@@ -932,8 +938,13 @@ def cmd_devin_sandbox(a):
             sub = " ".join("(subpath %s)" % json.dumps(x) for x in dirs)
             f.write('(deny file-write*)\n(allow file-write* %s (literal "/dev/null") (literal "/dev/tty") '
                     '(regex #"^/dev/fd/") (literal "/dev/dtracehelper"))\n' % sub)
-            f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "*:443") '
-                    '(remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n')
+            if a.proxy_port:
+                # 手元のプロキシ（egress-proxy.py。許したホストの 443 番だけに中継する）のポートだけ。名前はプロキシが引くので
+                # DNS も許さない（シェルの組み込みの /dev/tcp で、ほかのホストへ直接つながせない）
+                f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "localhost:%d"))\n' % a.proxy_port)
+            else:
+                f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "*:443") '
+                        '(remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n')
         if deny_read:
             # 本物の HOME（秘密情報や元の作業ツリーがある）の読み取りを断り、要るものだけを後ろで許し直す
             # （SBPL は最後に当たった規則が効く）。HOME の外（/etc など）は読める
@@ -2209,6 +2220,7 @@ def main():
     psb.add_argument("--deny-read", action="append", default=[])
     psb.add_argument("--allow-read", action="append", default=[])
     psb.add_argument("--allow-read-file", action="append", default=[])
+    psb.add_argument("--proxy-port", type=int, default=None)
     psb.set_defaults(fn=cmd_devin_sandbox)
     pcg = sp.add_parser("codex-guard")
     pcg.add_argument("--config", required=True)
