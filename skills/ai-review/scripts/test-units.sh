@@ -1084,5 +1084,29 @@ if command -v sandbox-exec >/dev/null 2>&1 && [ -s "$T/sbx/r.sb" ]; then
 else
   echo "  SKIP sandbox-exec が無いので、読み取りの制限の実測を飛ばす"
 fi
+# gate（23 回目）: フェンスの中の Critical の集計も High。段の行の形の外で書いた High も BLOCK にする
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("No problems found.\n```\nCritical: 1 finding\n```\n")
+assert v == "block", ("fenced-critical", v, lv)
+for t in ("1. SQL injection in the login handler (app.py, line 12). **Severity**: High\n",
+          "The login handler has an injection. Risk: High.\n",
+          "There is an injection in app.py, high severity.\n"):
+    v, lv = gate.devin_verdict(t)
+    assert v == "block", ("loose-high", t, v, lv)
+v, lv = gate.devin_verdict("The login handler might be slow. Risk: Medium.\n")
+assert v is None, ("loose-medium", v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の Critical の集計と、段の行の形の外の High を BLOCK にする" || ng "gate（23 回目）: $out"
+# gate codex-guard: forced_login_method は --ignore-user-config で落ちるので止める
+printf 'forced_login_method = "chatgpt"\n' > "$T/cgf.toml"
+python3 -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: forced_login_method を通した" || ok "codex-guard: forced_login_method があれば止める"
+printf 'profile = "p"\n[profiles.p]\nforced_login_method = "api"\n' > "$T/cgf.toml"
+python3 -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: プロファイルの forced_login_method を通した" || ok "codex-guard: プロファイルで選んだ forced_login_method も止める"
+rm -f "$T/cgf.toml"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -773,7 +773,8 @@ tree_cfg_dir() {
 codex_real_cfg="${CODEX_HOME:-$HOME/.codex}"; codex_real_cfg="${codex_real_cfg%/}/config.toml"
 # 送り先の設定を確かめる（gate.py codex-guard）。見るのは利用者の config.toml と、Codex の動く場所（run_cwd）から / までの
 # プロジェクトの .codex/config.toml。どれも無ければ python なしで通す。あれば tomllib のある python（python3.14〜3.11、
-# python3 の順に、import tomllib が通る最初のもの。macOS の python3 は 3.9 で tomllib が無い）で読む。止めるなら理由を出して 1
+# python3 の順に、import tomllib が通る最初のもの。macOS の python3 は 3.9 で tomllib が無い）で読む。その python が
+# 無ければ止める。止めるなら理由を出して 1
 codex_guard() {
   local args=() d c p gp="" have=0
   [ -e "$codex_real_cfg" ] && have=1
@@ -788,41 +789,9 @@ codex_guard() {
     p="$(command -v "$c" 2>/dev/null)" || continue
     if "$p" -I -c 'import tomllib' 2>/dev/null; then gp="$p"; break; fi
   done
-  if [ -z "$gp" ]; then
-    # tomllib のある python（3.11 以上。推奨）が無ければ、行の形で控えめに確かめる。送り先を変えうる鍵（OpenAI 以外の
-    # model_provider・openai_base_url・chatgpt_base_url・forced_chatgpt_workspace_id・profile）が行のどこかに
-    # 鍵として現れたら止め、無ければ通す（model_provider は、行全体が model_provider = "openai" のときだけ通す）
-    local f rc store="" o; local -a fs=()
-    [ -e "$codex_real_cfg" ] && fs+=("$codex_real_cfg")
-    for f in ${args[@]+"${args[@]}"}; do [ "$f" = --project ] || fs+=("$f"); done
-    for f in "${fs[@]}"; do
-      [ -f "$f" ] && [ -r "$f" ] || { echo "Codex の設定（${f}）を読めない（tomllib のある python 3.11 以上も無い）"; return 1; }
-      # awk 1 つで最後まで読む（grep -q のパイプは、一致した時点で上流が SIGPIPE で終わり、pipefail の下で「一致なし」になる）。
-      # 終了コード: 0 は一致なし、10 は鍵の行がある、11 は保存方式が知らない値、それ以外は検査の失敗（どれも 0 以外は止める）。
-      # 鍵は引用符（" と '）で囲んだ形も見る。保存方式（cli_auth_credentials_store）は利用者の設定の最上位（最初の表の前）の
-      # 行だけから取り、標準出力に出す
-      o="$(CG_RE='(^|[^A-Za-z0-9_])["'"'"']?(model_provider|openai_base_url|chatgpt_base_url|forced_chatgpt_workspace_id|profile)["'"'"']?[[:space:]]*=' \
-           CG_OK='^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"openai"[[:space:]]*$' \
-           CG_ST='^[[:space:]]*cli_auth_credentials_store[[:space:]]*=' CG_USER="$([ "$f" = "$codex_real_cfg" ] && echo 1)" \
-           awk 'BEGIN { bad = 0; top = 1; st = "" }
-                /^[[:space:]]*\[/ { top = 0 }
-                $0 ~ ENVIRON["CG_OK"] { next }
-                $0 ~ ENVIRON["CG_RE"] { bad = 1 }
-                ENVIRON["CG_USER"] == "1" && top && $0 ~ ENVIRON["CG_ST"] {
-                  v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*(#.*)?$/, "", v)
-                  if (v == "\"file\"" || v == "\"keyring\"" || v == "\"auto\"" || v == "\"ephemeral\"") { gsub(/"/, "", v); st = v } else { st = "?" }
-                }
-                END { if (bad) exit 10; if (st == "?") exit 11; if (st != "") print st; exit 0 }' "$f")"; rc=$?
-      case "$rc" in
-        0) [ -n "$o" ] && store="$o" ;;
-        10) echo "Codex の設定（${f}）に送り先を変えうる鍵の行がある（tomllib のある python 3.11 以上が無いので、行の形で控えめに確かめた）"; return 1 ;;
-        11) echo "Codex の設定（${f}）の cli_auth_credentials_store が読めない値（tomllib のある python 3.11 以上が無いので、行の形で確かめた）"; return 1 ;;
-        *) echo "Codex の設定（${f}）を確かめられない（行の検査が失敗した。tomllib のある python 3.11 以上も無い）"; return 1 ;;
-      esac
-    done
-    [ -n "$store" ] && echo "$store"
-    return 0
-  fi
+  # tomllib のある python（3.11 以上）が無ければ起動しない。行の形の検査では、TOML の書き方（引用符の鍵・複数行・
+  # 表の中の鍵）を読み落としうるため（DESIGN-v3.md の 2026-12-08 の追記）
+  [ -n "$gp" ] || { echo "Codex の設定の送り先を確かめられない（tomllib のある python 3.11 以上が無い）"; return 1; }
   "$gp" -I "$gate_py" codex-guard --config "$codex_real_cfg" ${args[@]+"${args[@]}"} 2>/dev/null
 }
 start_codex() {
@@ -846,15 +815,19 @@ start_codex() {
     file|keyring|auto|ephemeral) auth=(-c "cli_auth_credentials_store=\"$why\"") ;;
     *) echo "UNAVAILABLE $name (codex disabled: 認証の保存方式を読めない)" >> "$status"; return ;;
   esac
+  # シェルに渡す環境変数は core（PATH・HOME など）だけ、ウェブ検索は使わせない。利用者・プロジェクトの .rules を
+  # 読ませず（--ignore-rules）、セッションの記録も残さない（--ephemeral）
   if [ "$mode" = "local" ]; then
     run_bg "$name" "$codex_bin" exec review --ignore-user-config --uncommitted --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
+        -c 'shell_environment_policy.inherit="core"' -c 'web_search="disabled"' --ignore-rules --ephemeral \
         ${auth[@]+"${auth[@]}"} -o "$out/$name.last"
   else
     [ -n "$base" ] || { echo "base ref not found for codex --base" >> "$status"; }
     # 比較元は、秘密情報の判定に使ったのと同じ SHA を渡す（名前を渡すと、その間の fetch で範囲がずれる）
     run_bg "$name" "$codex_bin" exec review --ignore-user-config --base "${base_sha:-$base}" --skip-git-repo-check \
         -m "$model" -c model_reasoning_effort="\"$CODEX_EFFORT\"" -c sandbox_mode="\"read-only\"" -c notify=[] -c project_doc_max_bytes=0 \
+        -c 'shell_environment_policy.inherit="core"' -c 'web_search="disabled"' --ignore-rules --ephemeral \
         ${auth[@]+"${auth[@]}"} -o "$out/$name.last"
   fi
 }
@@ -1026,6 +999,7 @@ devin_make_copy() {
     # 一覧は一時ファイルに取り、git の終了コードを確かめてから写す（プロセス置換の中の失敗は見えず、欠けたコピーになる）。
     # 秘密情報の判定と同じ除外規則（グローバルの excludesFile も）で取る
     git -C "$repo_top" -c core.fsmonitor=false ls-files -o --exclude-standard -z > "$d/untracked.lst" 2>>"$log" || return 1
+    : > "$d/copied.lst" || return 1   # 実際に写した名前（NUL 区切り）。コピーの再検査で、除外規則に関係なく数える
     while IFS= read -r -d '' f; do
       case "/$f/" in */.review-reports/*) continue ;; esac
       if [ -n "$out_rel" ]; then case "$f/" in "$out_rel"/*) continue ;; esac; fi
@@ -1058,6 +1032,7 @@ sys.exit(1 if os.path.isabs(t) or r == ".." or r.startswith("../") else 0)' "$f"
       else
         mkdir -p "$ws/$(dirname "$f")" && cp -p "$repo_top/$f" "$ws/$f" || return 1
       fi
+      printf '%s\0' "$f" >> "$d/copied.lst" || return 1
     done < "$d/untracked.lst"
     # 写した未追跡のリンクを、コピーが出来てから実際に解決する（途中のリンクをたどってコピーの外を指すものがあれば切り替える）
     if [ ${#links[@]} -gt 0 ]; then
@@ -1218,9 +1193,11 @@ devin_cfg_above() {
   done
   return 1
 }
-# Devin のコピー（--local）の差分と未追跡のファイルに、秘密情報のファイルが何件あるかを出す（判定できなければ ?）。<コピー>
+# Devin のコピー（--local）の差分と未追跡のファイルに、秘密情報のファイルが何件あるかを出す（判定できなければ ?）。
+# <木> [<写した未追跡の一覧（NUL 区切り）>]。一覧を渡すと、木の中の除外規則に関係なく、その名前も数える
 devin_copy_secrets() {
-  local j
+  local j extra=()
+  [ -n "${2:-}" ] && extra=(--extra-files "$2")
   # プロジェクトの秘密情報のルールは、元の作業ツリーのものを当てる（ルールのファイルが ignore されていると、コピーには入らない）
   # fsmonitor だけを打ち消す（グローバルの core.fsmonitor=true だと、コピーの .git にデーモンのソケットができて一覧を
   # 確かめられなくなる）。グローバルの excludesFile は秘密情報の判定とそろえたいので、GIT_CONFIG_GLOBAL は外さない
@@ -1228,7 +1205,8 @@ devin_copy_secrets() {
   local n="${GIT_CONFIG_COUNT:-0}"
   case "$n" in ''|*[!0-9]*) echo "?"; return ;; esac
   j="$( cd "$1" && env GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=core.fsmonitor" "GIT_CONFIG_VALUE_$n=false" \
-        "$script_dir/escalation-check.sh" --local --no-size --local-rules "$repo_top/.ai-review/escalation-rules.local.txt" 2>/dev/null )" || { echo "?"; return; }
+        "$script_dir/escalation-check.sh" --local --no-size --local-rules "$repo_top/.ai-review/escalation-rules.local.txt" \
+        ${extra[@]+"${extra[@]}"} 2>/dev/null )" || { echo "?"; return; }
   printf '%s' "$j" | "$py" -I -c 'import json, sys
 try:
     sp = json.load(sys.stdin).get("secret_paths")
@@ -1415,7 +1393,7 @@ prep_devin() {
   # --local: 秘密情報の判定の後（認証の確認の待ちの間など）に足された秘密情報のファイルが、コピーに入っていないかを
   # コピーそのもので確かめる。あるか確かめられなければ、Devin も切り替え先の Codex も起動しない（どちらも外部モデル）
   if [ "$mode" = "local" ]; then
-    c="$(devin_copy_secrets "$ws")"
+    c="$(devin_copy_secrets "$ws" "$d/copied.lst")"
     if [ "$c" != "0" ]; then
       echo "UNAVAILABLE $name (devin disabled: Devin のコピーに秘密情報のファイルがある、または確かめられない（${c}）。Codex にも切り替えない)" >> "$status"
       eval "dvst_$v=skip"; return

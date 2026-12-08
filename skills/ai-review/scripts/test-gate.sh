@@ -131,7 +131,7 @@ grep -q -- 'exec review --ignore-user-config --uncommitted' .review-reports/r1lc
 printf 'cli_auth_credentials_store = "keyring"\n' > "$CODEX_HOME/config.toml"
 run --out .review-reports/r1lcs --local --no-devin; run --out .review-reports/r1cs --no-devin
 rm -f "$CODEX_HOME/config.toml"
-grep -q -- '--uncommitted .*-c cli_auth_credentials_store="keyring"' .review-reports/r1lcs/codex-review.md && grep -q -- '--base .*-c cli_auth_credentials_store="keyring"' .review-reports/r1cs/codex-review.md && ok "認証の保存方式は、--local と branch のどちらの Codex にも -c で渡す" || ng "保存方式の引き継ぎ: $(grep -o 'exec review.*' .review-reports/r1lcs/codex-review.md | head -1 | cut -c1-300)"
+grep -q -- '--uncommitted .*-c shell_environment_policy.inherit="core" -c web_search="disabled" --ignore-rules --ephemeral' .review-reports/r1lcs/codex-review.md && grep -q -- '--uncommitted .*-c cli_auth_credentials_store="keyring"' .review-reports/r1lcs/codex-review.md && grep -q -- '--base .*-c cli_auth_credentials_store="keyring"' .review-reports/r1cs/codex-review.md && ok "認証の保存方式は、--local と branch のどちらの Codex にも -c で渡す" || ng "保存方式の引き継ぎ: $(grep -o 'exec review.*' .review-reports/r1lcs/codex-review.md | head -1 | cut -c1-300)"
 grep -qx 'c.txt' .review-reports/r1l/changed-files.txt && ok "--local の変更ファイルに未追跡を含む" || ng "未追跡が一覧に無い"
 : > empty.txt; printf '\n\n' > nl.txt
 run --out .review-reports/r1e --local
@@ -1553,6 +1553,12 @@ printf '.env\n' > "$T/gx21"; printf '[core]\n\texcludesFile = %s\n' "$T/gx21" > 
 GIT_CONFIG_GLOBAL="$T/gcfg21" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0=/dev/null run --local --out .review-reports/dvsec2
 rm -f .env
 grep -q '^UNAVAILABLE devin-review (devin disabled: Devin のコピーに秘密情報' .review-reports/dvsec2/status.txt && ! grep -q '^started devin' .review-reports/dvsec2/status.txt && ok "コピーの再判定は、呼び出し元が環境変数で渡した git の設定を保つ" || ng "dvsec2: $(cat .review-reports/dvsec2/status.txt)"
+# コピーの再判定は、git の除外の設定にかかわらず、実際にコピーへ写したファイルを見る（元のリポジトリの設定で除外を
+# 外した .env は写るが、コピーの側ではグローバルの除外で見えなくなる形）
+printf 'TOKEN=x\n' > .env; G config core.excludesFile /dev/null
+GIT_CONFIG_GLOBAL="$T/gcfg21" run --local --out .review-reports/dvsec3
+G config --unset core.excludesFile; rm -f .env
+grep -q '^UNAVAILABLE devin-review (devin disabled: Devin のコピーに秘密情報' .review-reports/dvsec3/status.txt && ! grep -q '^started devin' .review-reports/dvsec3/status.txt && ok "コピーの再判定は、実際に写した未追跡のファイルを除外の設定にかかわらず見る" || ng "dvsec3: $(cat .review-reports/dvsec3/status.txt)"
 # devin auth status を動かす前に、一時フォルダの上の設定のディレクトリを確かめる（認証の確認をそこで動かさない）
 mkdir -p "$T/tw/.agents" "$T/tw/tmp"; rm -f "$T/fake-auth.log"
 TMPDIR="$T/tw/tmp" XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvtw >/dev/null 2>&1
@@ -1743,6 +1749,8 @@ grep -q -- 'review --ignore-user-config ' "$T/cx-args.log" 2>/dev/null && ok "Co
 [ "$(cat "$T/cx-home.log" 2>/dev/null)" = "$T/cxreal" ] && ok "CODEX_HOME は変えない（認証は本物の場所と錠を Codex 自身が使う）" || ng "cxa: CODEX_HOME=$(cat "$T/cx-home.log" 2>/dev/null)"
 [ -z "$(find "$TMPDIR" -maxdepth 1 -name 'ai-review-codex.*' 2>/dev/null)" ] && ! grep -q '^WARN.*auth.json' .review-reports/cxa/status.txt && ok "一時の CODEX_HOME を作らず、auth.json の書き戻しもしない" || ng "cxa: 一時フォルダか WARN が残る"
 grep -q 'mcp_servers' "$T/cx-args.log" 2>/dev/null && ng "効かない -c mcp_servers={} を付けた" || ok "効かない -c mcp_servers={} は付けない"
+# --ignore-user-config で落ちる利用者の制限を、起動の引数で補う（環境変数の引き継ぎ・Web 検索・ルールのファイル・セッションの保存）
+grep -q -- '-c shell_environment_policy.inherit="core"' "$T/cx-args.log" && grep -q -- '-c web_search="disabled"' "$T/cx-args.log" && grep -q -- ' --ignore-rules' "$T/cx-args.log" && grep -q -- ' --ephemeral' "$T/cx-args.log" && ok "Codex に環境変数の引き継ぎ（core）・Web 検索の停止・--ignore-rules・--ephemeral を渡す" || ng "cxa の引数: $(cat "$T/cx-args.log" 2>/dev/null)"
 # --ignore-user-config は提供元の設定も無視するので、OpenAI 以外へ送る設定が効いていれば起動しない
 if [ -n "$TOMLPY" ]; then
 cxcfg(){ printf '%s\n' "$2" > "$T/cxreal/config.toml"; cxrun "$1"; }
@@ -1785,38 +1793,18 @@ else echo "  SKIP tomllib のある python が無いので、提供元の判定�
 # tomllib の無い python3（macOS の 3.9 など）しか無ければ、設定を確かめられないので起動しない。python3.11 以上があればそれで確かめる
 mkdir -p "$T/fpy"; cp "$T/fcx/codex" "$T/fpy/codex"; ln -sf "$(command -v git)" "$T/fpy/git"
 printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *"import tomllib"*|*codex-guard*) echo "No module named tomllib" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$(command -v python3)" > "$T/fpy/python3"; chmod +x "$T/fpy/python3"
-# tomllib のある python が無ければ、行の形で控えめに確かめる（送り先の鍵の行があれば止め、無ければ通す）
-printf 'model = "gpt-6.2-sol"\nmodel_provider = "openai"\n[model_providers.azure]\nname = "Azure"\n[mcp_servers.x]\ncommand = "x"\n' > "$T/cxreal/config.toml"
-rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy0 >/dev/null 2>&1
-grep -q '^ok codex-review' .review-reports/cxpy0/status.txt && [ -s "$T/cx-args.log" ] && ok "tomllib のある python が無くても、送り先の鍵の行が無ければ Codex を起動する" || ng "cxpy0: $(grep codex .review-reports/cxpy0/status.txt)"
-for k in 'model_provider = "azure"' 'openai_base_url = "https://example.invalid"' 'profile = "w"' '[profiles.w]
-model_provider = "azure"'; do
+# tomllib のある python が無ければ、Codex の設定のファイルが 1 つでもあれば起動しない（行の形では、引用符やエスケープの鍵を
+# 正しく読めない）。設定のファイルが無ければ、python なしで起動する
+for k in 'model = "gpt-6.2-sol"' 'model_provider = "openai"' '"model_provider" = "azure"' 'cli_auth_credentials_store = "keyring"'; do
   printf '%s\n' "$k" > "$T/cxreal/config.toml"
   rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy1 >/dev/null 2>&1
-  grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy1/status.txt && [ ! -e "$T/cx-args.log" ] && ok "tomllib のある python が無いとき、行の検査で送り先の鍵（$(echo "$k" | tail -1 | cut -d' ' -f1)）を見つけたら止める" || ng "cxpy1 [$k]: $(grep codex .review-reports/cxpy1/status.txt)"
+  grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy1/status.txt && [ ! -e "$T/cx-args.log" ] && ok "tomllib のある python が無いとき、設定のファイル（${k%% *}）があれば Codex を起動しない" || ng "cxpy1 [$k]: $(grep codex .review-reports/cxpy1/status.txt)"
 done
+rm -f "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy0 >/dev/null 2>&1
+grep -q '^ok codex-review' .review-reports/cxpy0/status.txt && [ -s "$T/cx-args.log" ] && ok "tomllib のある python が無くても、設定のファイルが無ければ Codex を起動する" || ng "cxpy0: $(grep codex .review-reports/cxpy0/status.txt)"
+# python3 に tomllib が無くても、python3.11 以上があればそれで読む（選んでいないプロファイルの model_provider は通る）
 if [ -n "$TOMLPY" ]; then
-# 行の検査は最後まで読む（先頭近くの鍵の後に大きなファイルが続いても、SIGPIPE で「一致なし」にしない）
-{ printf 'model_provider = "azure"\n'; i=0; while [ $i -lt 20000 ]; do printf '[projects."/work/repo-%d"]\ntrust_level = "trusted"\n' $i; i=$((i+1)); done; } > "$T/cxreal/config.toml"
-rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy3 >/dev/null 2>&1
-grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy3/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査は、先頭の鍵の後に大きなファイルが続いても止める" || ng "cxpy3: $(grep codex .review-reports/cxpy3/status.txt)"
-# リテラルの鍵（'profile' = …）も見つける
-printf "'profile' = \"w\"\n" > "$T/cxreal/config.toml"
-rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy4 >/dev/null 2>&1
-grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy4/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査は、引用符 ' で囲んだ鍵も見つける" || ng "cxpy4: $(grep codex .review-reports/cxpy4/status.txt)"
-# 検査そのものが失敗したら（読めない）、一致なしとみなさず止める
-rm -f "$T/cxreal/config.toml"; mkdir -p "$T/cxreal/config.toml"
-rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy5 >/dev/null 2>&1
-rmdir "$T/cxreal/config.toml"
-grep -q '^UNAVAILABLE codex-review (codex disabled:' .review-reports/cxpy5/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査が失敗したら、Codex を起動しない" || ng "cxpy5: $(grep codex .review-reports/cxpy5/status.txt)"
-# 認証の保存方式（cli_auth_credentials_store）は、行の検査の経路でも -c で引き継ぐ。知らない値なら止める
-printf 'cli_auth_credentials_store = "keyring"\n[profiles.x]\ncli_auth_credentials_store = "file"\n' > "$T/cxreal/config.toml"
-rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxst1 >/dev/null 2>&1
-grep -q -- '-c cli_auth_credentials_store="keyring"' "$T/cx-args.log" 2>/dev/null && ok "行の検査の経路でも、最上位の認証の保存方式を -c で引き継ぐ" || ng "cxst1: $(cat "$T/cx-args.log" 2>/dev/null) $(grep codex .review-reports/cxst1/status.txt)"
-printf 'cli_auth_credentials_store = "bogus"\n' > "$T/cxreal/config.toml"
-rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxst2 >/dev/null 2>&1
-grep -q '^UNAVAILABLE codex-review (codex disabled:' .review-reports/cxst2/status.txt && [ ! -e "$T/cx-args.log" ] && ok "行の検査の経路でも、知らない保存方式なら止める" || ng "cxst2: $(grep codex .review-reports/cxst2/status.txt)"
-# 行の検査なら止まる（選んでいないプロファイルの model_provider）が、tomllib で読めば通る形
 printf '[profiles.x]\nmodel_provider = "azure"\n' > "$T/cxreal/config.toml"
 ln -sf "$TOMLPY" "$T/fpy/python3.11"
 rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy2 >/dev/null 2>&1

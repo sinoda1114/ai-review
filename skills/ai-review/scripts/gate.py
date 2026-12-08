@@ -397,6 +397,8 @@ _DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.
 # （- High: 0 issues、- Medium: None found、- Low: 0 findings。「no input validation …」のような指摘は集計にしない）
 _DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|zero|no)"
                             r"(?:\s+(?:issues?|problems?|findings?|items?|found|identified|reported|detected))*\.?", re.I)
+# High に寄せる段の語の集計の行（Critical: 1 finding、| P1 | 2 |）
+_DEVIN_HIGH_COUNT = re.compile(r"^[\s*_`|#>-]*(critical|blocker|p0|p1)\b[*_`\])]*\s*[:：|]\s*[*_`]*(\d+)", re.I)
 _DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
 # 1 行の長さの上限（位置の正規表現が長い行で詰まらないように。指摘の行はこれより十分短い）
 _DEVIN_MAX_LINE = 2000
@@ -545,12 +547,17 @@ def devin_levels(text):
             sev, summary, tail = devin_line_info(l)
             if _DEVIN_ANY_HEADING.match(l):
                 fhead = _devin_heading_sev(l)
+            hc = _DEVIN_HIGH_COUNT.match(l)
+            if hc and int(hc.group(2)) > 0:
+                # Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding）。フェンスの外では _DEVIN_LOOSE が High にする
+                loose = loose_high = True
+                continue
             if summary:
                 # 集計の行（High: 1 finding）。外と同じく、件数が 1 以上なら読めない形の指摘として数える
                 m = re.search(r"\d+", tail)
                 if m and int(m.group()) > 0:
                     loose = True
-                    loose_high = loose_high or bool(re.search(r"high", l, re.I))
+                    loose_high = loose_high or bool(_DEVIN_HIGH_WORD.search(l))  # Critical・Blocker・P0・P1 も High（フェンスの内外で同じ）
                 continue
             if sev and devin_loc(l, tail)[1] is not None:
                 loose = True
@@ -577,7 +584,7 @@ def devin_levels(text):
             m = re.search(r"\d+", tail)
             if m and int(m.group()) > 0:
                 loose = True
-                loose_high = loose_high or bool(re.search(r"high", l, re.I))
+                loose_high = loose_high or bool(_DEVIN_HIGH_WORD.search(l))  # Critical・Blocker・P0・P1 も High（フェンスの内外で同じ）
             continue
         if sev:
             c[sev] += 1
@@ -619,6 +626,11 @@ def devin_verdict(text):
         return "must-address", lv
     if lv["none"] and not lv["unlabeled"]:
         return "pass", lv
+    # 読めない出力でも、フェンスの外のどこかに High に寄せる単語（High・Critical・Blocker・P0・P1）があれば BLOCK にする
+    # （「Severity: High」「Risk: High.」「high severity」のように段の行の形の外で書いた High を、軽い側に落とさない）
+    if any(_devin_high_word(l) for l in _strip_fences(text.splitlines())):
+        lv["loose"] = lv["loose_high"] = True
+        return "block", lv
     return None, lv
 
 
@@ -802,7 +814,8 @@ def devin_tmp_unsafe(path):
 # 送り先を選んだつもりのリポジトリなので断る。
 # 止めるときは理由を 1 行出して終了コード 1。設定のファイルが 1 つも無ければ通す（既定の OpenAI）。
 # 通すときは、利用者の設定の最上位の cli_auth_credentials_store（file・keyring・auto・ephemeral）があれば 1 行で出す
-CODEX_SEND_KEYS = ("openai_base_url", "chatgpt_base_url", "forced_chatgpt_workspace_id")
+# forced_login_method も --ignore-user-config で落ちる（利用者が決めたログインの方式を守れない）ので、同じく止める
+CODEX_SEND_KEYS = ("openai_base_url", "chatgpt_base_url", "forced_chatgpt_workspace_id", "forced_login_method")
 CODEX_STORES = ("file", "keyring", "auto", "ephemeral")
 
 

@@ -9,6 +9,8 @@
 #     --local-rules  プロジェクト追記（既定: $PWD/.ai-review/escalation-rules.local.txt、無ければ無視）
 #     --head <rev>   branch の判定で、HEAD の代わりに判定するコミット（既定: HEAD）。レビューする SHA を渡す
 #                    （元の作業ツリーの HEAD が途中で変わっても、判定とレビューの対象をそろえる）
+#     --extra-files <file>  --local で、未追跡の一覧に足す名前（NUL 区切り。ignore の設定に関係なく数える）。
+#                    Devin のコピーの再検査で、実際に写した名前を渡す（コピーの中の除外規則で漏れないように）
 #     --no-size      規模（max_files / max_added）では昇格させない。同じブランチの 2 周目以降に使う
 #                    （規模による深掘りは 1 周目で済んでいる。DESIGN-v3.md §10）
 #
@@ -26,6 +28,7 @@ base=""
 mode="branch"
 no_size=false
 head=HEAD
+extra_files=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -35,6 +38,7 @@ while [ $# -gt 0 ]; do
     --local-rules) local_rules="$2"; shift 2 ;;
     --no-size) no_size=true; shift ;;
     --head) head="$2"; shift 2 ;;
+    --extra-files) extra_files="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -110,6 +114,12 @@ else
   t_ix="$(names_z diff --cached --name-only "$cmp")" || git_fail "git diff --cached --name-only HEAD"
   tracked="$(printf '%s\n%s\n' "$t_wt" "$t_ix" | awk 'NF && !seen[$0]++')"
   untracked="$(names_z ls-files --others --exclude-standard)" || git_fail "git ls-files --others"
+  if [ -n "$extra_files" ]; then
+    # 足す名前も NUL 区切りで読む。読めないか、改行を含む名前があれば（1 行に表せない）判定失敗にする
+    [ -f "$extra_files" ] && [ -r "$extra_files" ] || git_fail "--extra-files の読み取り"
+    [ "$(LC_ALL=C tr -cd '\n' < "$extra_files" | wc -c | tr -d ' ')" = 0 ] || git_fail "--extra-files の読み取り"
+    untracked="$(printf '%s\n%s\n' "$untracked" "$(LC_ALL=C tr '\0' '\n' < "$extra_files")" | awk 'NF && !seen[$0]++')"
+  fi
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
   # 追加行は、ステージ済み（index と HEAD の差）と作業ツリー（作業ツリーと HEAD の差）を合わせて取る
   # （ステージした後に作業ツリーだけ HEAD に戻した変更も、Devin のコピーには index として入る）

@@ -49,12 +49,12 @@ check claude 必須 "Claude Code CLI。自前観点のレビュアーを動か�
 check devin 任意 "Devin CLI（SWE-2.1）。二重レビューのもう一方。無いと Codex に切り替える。devin auth login でログインしておく"
 check codex 任意 "Codex CLI。Devin を使えないときの切り替え先。Devin も Codex も無いと Claude 側だけになり、毎回「未取得」の項目が付く"
 [ $missing -eq 0 ] || { echo "必須のコマンドが足りないため中断します" >&2; exit 1; }
-# Codex の送り先の設定は tomllib（python 3.11 以上）で確かめる。無ければ行の形で控えめに確かめる（止まりやすい）
+# Codex の送り先の設定は tomllib（python 3.11 以上）で確かめる。設定のファイルがあって無ければ、Codex を起動しない
 has_tomllib=0
 for c in python3.14 python3.13 python3.12 python3.11 python3; do
   command -v "$c" >/dev/null 2>&1 && "$c" -I -c 'import tomllib' 2>/dev/null && { has_tomllib=1; break; }
 done
-[ $has_tomllib -eq 1 ] || echo "  注意 tomllib のある python（3.11 以上）が見つかりません（推奨。Codex の設定の送り先を行の形で控えめに確かめるので、Codex を起動しないことがある）"
+[ $has_tomllib -eq 1 ] || echo "  注意 tomllib のある python（3.11 以上）が見つかりません（Codex の設定のファイル（config.toml）があると、送り先を確かめられないので Codex を起動しません）"
 
 case "$HOME" in
   /*) ;;
