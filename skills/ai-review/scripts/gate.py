@@ -312,8 +312,11 @@ _DEVIN_LOOSE = re.compile(r"\[(?P<a>high|medium|low)\]|\((?P<b>high|medium|low)\
                           r"\b(?:critical|blocker)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b))", re.I)
 
 
-# 段の行の後ろ（理由の部分）で数える段の語。散文の「high:」や位置（config/high:12）は数えない
-_DEVIN_LOOSE_TAG = re.compile(r"\[(high|medium|low)\]|\((high|medium|low)\)|\*\*(high|medium|low)\*\*", re.I)
+# 段の行の後ろ（理由の部分）で数える段の語。散文の「high:」や位置（config/high:12）は数えない。
+# High に寄せる語（Critical・Blocker・P0・P1）の括弧・太字も数える（行頭が [Medium] でも、同じ行の [Critical] を落とさない）
+_DEVIN_LOOSE_TAG = re.compile(r"\[(high|medium|low|critical|blocker|p0|p1)\]|\((high|medium|low|critical|blocker|p0|p1)\)|"
+                              r"\*\*(high|medium|low|critical|blocker|p0|p1)\*\*", re.I)
+_DEVIN_HIGH_WORDS = ("high", "critical", "blocker", "p0", "p1")
 
 
 # インラインコード（`…`）。理由の中で段の語を引用しただけ（`[High]` というタグ…）は数えない
@@ -333,7 +336,7 @@ def _devin_loose_tag(tail):
     found = high = False
     for mm in _DEVIN_LOOSE_TAG.finditer(tail):
         found = True
-        if (mm.group(1) or mm.group(2) or mm.group(3)).lower() == "high":
+        if (mm.group(1) or mm.group(2) or mm.group(3)).lower() in _DEVIN_HIGH_WORDS:
             high = True
     return found, high
 
@@ -1020,6 +1023,13 @@ def summarize(run):
                 "source": "discarded:" + name, "file": "", "line": None, "tier": tier,
                 "severity": "High" if lv["loose_high"] else "Medium",
                 "summary": "捨てた %s の実行（%s）の出力に、決めた形ではない段の書き方がある。生出力（%s.failed.md）を読んで書き起こす" % (name, reason, name),
+            })
+        elif lv["unlabeled"]:
+            # 段の無い path:line の行（段を付け忘れた指摘かもしれない）。通常の結果と同じく、捨てた出力でも原文を確かめさせる
+            raise_to("must-address")
+            auto_items.append({
+                "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                "summary": "捨てた %s の実行（%s）の出力に、段の無い path:line の行がある。生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
             })
     for name, w in why.items():
         if read(os.path.join(run, name + ".md")).strip():

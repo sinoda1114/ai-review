@@ -768,5 +768,27 @@ for sub in "diff" "ls-files"; do
     [ $rc34 -eq 2 ] && printf '%s' "$o34" | grep -q '"error"' && ! printf '%s' "$o34" | grep -q '"secret_paths"' && ok "escalation-check ${m}: git ${sub} が失敗したら判定失敗（error）を返す" || ng "git ${sub} の失敗（${m}）: rc=$rc34 $o34"
   done
 done
+# gate: 行頭の [Medium] の後ろの、同じ行の [Critical] / [P1] も High として数える（コードの引用は数えない）
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+for t, w in [("[Medium] a.py:1 検証していない [Critical] b.py:2 SQL injection", "block"),
+             ("[Medium] a.py:1 検証していない [P1] b.py:2 認証の抜け", "block"),
+             ("[Low] a.py:1 typo (Blocker) b.py:2 x", "block"),
+             ("[Medium] a.py:1 `[Critical]` という印を出力している", "must-address")]:
+    v = gate.devin_verdict(t)[0]
+    if v != w:
+        bad.append((t, v, w))
+print("ok" if not bad else bad)
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: 行頭の段の後ろの、同じ行の Critical・P1 も High として数える" || ng "gate（14 回目・同じ行の High 相当）: $out"
+# gate: 捨てた Devin の出力が、段の無い path:line の行だけでも、原文を確かめる項目を残す
+d="$T/dv-unl"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
+printf -- '- src/a.py:3 入力を検証していない\n' > "$d/devin-review.failed.md"
+printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"]=="discarded:devin-review" for i in d["auto_items"]), d' 2>/dev/null && ok "捨てた Devin の出力の段の無い path:line の行も、確かめる項目にする" || ng "dv-unl: $(python3 "$GP" summary --run "$d")"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
