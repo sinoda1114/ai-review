@@ -802,5 +802,10 @@ first_start = min(blk.index(k) for k in ("start_own own-review ", "launch_devin 
 for n in ("devin-review", "devin-deep"):
     assert blk.index("seal_devin " + n) < first_start, n
 PY
+echo "33. Devin（15 回目の指摘）"
+# escalation-check --local: まだコミットの無いリポジトリでは空の木と比べる（判定失敗にしない）
+r35="$T/r35"; mkdir -p "$r35" && ( cd "$r35" && git init -q -b main && echo 'eval(x)' > a.js && G add a.js && printf 'K=1\n' > .env ) >/dev/null 2>&1
+o35="$(cd "$r35" && bash "$ESC" --local 2>/dev/null)"; rc35=$?
+[ $rc35 -eq 0 ] && printf '%s' "$o35" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);assert ".env" in d["secret_paths"] and d["files"]==2 and any("eval" in r for r in d["reasons"]), d' 2>/dev/null && ok "--local の判定は、コミットの無いリポジトリでは空の木と比べる" || ng "コミットの無いリポジトリ: rc=$rc35 $o35"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
