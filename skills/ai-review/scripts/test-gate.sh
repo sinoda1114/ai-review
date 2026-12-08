@@ -44,6 +44,11 @@ export AI_REVIEW_DRY_SLEEP=0
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
 # Codex の本物の CODEX_HOME（config.toml の提供元の判定）にも触れない
 export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
+# sandbox-exec の無い環境（Linux など）では、Devin の起動を前提にするダミー実行のために、包まずに起動する偽物を置く
+# （sandbox-exec が無いときに Codex に切り替えることは、PATH を指定した別のケースで確かめる）
+if ! command -v sandbox-exec >/dev/null 2>&1; then
+  mkdir -p "$T/fsbx" && printf '#!/bin/sh\nshift 2; exec "$@"\n' > "$T/fsbx/sandbox-exec" && chmod +x "$T/fsbx/sandbox-exec" && export PATH="$T/fsbx:$PATH"
+fi
 # ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない
 HANG=$((7000000 + $$)); export AI_REVIEW_DRY_HANG=$HANG
 
@@ -1409,7 +1414,7 @@ st=.review-reports/dvfake/status.txt
 # Devin は sandbox-exec で包み、Devin 本体（と、レビューでは門番の git に至るまで）のほかはプログラムを起動させない
 dvreal="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/fbd/devin")"
 sb_rev="$(grep -l 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"; sb_only="$(grep -L 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"
-[ -n "$sb_rev" ] && grep -qx '(deny process-exec)' "$sb_rev" && grep -qF "(literal \"$dvreal\")" "$sb_rev" && grep -qF '(literal "/bin/bash")' "$sb_rev" && ! grep -qF '/bin/zsh' "$sb_rev" && ok "レビューの Devin のプロファイルは、プログラムの起動を断り、devin の実体・bash・門番の git だけを許す" || ng "レビューのプロファイル: $(cat "$sb_rev" 2>/dev/null)"
+[ -n "$sb_rev" ] && grep -qx '(deny process-exec)' "$sb_rev" && grep -qF "(literal \"$dvreal\")" "$sb_rev" && grep -qF '(literal "/bin/bash")' "$sb_rev" && ! grep -qF '/bin/zsh' "$sb_rev" && grep -qx '(deny file-write\*)' "$sb_rev" && grep -qx '(deny network-outbound)' "$sb_rev" && grep -qx '(deny file-write\*)' "$sb_only" && ok "Devin のプロファイルは、プログラムの起動を断り（devin の実体・bash・門番の git だけを許す）、書き込みを一時フォルダに、通信を 443 と DNS に絞る" || ng "レビューのプロファイル: $(cat "$sb_rev" 2>/dev/null)"
 [ -n "$sb_only" ] && grep -qx '(deny process-exec)' "$sb_only" && grep -qF "(literal \"$dvreal\")" "$sb_only" && ! grep -qF '/bin/sh' "$sb_only" && ok "auth status・plugins list の Devin のプロファイルは devin の実体だけを許す" || ng "devin だけのプロファイル: $(cat "$sb_only" 2>/dev/null)"
 grep -q 'dvbin/devin --model swe-2-1-high ' "$T/fake-sbx.log" 2>/dev/null && grep -q 'dvbin/devin plugins list --process-model in-process' "$T/fake-sbx.log" && grep -q 'dvbin/devin auth status' "$T/fake-sbx.log" && ok "レビュー・auth status・plugins list の devin を sandbox-exec で包んで起動する" || ng "sandbox-exec で包んでいない: $(cat "$T/fake-sbx.log" 2>/dev/null | cut -c1-200)"
 # sandbox-exec が無ければ Devin を起動せず Codex に切り替える
@@ -1538,6 +1543,11 @@ printf 'TOKEN=x\n' > .env
 run --local --out .review-reports/dvsec
 rm -f .env
 grep -q '^UNAVAILABLE devin-review (devin disabled: Devin のコピーに秘密情報' .review-reports/dvsec/status.txt && ! grep -q '^started codex' .review-reports/dvsec/status.txt && ! grep -q '^FALLBACK' .review-reports/dvsec/status.txt && ok "--local でコピーに秘密情報があれば、Devin も Codex も起動しない" || ng "dvsec: $(cat .review-reports/dvsec/status.txt)"
+# コピーの再判定は、呼び出し元の git の設定（GIT_CONFIG_COUNT の core.excludesFile など）を保ち、fsmonitor だけを足す
+printf '.env\n' > "$T/gx21"; printf '[core]\n\texcludesFile = %s\n' "$T/gx21" > "$T/gcfg21"; printf 'TOKEN=x\n' > .env
+GIT_CONFIG_GLOBAL="$T/gcfg21" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0=/dev/null run --local --out .review-reports/dvsec2
+rm -f .env
+grep -q '^UNAVAILABLE devin-review (devin disabled: Devin のコピーに秘密情報' .review-reports/dvsec2/status.txt && ! grep -q '^started devin' .review-reports/dvsec2/status.txt && ok "コピーの再判定は、呼び出し元が環境変数で渡した git の設定を保つ" || ng "dvsec2: $(cat .review-reports/dvsec2/status.txt)"
 # devin auth status を動かす前に、一時フォルダの上の設定のディレクトリを確かめる（認証の確認をそこで動かさない）
 mkdir -p "$T/tw/.agents" "$T/tw/tmp"; rm -f "$T/fake-auth.log"
 TMPDIR="$T/tw/tmp" XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvtw >/dev/null 2>&1
@@ -1699,7 +1709,9 @@ if [ -x /bin/zsh ]; then
   grep -q '^FALLBACK devin-review -> codex-review (Devin の環境のシェルが git を門番に引かない（/bin/zsh' .review-reports/dvsp/status.txt && ! grep -q '^started devin-review' .review-reports/dvsp/status.txt && ok "Devin の環境のシェルが git を門番に引かなければ、起動せずに切り替える" || ng "dvsp: $(cat .review-reports/dvsp/status.txt)"
 fi
 # ---- Codex は --ignore-user-config で動かす（利用者の config.toml の MCP サーバー・notify を読ませない）----
-mkdir -p "$T/fcx" "$T/cxreal"; ln -sf "$(command -v python3)" "$T/fcx/python3"; ln -sf "$(command -v git)" "$T/fcx/git"
+# tomllib のある python（3.11 以上）。無い環境（Ubuntu 22.04 の 3.10 など）では、それを前提にするケースを飛ばす
+TOMLPY=""; for c in python3.14 python3.13 python3.12 python3.11 python3; do p="$(command -v "$c" 2>/dev/null)" && "$p" -I -c 'import tomllib' 2>/dev/null && { TOMLPY="$p"; break; }; done
+mkdir -p "$T/fcx" "$T/cxreal"; ln -sf "${TOMLPY:-$(command -v python3)}" "$T/fcx/python3"; ln -sf "$(command -v git)" "$T/fcx/git"
 cat > "$T/fcx/codex" <<'SH'
 #!/bin/sh
 printf '%s\n' "${CODEX_HOME-unset}" > FAKE_DIR/cx-home.log; printf '%s\n' "$*" > FAKE_DIR/cx-args.log
@@ -1716,6 +1728,7 @@ grep -q -- 'review --ignore-user-config ' "$T/cx-args.log" 2>/dev/null && ok "Co
 [ -z "$(find "$TMPDIR" -maxdepth 1 -name 'ai-review-codex.*' 2>/dev/null)" ] && ! grep -q '^WARN.*auth.json' .review-reports/cxa/status.txt && ok "一時の CODEX_HOME を作らず、auth.json の書き戻しもしない" || ng "cxa: 一時フォルダか WARN が残る"
 grep -q 'mcp_servers' "$T/cx-args.log" 2>/dev/null && ng "効かない -c mcp_servers={} を付けた" || ok "効かない -c mcp_servers={} は付けない"
 # --ignore-user-config は提供元の設定も無視するので、OpenAI 以外へ送る設定が効いていれば起動しない
+if [ -n "$TOMLPY" ]; then
 cxcfg(){ printf '%s\n' "$2" > "$T/cxreal/config.toml"; cxrun "$1"; }
 cxcfg cxp1 'model_provider = "azure"
 [model_providers.azure]
@@ -1749,15 +1762,27 @@ git clone -q "$T/origin.git" "$T/cxup/repo" 2>/dev/null && ( cd "$T/cxup/repo" &
 ( cd "$T/cxup/repo" && rm -f "$T"/cx-*.log && CODEX_HOME="$T/cxreal" PATH="$T/fcx:/usr/bin:/bin" "$BASH" "$RR" --local --no-devin --out "$T/cxup-out" >/dev/null 2>&1 )
 grep -q '^UNAVAILABLE codex-review (codex disabled: .*プロジェクト.*model_provider' "$T/cxup-out/status.txt" && [ ! -e "$T/cx-args.log" ] && ok "Codex の動く場所の上の階層の .codex/config.toml で提供元を選んでいれば、Codex を起動しない" || ng "cxup: $(cat "$T/cxup-out/status.txt" 2>/dev/null)"
 rm -rf "$T/cxup/.codex"
+else echo "  SKIP tomllib のある python が無いので、提供元の判定のケースを飛ばす"; fi
 # tomllib の無い python3（macOS の 3.9 など）しか無ければ、設定を確かめられないので起動しない。python3.11 以上があればそれで確かめる
 mkdir -p "$T/fpy"; cp "$T/fcx/codex" "$T/fpy/codex"; ln -sf "$(command -v git)" "$T/fpy/git"
 printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *"import tomllib"*|*codex-guard*) echo "No module named tomllib" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$(command -v python3)" > "$T/fpy/python3"; chmod +x "$T/fpy/python3"
-printf 'model_provider = "openai"\n' > "$T/cxreal/config.toml"
-rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy1 >/dev/null 2>&1
-grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy1/status.txt && [ ! -e "$T/cx-args.log" ] && ok "tomllib のある python が無ければ、Codex を起動しない" || ng "cxpy1: $(grep codex .review-reports/cxpy1/status.txt)"
-ln -sf "$(python3 -c 'import sys; print(sys.executable)')" "$T/fpy/python3.11"
+# tomllib のある python が無ければ、行の形で控えめに確かめる（送り先の鍵の行があれば止め、無ければ通す）
+printf 'model = "gpt-6.2-sol"\nmodel_provider = "openai"\n[model_providers.azure]\nname = "Azure"\n[mcp_servers.x]\ncommand = "x"\n' > "$T/cxreal/config.toml"
+rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy0 >/dev/null 2>&1
+grep -q '^ok codex-review' .review-reports/cxpy0/status.txt && [ -s "$T/cx-args.log" ] && ok "tomllib のある python が無くても、送り先の鍵の行が無ければ Codex を起動する" || ng "cxpy0: $(grep codex .review-reports/cxpy0/status.txt)"
+for k in 'model_provider = "azure"' 'openai_base_url = "https://example.invalid"' 'profile = "w"' '[profiles.w]
+model_provider = "azure"'; do
+  printf '%s\n' "$k" > "$T/cxreal/config.toml"
+  rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy1 >/dev/null 2>&1
+  grep -q '^UNAVAILABLE codex-review (codex disabled: .*tomllib' .review-reports/cxpy1/status.txt && [ ! -e "$T/cx-args.log" ] && ok "tomllib のある python が無いとき、行の検査で送り先の鍵（$(echo "$k" | tail -1 | cut -d' ' -f1)）を見つけたら止める" || ng "cxpy1 [$k]: $(grep codex .review-reports/cxpy1/status.txt)"
+done
+if [ -n "$TOMLPY" ]; then
+# 行の検査なら止まる（選んでいないプロファイルの model_provider）が、tomllib で読めば通る形
+printf '[profiles.x]\nmodel_provider = "azure"\n' > "$T/cxreal/config.toml"
+ln -sf "$TOMLPY" "$T/fpy/python3.11"
 rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fpy:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out .review-reports/cxpy2 >/dev/null 2>&1
 grep -q '^ok codex-review' .review-reports/cxpy2/status.txt && [ -s "$T/cx-args.log" ] && ok "python3 に tomllib が無くても、python3.11 以上があればそれで確かめて起動する" || ng "cxpy2: $(grep codex .review-reports/cxpy2/status.txt)"
+else echo "  SKIP tomllib のある python が無いので、python3.11 で読むケースを飛ばす"; fi
 rm -f "$T/cxreal/config.toml"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

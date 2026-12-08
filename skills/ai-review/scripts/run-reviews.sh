@@ -788,7 +788,22 @@ codex_guard() {
     p="$(command -v "$c" 2>/dev/null)" || continue
     if "$p" -I -c 'import tomllib' 2>/dev/null; then gp="$p"; break; fi
   done
-  [ -n "$gp" ] || { echo "Codex の設定の送り先を確かめられない（tomllib のある python 3.11 以上が無い）"; return 1; }
+  if [ -z "$gp" ]; then
+    # tomllib のある python（3.11 以上。推奨）が無ければ、行の形で控えめに確かめる。送り先を変えうる鍵（OpenAI 以外の
+    # model_provider・openai_base_url・chatgpt_base_url・forced_chatgpt_workspace_id・profile）が行のどこかに
+    # 鍵として現れたら止め、無ければ通す（model_provider は、行全体が model_provider = "openai" のときだけ通す）
+    local f; local -a fs=()
+    [ -e "$codex_real_cfg" ] && fs+=("$codex_real_cfg")
+    for f in ${args[@]+"${args[@]}"}; do [ "$f" = --project ] || fs+=("$f"); done
+    for f in "${fs[@]}"; do
+      [ -r "$f" ] || { echo "Codex の設定（${f}）を読めない（tomllib のある python 3.11 以上も無い）"; return 1; }
+      if grep -vE '^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"openai"[[:space:]]*$' "$f" \
+         | grep -qE '(^|[^A-Za-z0-9_])"?(model_provider|openai_base_url|chatgpt_base_url|forced_chatgpt_workspace_id|profile)"?[[:space:]]*='; then
+        echo "Codex の設定（${f}）に送り先を変えうる鍵の行がある（tomllib のある python 3.11 以上が無いので、行の形で控えめに確かめた）"; return 1
+      fi
+    done
+    return 0
+  fi
   "$gp" -I "$gate_py" codex-guard --config "$codex_real_cfg" ${args[@]+"${args[@]}"} 2>/dev/null
 }
 start_codex() {
@@ -1133,7 +1148,10 @@ devin_copy_secrets() {
   # プロジェクトの秘密情報のルールは、元の作業ツリーのものを当てる（ルールのファイルが ignore されていると、コピーには入らない）
   # fsmonitor だけを打ち消す（グローバルの core.fsmonitor=true だと、コピーの .git にデーモンのソケットができて一覧を
   # 確かめられなくなる）。グローバルの excludesFile は秘密情報の判定とそろえたいので、GIT_CONFIG_GLOBAL は外さない
-  j="$( cd "$1" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false \
+  # 呼び出し元が環境変数で渡した設定（GIT_CONFIG_COUNT の core.excludesFile など）は保ち、その後ろに fsmonitor を足す
+  local n="${GIT_CONFIG_COUNT:-0}"
+  case "$n" in ''|*[!0-9]*) echo "?"; return ;; esac
+  j="$( cd "$1" && env GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=core.fsmonitor" "GIT_CONFIG_VALUE_$n=false" \
         "$script_dir/escalation-check.sh" --local --no-size --local-rules "$repo_top/.ai-review/escalation-rules.local.txt" 2>/dev/null )" || { echo "?"; return; }
   printf '%s' "$j" | "$py" -I -c 'import json, sys
 try:
@@ -1264,7 +1282,7 @@ prep_devin() {
       fi
       mkdir -p "$d/home" "$d/cfg/devin" "$d/tmp" "$d/dvbin"
       ln -s "$devin_bin" "$d/dvbin/devin" 2>>"$log"
-      if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" 2>>"$log"; then
+      if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" --write-dir "$d" 2>>"$log"; then
         why="sandbox-exec のプロファイルを作れない"
       elif ! devin_make_cfg "$d/cfg/devin/config.json" "$model" "$d/config.record.json" "$log"; then
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
@@ -1360,7 +1378,7 @@ seal_devin() {
   fi
   # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
   # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" --exe "$d/dvbin/devin" --exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi

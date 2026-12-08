@@ -342,8 +342,10 @@ def _devin_unquote(t):
 def _devin_loose_tag(tail):
     """段の行の後ろの部分から、先頭の位置（path:line）と引用を外して、括弧・太字の段の語を探す"""
     r = _devin_head_loc(tail)
-    if r and not _DEVIN_LOOSE_TAG.search(_devin_unquote(tail[:r[2]])):
-        tail = tail[r[2]:]   # 外した位置の部分に段の印があれば、外さずに全体を見る（理由の文を位置として飲み込んだとき）
+    # 外した位置の部分に段の印があれば、外さずに全体を見る（理由の文を位置として飲み込んだとき）。ただし空白の無い
+    # パス（app/[high]/page.tsx:12 のような確定した位置）は、括弧が段に見えても位置として外す
+    if r and (not re.search(r"\s", r[0]) or not _DEVIN_LOOSE_TAG.search(_devin_unquote(tail[:r[2]]))):
+        tail = tail[r[2]:]
     tail = _devin_unquote(tail)
     found = high = False
     for mm in _DEVIN_LOOSE_TAG.finditer(tail):
@@ -556,6 +558,8 @@ def devin_levels(text):
                 if fhead:
                     f, h = True, h or fhead == "high"
                 loose, loose_high = loose or f, loose_high or h
+                if not f:
+                    unlabeled = True  # 段の無い path:line の行（外と同じく、段を付け忘れた指摘かもしれない）
     head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
     for l in _devin_lines(text):
         sev, summary, tail = devin_line_info(l)
@@ -843,6 +847,20 @@ def cmd_devin_sandbox(a):
     lit = " ".join("(literal %s)" % json.dumps(x) for x in names)
     with open(a.dst, "x", encoding="utf-8") as f:
         f.write("(version 1)\n(allow default)\n(deny process-exec)\n(allow process-exec %s)\n" % lit)
+        if a.write_dir:
+            # 書き込みは指定のフォルダ（Devin の一時フォルダ。HOME・TMPDIR・設定・export がある）と /dev の一部だけにする。
+            # 通信は 443 の TCP と DNS（mDNSResponder）だけにする（Devin は Cognition の API に HTTPS で話す）。
+            # 許したシェル・python の、プログラムを起動しない書き込み（リダイレクト）と通信（/dev/tcp）を狭める
+            dirs = []
+            for x in a.write_dir:
+                for y in (x, os.path.realpath(x)):
+                    if y not in dirs:
+                        dirs.append(y)
+            sub = " ".join("(subpath %s)" % json.dumps(x) for x in dirs)
+            f.write('(deny file-write*)\n(allow file-write* %s (literal "/dev/null") (literal "/dev/tty") '
+                    '(regex #"^/dev/fd/") (literal "/dev/dtracehelper"))\n' % sub)
+            f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "*:443") '
+                    '(remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n')
 
 
 def cmd_devin_tmp_check(a):
@@ -2095,6 +2113,7 @@ def main():
     psb.add_argument("--dst", required=True)
     psb.add_argument("--exe", action="append", required=True)
     psb.add_argument("--with-python", action="store_true")
+    psb.add_argument("--write-dir", action="append", default=[])
     psb.set_defaults(fn=cmd_devin_sandbox)
     pcg = sp.add_parser("codex-guard")
     pcg.add_argument("--config", required=True)

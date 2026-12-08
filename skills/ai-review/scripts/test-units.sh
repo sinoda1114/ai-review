@@ -1003,5 +1003,30 @@ t = open(sys.argv[1]).read().splitlines()
 lit = "(allow process-exec (literal %s) (literal %s))" % (json.dumps(sys.argv[2]), json.dumps(os.path.realpath(sys.argv[2])))
 assert t == ["(version 1)", "(allow default)", "(deny process-exec)", lit], t
 PY
+# gate devin-sandbox --write-dir: 書き込みは指定のフォルダ（とその実体）と /dev の一部だけ、通信は 443 の TCP と DNS だけにする
+rm -f "$T/sbx/w.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/w.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" 2>/dev/null
+python3 -I - "$T/sbx/w.sb" "$T/sbx" <<'PY' && ok "devin-sandbox: --write-dir で書き込みと通信も絞る" || ng "devin-sandbox --write-dir: $(cat "$T/sbx/w.sb" 2>/dev/null)"
+import json, os, sys
+t = open(sys.argv[1]).read()
+d = sys.argv[2]
+assert "(deny file-write*)" in t and "(subpath %s)" % json.dumps(d) in t and "(subpath %s)" % json.dumps(os.path.realpath(d)) in t, t
+assert "(deny network-outbound)" in t and '(remote tcp "*:443")' in t, t
+assert t.index("(deny file-write*)") < t.index("(allow file-write*") and t.index("(deny network-outbound)") < t.index("(allow network-outbound"), t
+PY
+# gate（21 回目）: フェンスの中の、段の無い位置付きの行も unlabeled にする。確定した path:line の中の [high] は段に数えない
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("No problems found.\n```\nsrc/app.py:12 the input is not escaped\n```\n")
+assert v != "pass" and lv["unlabeled"], ("fence-unlabeled", v, lv)
+v, lv = gate.devin_verdict("[Low] app/[high]/page.tsx:12 the variable name is unclear\n")
+assert v == "must-address", ("bracket-path", v, lv)
+v, lv = gate.devin_verdict("[Low] app/page.tsx:12 the reason; [High] app/db.py:3 SQL injection\n")
+assert v == "block", ("second-high", v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の段の無い位置付きの行も unlabeled、確定した位置の中の [high] は段に数えない" || ng "gate（21 回目）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -36,6 +36,11 @@ mkdir -m 700 "$T/tmp" && export TMPDIR="$T/tmp" || { echo "一時領域を作れ
 export XDG_CONFIG_HOME="$T/xdg-cfg" XDG_DATA_HOME="$T/xdg-data"
 # Codex の本物の CODEX_HOME（config.toml の提供元の判定）にも触れない
 export CODEX_HOME="$T/codex-home"; mkdir -p "$CODEX_HOME"
+# sandbox-exec の無い環境（Linux など）では、Devin の起動を前提にするダミー実行のために、包まずに起動する偽物を置く
+# （sandbox-exec が無いときに Codex に切り替えることは、PATH を指定した別のケースで確かめる）
+if ! command -v sandbox-exec >/dev/null 2>&1; then
+  mkdir -p "$T/fsbx" && printf '#!/bin/sh\nshift 2; exec "$@"\n' > "$T/fsbx/sandbox-exec" && chmod +x "$T/fsbx/sandbox-exec" && export PATH="$T/fsbx:$PATH"
+fi
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
 # ダミーのタイムアウトの子（sleep <HANG>）の秒数。実行ごとに変え、並行する別のテストの子を巻き込まない
