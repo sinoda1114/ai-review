@@ -506,6 +506,14 @@ if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$out/escalation.json"
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"
   fi
 fi
+# --local の履歴の判定に使った比較元の merge-base（Devin のコピーの再判定に渡す。コピーには比較元の参照が無いので、渡さないと
+# HEAD の履歴のすべてを見る）。読めなければ空のまま（すべてを見る側に倒す）
+local_hist_base=""
+if [ "$mode" = "local" ] && [ -s "$out/escalation.json" ]; then
+  local_hist_base="$("$py" -I -c 'import json, re, sys
+v = json.load(open(sys.argv[1])).get("hist_base") or ""
+print(v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", v) else "")' "$out/escalation.json" 2>/dev/null)"
+fi
 # 1 周目で深掘りが加わったブランチの最後の全体レビュー（scope.json の force_escalation）は、深掘りを必ず加える
 if [ $security -eq 0 ] && [ -s "$out/escalation.json" ] && [ -s "$out/scope.json" ]; then
   "$py" -I "$script_dir/gate.py" force-escalation --scope "$out/scope.json" --esc "$out/escalation.json" 2>> "$status" ||
@@ -647,8 +655,10 @@ dry_write() {
   case "$name:$(dry_fail_mode "$name")" in
     devin-*:tamper) chmod u+w . && echo x > .ai-review-tampered ;;
     # テスト用: 作業コピーと一緒に一覧（manifest）も書き換える
-    devin-*:tampermf) chmod u+w . && echo x > .ai-review-tampered && "$py" -I "$gate_py" devin-manifest --root "$PWD" --save "${rout:-$out}/manifest.json" >/dev/null 2>&1 ;;
+    devin-*:tampermf) local ddm; eval "ddm=\${dvd_$(vn "$name"):-}"; chmod u+w . && echo x > .ai-review-tampered && "$py" -I "$gate_py" devin-manifest --root "$PWD" --save "$ddm/manifest.json" >/dev/null 2>&1 ;;
     devin-*:fifo) chmod u+w . && mkfifo .ai-review-fifo ;;
+    # テスト用: Devin の一時フォルダ（Devin が書ける場所）の出力の名前を、リンクに置き換える
+    devin-*:outlink) local ddw; eval "ddw=\${dvd_$(vn "$name"):-}"; [ -n "$ddw" ] && ln -sf "${AI_REVIEW_DRY_LINK:-/dev/null}" "$ddw/$name.md" ;;
   esac
   # `[ ] && cp` で終えると codex 以外で偽になり、終了コード 1 で「失敗」扱いになるので if で書く
   case "$name" in codex-*) cp "$out/$name.md" "$out/$name.last" ;; esac
@@ -692,7 +702,7 @@ devin_wrap=("${py:-python3}" -I -c 'import os, sys; os.setsid(); os.execvp(sys.a
 pids=""; names=""; bg_cwd=""; bg_out=""
 run_bg() {
   local name="$1"; shift
-  local rout="${bg_out:-$out}"   # 標準出力・標準エラーの置き場（Devin は一時フォルダ。確かめて伏せた後で出力先へ移す）
+  local rout="${bg_out:-$out}"   # 標準出力・標準エラーの置き場（Devin は自分では書けない一時フォルダ。確かめて伏せた後で出力先へ移す）
   set_cmd "$name" "$@"
   if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ]; then
     : > "$rout/$name.err"
@@ -702,7 +712,7 @@ run_bg() {
         # 上限まで終わらない Devin。SIGTERM を無視する子を持たせ、プロセスグループごと SIGKILL で止まるかを試す
         devin-*:timeout) : > "$rout/$name.md"; h="${AI_REVIEW_DRY_HANG:-6123}"; case "$h" in ''|*[!0-9]*) h=6123 ;; esac
           ( exec "${devin_wrap[@]}" sh -c "trap '' TERM; sleep $h & exec sleep $((h + 1))" ) & ;;
-        devin-*:model|devin-*:tamper|devin-*:tampermf|devin-*:fifo|devin-*:noexport) ( dry_write "$name" "$@" ) & ;;
+        devin-*:model|devin-*:tamper|devin-*:tampermf|devin-*:fifo|devin-*:noexport|devin-*:outlink) ( dry_write "$name" "$@" ) & ;;
         *) ( dry_fail "$name" ) & ;;
       esac
     elif [ "${AI_REVIEW_DRY_EMPTY:-0}" = "1" ]; then
@@ -980,9 +990,15 @@ devin_make_copy() {
   # レビューしない枝や stash だけにあるオブジェクトまで読める（2026-12-09 の 24 周目の own-security の指摘）
   "${devin_git[@]}" init -q "$ws" >/dev/null 2>>"$log" || return 1
   devin_wts+=("$ws")
-  local want=("$rev")
-  [ "$mode" != "local" ] && [ -n "$base_sha" ] && [ "$base_sha" != "$rev" ] && want+=("$base_sha")
-  "${devin_git[@]}" -C "$ws" -c protocol.version=2 fetch -q --no-tags --no-write-fetch-head "$repo_top" "${want[@]}" >/dev/null 2>>"$log" || return 1
+  # 比較元は、比較元そのものではなく merge-base で渡す（merge-base は rev の祖先なので、rev だけを取り込めば足りる）。
+  # 比較元が HEAD から分岐していると、比較元の側だけのコミットは秘密情報の判定（merge-base..HEAD）の外にある
+  # （2026-12-09 の 27 周目の指摘）。3 点の差分（<BASE>...HEAD）は merge-base と比べるので、レビューする範囲は変わらない
+  local mb=""
+  if [ "$mode" != "local" ] && [ -n "$base" ]; then
+    [ -n "$base_sha" ] || return 1
+    mb="$("${devin_git[@]}" -C "$repo_top" merge-base "$base_sha" "$rev" 2>>"$log")" && [ -n "$mb" ] || return 1
+  fi
+  "${devin_git[@]}" -C "$ws" -c protocol.version=2 fetch -q --no-tags --no-write-fetch-head "$repo_top" "$rev" >/dev/null 2>>"$log" || return 1
   [ ! -e "$ws/.git/objects/info/alternates" ] || return 1
   # ref（ブランチ・タグ）が残っていれば消す（取り込みでは作らないが、念のため。残すのは後で作る比較元の ref だけ）
   "${devin_git[@]}" -C "$ws" for-each-ref --format='%(refname)' 2>>"$log" | while IFS= read -r f; do
@@ -992,11 +1008,10 @@ devin_make_copy() {
   local left
   left="$("${devin_git[@]}" -C "$ws" for-each-ref --format='%(refname)' 2>>"$log")" || return 1
   [ -z "$left" ] || { echo "コピーに ref が残った: $(printf '%s' "$left" | head -3 | tr '\n' ' ')" >> "$log"; return 1; }
-  # 比較元の参照（origin/main など）を、元のリポジトリで解決した完全な SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動く）
+  # 比較元の参照（origin/main など）を、merge-base の SHA で作る（指示の `git diff <BASE>...HEAD` がそのまま動き、差分は同じ）
   if [ "$mode" != "local" ] && [ -n "$base" ]; then
     full="$("${devin_git[@]}" -C "$repo_top" rev-parse --symbolic-full-name "$base" 2>>"$log")"
-    bsha="$base_sha"   # 秘密情報の判定と同じ SHA（ここで解決し直さない）
-    [ -n "$bsha" ] || return 1
+    bsha="$mb"   # 秘密情報の判定と同じ比較元の SHA（ここで名前を解決し直さない）から求めた merge-base
     case "$full" in refs/*) "${devin_git[@]}" -C "$ws" update-ref "$full" "$bsha" >/dev/null 2>>"$log" || return 1 ;; esac
     # 名前（origin/HEAD など）がコピーで同じ SHA に引けなければ、指示には SHA を書く
     if [ "$("${devin_git[@]}" -C "$ws" rev-parse -q --verify "$base^{commit}" 2>/dev/null)" = "$bsha" ]; then devin_base_arg="$base"; else devin_base_arg="$bsha"; fi
@@ -1176,13 +1191,20 @@ devin_read_args() {
   [ -d /private/tmp ] && printf '%s\0' --deny-read /private/tmp
   # 元のリポジトリの git のディレクトリ（linked worktree では共通の .git も）と、同じリポジトリのすべての worktree も断る
   # （HOME の外にあっても、stash・他の枝・本体の作業ツリーの ignore 済みの .env を読ませない）
-  for g in "$("${devin_git[@]}" -C "$repo_top" rev-parse --path-format=absolute --git-dir 2>/dev/null)" \
-           "$("${devin_git[@]}" -C "$repo_top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
-    [ -n "$g" ] && printf '%s\0' --deny-read "$g"
+  # どれかを取れなければ失敗を返す（呼び出し元は Devin を起動しない。断る場所が欠けたプロファイルで起動しない）
+  for c in --git-dir --git-common-dir; do
+    g="$("${devin_git[@]}" -C "$repo_top" rev-parse --path-format=absolute "$c" 2>/dev/null)" && [ -n "$g" ] || return 1
+    printf '%s\0' --deny-read "$g"
   done
-  while IFS= read -r g; do
+  # worktree のパスは NUL 区切りで読む（改行を含むパスを行で読むと途中で切れ、実際の worktree が拒否に入らない。
+  # 改行などのプロファイルに書けない文字を含むパスは、devin-sandbox がプロファイルを作らずに断る。2026-12-09 の 27 周目の指摘）
+  local wl
+  wl="$(mktemp "$d/worktrees.XXXXXX" 2>/dev/null)" || return 1
+  "${devin_git[@]}" -C "$repo_top" worktree list --porcelain -z > "$wl" 2>/dev/null || { rm -f "$wl"; return 1; }
+  while IFS= read -r -d '' g; do
     case "$g" in "worktree "/*) printf '%s\0' --deny-read "${g#worktree }" ;; esac
-  done < <("${devin_git[@]}" -C "$repo_top" worktree list --porcelain 2>/dev/null)
+  done < "$wl"
+  rm -f "$wl"
   # 元の作業ツリー・出力先・自前観点の隔離 worktree も断る（HOME の外にリポジトリがあっても、ignore 済みの秘密情報・
   # 未コミットの変更・並列に書かれている他のレビュアーの出力を読ませない）
   printf '%s\0' --deny-read "$repo_top"
@@ -1248,10 +1270,12 @@ devin_cfg_above() {
   return 1
 }
 # Devin のコピー（--local）の差分と未追跡のファイルに、秘密情報のファイルが何件あるかを出す（判定できなければ ?）。
-# <木> [<写した未追跡の一覧（NUL 区切り）>]。一覧を渡すと、木の中の除外規則に関係なく、その名前も数える
+# <木> [<写した未追跡の一覧（NUL 区切り）> [<履歴の比較元の SHA>]]。一覧を渡すと、木の中の除外規則に関係なく、その名前も数える。
+# 比較元を渡すと、そこから HEAD までの履歴の名前も数える（渡さなければ、木の中で比較元を探し、無ければ履歴のすべて）
 devin_copy_secrets() {
   local j extra=()
   [ -n "${2:-}" ] && extra=(--extra-files "$2")
+  [ -n "${3:-}" ] && extra+=(--base "$3")
   # プロジェクトの秘密情報のルールは、元の作業ツリーのものを当てる（ルールのファイルが ignore されていると、コピーには入らない）
   # fsmonitor だけを打ち消す（グローバルの core.fsmonitor=true だと、コピーの .git にデーモンのソケットができて一覧を
   # 確かめられなくなる）。グローバルの excludesFile は秘密情報の判定とそろえたいので、GIT_CONFIG_GLOBAL は外さない
@@ -1385,8 +1409,14 @@ prep_devin() {
       eval "dvd_$v=\$d"
       mkdir -p "$d/home" "$d/cfg/devin" "$d/tmp" "$d/dvbin"
       ln -s "$devin_bin" "$d/dvbin/devin" 2>>"$log"
-      local rda=() a2; while IFS= read -r -d '' a2; do rda+=("$a2"); done < <(devin_read_args "$d")
-      if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" --write-dir "$d" "${rda[@]}" 2>>"$log"; then
+      # 読み取りを断る場所の引数は、一度ファイルに取って終了コードを確かめる（プロセス置換の中の失敗は見えない）
+      local rda=() a2 rdok=1
+      if devin_read_args "$d" > "$d/read-args.nul" 2>>"$log"; then
+        while IFS= read -r -d '' a2; do rda+=("$a2"); done < "$d/read-args.nul"
+      else rdok=0; fi
+      if [ $rdok -eq 0 ]; then
+        why="Devin に読ませない場所（git のディレクトリ・worktree の一覧）を確かめられない"
+      elif ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin-only.sb" --exe "$d/dvbin/devin" --exe "$devin_bin" --write-dir "$d" "${rda[@]}" 2>>"$log"; then
         why="sandbox-exec のプロファイルを作れない"
       elif ! devin_make_cfg "$d/cfg/devin/config.json" "$model" "$d/config.record.json" "$log"; then
         why="Devin の設定（${devin_real_cfg} の devin.org_id）を読めない"
@@ -1447,7 +1477,7 @@ prep_devin() {
   # --local: 秘密情報の判定の後（認証の確認の待ちの間など）に足された秘密情報のファイルが、コピーに入っていないかを
   # コピーそのもので確かめる。あるか確かめられなければ、Devin も切り替え先の Codex も起動しない（どちらも外部モデル）
   if [ "$mode" = "local" ]; then
-    c="$(devin_copy_secrets "$ws" "$d/copied.lst")"
+    c="$(devin_copy_secrets "$ws" "$d/copied.lst" "$local_hist_base")"
     if [ "$c" != "0" ]; then
       echo "UNAVAILABLE $name (devin disabled: Devin のコピーに秘密情報のファイルがある、または確かめられない（${c}）。Codex にも切り替えない)" >> "$status"
       eval "dvst_$v=skip"; return
@@ -1482,13 +1512,19 @@ seal_devin() {
   if ! gv="$(devin_git_via_gate "$d" "$dcwd0")"; then
     devin_fallback_line "$name" "Devin の環境のシェルが git を門番に引かない（${gv}）"; eval "dvst_$v=fallback"; return 0
   fi
+  # 書き込みは $d の下に許すが、作業コピー・門番の git（bin）・devin へのリンク（dvbin）・設定（cfg）は断る（chmod の読み取り
+  # 専用は同じユーザーなら戻せる。2026-12-09 の 27 周目の指摘）
   # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
   # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
   local sid
   if ! sid="$(devin_sign_id)"; then
     devin_fallback_line "$name" "devin 本体の署名の ID を読めない（codesign）"; eval "dvst_$v=fallback"; return 0
   fi
-  local rra=() a3; while IFS= read -r -d '' a3; do rra+=("$a3"); done < <(devin_read_args "$d" "$ws" "$sid")
+  local rra=() a3
+  if ! devin_read_args "$d" "$ws" "$sid" > "$d/read-args-review.nul" 2>/dev/null; then
+    devin_fallback_line "$name" "Devin に読ませない場所（git のディレクトリ・worktree の一覧）を確かめられない"; eval "dvst_$v=fallback"; return 0
+  fi
+  while IFS= read -r -d '' a3; do rra+=("$a3"); done < "$d/read-args-review.nul"
   # 外への通信は手元のプロキシ（egress-proxy.py）を通し、Cognition のホストの 443 番だけにする。プロファイルはそのポート
   # だけを許す（許したシェルの組み込みの /dev/tcp で、任意のホストへ送らせない）
   local pxp
@@ -1497,7 +1533,7 @@ seal_devin() {
     devin_fallback_line "$name" "通信を絞る手元のプロキシを起動できない"; eval "dvst_$v=fallback"; return 0
   fi
   eval "dvpx_$v=\$pxp"
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --deny-write "$ws" --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --with-python --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --deny-write "$ws" --deny-write "$d/bin" --deny-write "$d/dvbin" --deny-write "$d/cfg" --exe "$d/dvbin/devin" --exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi
@@ -1533,7 +1569,16 @@ launch_devin() {
   # 手元のプロキシを通す（プロファイルはそのポートへの通信だけを許す）
   [ -n "$pxp" ] && e+=("HTTPS_PROXY=http://127.0.0.1:$pxp" "https_proxy=http://127.0.0.1:$pxp" "HTTP_PROXY=http://127.0.0.1:$pxp" \
                        "http_proxy=http://127.0.0.1:$pxp" "ALL_PROXY=http://127.0.0.1:$pxp" "all_proxy=http://127.0.0.1:$pxp" "NO_PROXY=" "no_proxy=")
-  bg_cwd="$dcwd"; bg_out="$d"
+  # 標準出力・標準エラーは、Devin が書けないフォルダ（一時領域の別のフォルダ。プロファイルは書き込みを $d の下だけに許す）に
+  # 置く。親のシェルが起動の前に開いて渡すので、Devin に書き込みの権限は要らない。$d に置くと、Devin がリンクに置き換えて、
+  # サンドボックスの外の後処理（伏せ字・移動）にリンクの先を読み書きさせうる（2026-12-09 の 27 周目の指摘）
+  local o
+  o="$(mktemp -d "$tmp_root/ai-review-devin.$$.XXXXXX" 2>/dev/null)" || o=""
+  if [ -z "$o" ]; then
+    devin_fallback_line "$name" "Devin の出力の置き場を作れない"; devin_fallback_start "$name"; return
+  fi
+  devin_dirs+=("$o"); eval "dvo_$v=\$o"
+  bg_cwd="$dcwd"; bg_out="$o"
   # --process-model in-process: 共有の常駐プロセス（daemon）で動かさない。利用者の本物の HOME で起動された daemon に
   # 渡ると、env -i の隔離が効かない
   # --permission-mode normal: 許可した git の読み取り以外のシェルは断る（autonomous にしない。上の説明）
@@ -1660,6 +1705,8 @@ for n in $names; do
   reap_devin_pg "$p"   # 検査の前に、グループの残りを止める（検査の後に書き足させない）
   # 生の出力は一時フォルダにある。認証の値を伏せてから出力先へ移す（仕込まれた指示で読ませて書かせる経路）
   eval "dd=\${dvd_$(vn "$n"):-}"
+  eval "do_=\${dvo_$(vn "$n"):-}"   # 標準出力・標準エラーの置き場（Devin が書けないフォルダ）
+  [ -n "$do_" ] || do_="$out/.devin-no-output.$n"   # 置き場が無ければ（起動していない）、無いファイルとして空の出力にする
   # Devin が認証のファイルのリンクを、起動前の写しと違う中身の普通のファイルに置き換えていたら、知らせるだけにする（値は出さない）。
   # 本物には書き戻さない（Devin の認証は長く使う API キーで、回るトークンではない。書き戻しは、書きかけのファイルの取り込み・
   # 漏れの照合との形式の食い違い・同時に書く者との競合を招いた。2026-12-08 に決めた）
@@ -1670,7 +1717,7 @@ for n in $names; do
     fi
   fi
   sfa=(); while IFS= read -r -d '' a; do sfa+=("$a"); done < <(devin_secret_args0 "$n")
-  rr=0; "$py" -I "$gate_py" devin-redact ${redact_opt[@]+"${redact_opt[@]}"} "${sfa[@]}" "$dd/$n.md" "$dd/$n.err" 2>/dev/null || rr=$?
+  rr=0; "$py" -I "$gate_py" devin-redact ${redact_opt[@]+"${redact_opt[@]}"} "${sfa[@]}" "$do_/$n.md" "$do_/$n.err" 2>/dev/null || rr=$?
   # 道具の呼び出しで認証のファイルを開こうとした跡（伏せ字は完全一致だけなので、base64 などの形は見つけられない）。
   # export が無い・読めない・道具の呼び出しが見つからない（タイムアウトや異常終了で途中で切れた）ときは確かめられない
   # データのディレクトリ（一時フォルダの data と本物の devin のデータ。リンクを解決した形も）を指す呼び出しと、
@@ -1681,10 +1728,10 @@ for n in $names; do
     "${sfa[@]}" ${redact_opt[@]+"${redact_opt[@]}"} >/dev/null 2>&1 || cr=$?
   if [ $rr -ne 0 ] || [ $cr -ne 0 ]; then
     # 認証に触れたか、伏せたことを確かめられない出力は、出力先に移さずに消す（.failed.md も作らない）。status には理由だけ
-    empty=0; grep -q '[^[:space:]]' "$dd/$n.md" 2>/dev/null || empty=1
+    empty=0; grep -q '[^[:space:]]' "$do_/$n.md" 2>/dev/null || empty=1
     # 本文は残さないが、段の数（High を見つけたこと）は status に残す（gate.py が discarded: の自動の項目にする）
-    [ $empty -eq 0 ] && echo "DISCARDED $n $("$py" -I "$gate_py" devin-count --file "$dd/$n.md" 2>/dev/null || echo 'high=0 medium=0 low=0 loose=1 loose_high=1')" >> "$status"
-    rm -f "$dd/$n.md" "$dd/$n.err"; rm -f "$out/$n.md" "$out/$n.err"
+    [ $empty -eq 0 ] && echo "DISCARDED $n $("$py" -I "$gate_py" devin-count --file "$do_/$n.md" 2>/dev/null || echo 'high=0 medium=0 low=0 loose=1 loose_high=1')" >> "$status"
+    rm -f "$do_/$n.md" "$do_/$n.err"; rm -f "$out/$n.md" "$out/$n.err"
     if [ $rr -eq 3 ]; then why="出力に Devin の認証の中身があった（出力は残さない）"
     elif [ $rr -ne 0 ]; then why="伏せ字を確かめられない（出力は残さない）"
     elif [ $cr -eq 4 ]; then why="会話の記録に認証のファイルを開こうとした跡がある（出力は残さない）"
@@ -1696,7 +1743,7 @@ for n in $names; do
     fi
   else
     for x in md err; do
-      if [ -f "$dd/$n.$x" ]; then mv -f "$dd/$n.$x" "$out/$n.$x" 2>/dev/null || { rm -f "$out/$n.$x"; : > "$out/$n.$x"; }; else : > "$out/$n.$x"; fi
+      if [ -f "$do_/$n.$x" ] && [ ! -L "$do_/$n.$x" ]; then mv -f "$do_/$n.$x" "$out/$n.$x" 2>/dev/null || { rm -f "$out/$n.$x"; : > "$out/$n.$x"; }; else : > "$out/$n.$x"; fi
     done
     why="$(devin_check "$n")"
   fi

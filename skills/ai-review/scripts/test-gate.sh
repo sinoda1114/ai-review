@@ -1444,6 +1444,8 @@ rtmp="$(cd "${TMPDIR:-/tmp}" && pwd -P)"; rgd="$(cd "$(G rev-parse --git-common-
 [ -n "$sb_rev" ] && grep -q '(allow file-read\* (require-all (literal "[^"]*credentials.toml") (signing-identifier "devin")))' "$sb_rev" && grep -q '(allow network-outbound (require-all (remote tcp "localhost:[0-9]*") (signing-identifier "devin")))' "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtmp\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rgd\")" "$sb_rev" && ok "認証のファイルとプロキシへの通信は署名の ID が devin のプロセスだけに許し、一時領域と元の git のディレクトリの読み取りを断る" || ng "署名の ID と読み取り: $(grep -E 'signing|deny file-read' "$sb_rev" 2>/dev/null | cut -c1-400)"
 # 作業コピーへの書き込みはプロファイルで断る（chmod の読み取り専用は同じユーザーなら戻せる）
 [ -n "$sb_rev" ] && grep -q '^(deny file-write\* .*ai-review-copy\.' "$sb_rev" && ok "Devin のプロファイルは、作業コピーへの書き込みを断る" || ng "作業コピーの書き込み: $(grep 'file-write' "$sb_rev" 2>/dev/null | cut -c1-300)"
+# 門番の git・devin へのリンク・設定のフォルダへの書き込みも断る（27 周目。chmod の読み取り専用は同じユーザーなら戻せる）
+[ -n "$sb_rev" ] && grep '^(deny file-write\* ' "$sb_rev" | grep -q '(subpath "[^"]*ai-review-devin\.[^"]*/bin")' && grep '^(deny file-write\* ' "$sb_rev" | grep -q '(subpath "[^"]*ai-review-devin\.[^"]*/dvbin")' && grep '^(deny file-write\* ' "$sb_rev" | grep -q '(subpath "[^"]*ai-review-devin\.[^"]*/cfg")' && ok "Devin のプロファイルは、門番の git・devin へのリンク・設定のフォルダへの書き込みも断る" || ng "bin・dvbin・cfg の書き込み: $(grep 'file-write' "$sb_rev" 2>/dev/null | cut -c1-400)"
 # レビューの Devin の通信は手元のプロキシ（egress-proxy.py）だけにする（任意のホストの 443 番・DNS を許さない）
 pxp="$(sed -n 's/^proxy=http:\/\/127\.0\.0\.1:\([0-9][0-9]*\)|http:\/\/127\.0\.0\.1:[0-9][0-9]*$/\1/p' "$T/fake-proxy.log" 2>/dev/null)"
 [ -n "$pxp" ] && [ -n "$sb_rev" ] && grep -qF "(allow network-outbound (require-all (remote tcp \"localhost:$pxp\") (signing-identifier \"devin\")))" "$sb_rev" && ! grep -qF '*:443' "$sb_rev" && ! grep -qF 'mDNSResponder' "$sb_rev" && ok "レビューの Devin は HTTPS_PROXY で手元のプロキシを通し、プロファイルはそのポートへの通信だけを許す" || ng "プロキシ: $(cat "$T/fake-proxy.log" 2>/dev/null) $(grep network "$sb_rev" 2>/dev/null)"
@@ -1763,6 +1765,35 @@ if [ -x /bin/zsh ]; then
   AI_REVIEW_DRY_FAIL="devin-review:shellpath" run --out .review-reports/dvsp
   grep -q '^FALLBACK devin-review -> codex-review (Devin の環境のシェルが git を門番に引かない（/bin/zsh' .review-reports/dvsp/status.txt && ! grep -q '^started devin-review' .review-reports/dvsp/status.txt && ok "Devin の環境のシェルが git を門番に引かなければ、起動せずに切り替える" || ng "dvsp: $(cat .review-reports/dvsp/status.txt)"
 fi
+# ---- 27 周目の指摘 ----
+back27="$(G rev-parse --abbrev-ref HEAD)"
+# R1: --base に HEAD から分岐した参照を渡しても、比較元の側だけにあるコミット（秘密情報の判定の外）を Devin のコピーに入れない
+G checkout -q -b dv27b origin/main; echo b27 > b27.txt; G add b27.txt; G commit -qm b27
+G checkout -q -b base27 origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm base27; base27="$(G rev-parse HEAD)"; G checkout -q dv27b
+AI_REVIEW_DRY_PROBE_SHA="$base27" AI_REVIEW_DRY_ESCALATION=real run --base base27 --out .review-reports/dv27b
+grep -q '^ok devin-review' .review-reports/dv27b/status.txt && grep -qx 'probe: absent' .review-reports/dv27b/devin-review.md && grep -qx "base_sha: $(G merge-base base27 HEAD)" .review-reports/dv27b/devin-review.md && ok "比較元が HEAD から分岐していても、比較元の側だけのコミットを Devin のコピーに入れず、merge-base で比べさせる" || ng "dv27b: $(grep -E '^(probe|base_sha):' .review-reports/dv27b/devin-review.md 2>/dev/null) $(grep devin .review-reports/dv27b/status.txt)"
+# R2: --local でも、push 前のコミット（足して消した秘密情報のファイル）があれば Devin も Codex も起動しない
+G checkout -q -b dv27l origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env27; G rm -q .env; G commit -qm rm27; echo l > l27.txt
+AI_REVIEW_DRY_ESCALATION=real run --local --out .review-reports/dv27l
+rm -f l27.txt
+grep -q '^UNAVAILABLE devin-review (devin disabled: 秘密情報のファイルが差分に' .review-reports/dv27l/status.txt && ! grep -q '^started devin\|^started codex\|^FALLBACK' .review-reports/dv27l/status.txt && ok "--local でも、push 前のコミットにある秘密情報のファイルがあれば Devin も Codex も起動しない" || ng "dv27l: $(cat .review-reports/dv27l/status.txt)"
+G checkout -q dv27b
+# R4: 改行を含むパスの worktree も読み取りの拒否から漏らさない（プロファイルに書けなければ起動しない）
+nlwt="$T/wt27
+nl"
+G worktree add -q --detach "$nlwt" origin/main >/dev/null 2>&1
+run --out .review-reports/dv27w
+G worktree remove --force "$nlwt" >/dev/null 2>&1
+grep -q '^FALLBACK devin-review -> codex-review' .review-reports/dv27w/status.txt && ! grep -q '^started devin-review' .review-reports/dv27w/status.txt && ok "改行を含むパスの worktree があれば、拒否から漏らしたまま Devin を起動しない" || ng "dv27w: $(grep -E 'devin|FALLBACK' .review-reports/dv27w/status.txt)"
+# R4: worktree の一覧を取れなければ、Devin を起動しない
+mkdir -p "$T/wlgit"; printf '#!/bin/sh\nw=0; for a in "$@"; do [ "$a" = worktree ] && w=1; [ $w = 1 ] && [ "$a" = list ] && exit 1; done\nexec "%s" "$@"\n' "$(command -v git)" > "$T/wlgit/git"; chmod +x "$T/wlgit/git"
+PATH="$T/wlgit:$PATH" run --out .review-reports/dv27wl
+grep -q '^FALLBACK devin-review -> codex-review' .review-reports/dv27wl/status.txt && ! grep -q '^started devin-review' .review-reports/dv27wl/status.txt && ok "worktree の一覧を取れなければ、Devin を起動しない" || ng "dv27wl: $(grep -E 'devin|FALLBACK' .review-reports/dv27wl/status.txt)"
+# R6: Devin が自分の一時フォルダの出力をリンクに置き換えても、後処理はリンクの先（本物の認証のファイル）を書き換えない
+mkdir -p "$T/xd27/devin"; printf 'token = "test-token-r27-9999"\n' > "$T/xd27/devin/credentials.toml"; cp "$T/xd27/devin/credentials.toml" "$T/cred27.bak"
+XDG_DATA_HOME="$T/xd27" AI_REVIEW_DRY_FAIL="devin-review:outlink" AI_REVIEW_DRY_LINK="$T/xd27/devin/credentials.toml" run --out .review-reports/dv27o
+cmp -s "$T/xd27/devin/credentials.toml" "$T/cred27.bak" && [ ! -L .review-reports/dv27o/devin-review.md ] && grep -q '^ok devin-review' .review-reports/dv27o/status.txt && ok "Devin が一時フォルダの出力をリンクに置き換えても、後処理は本物の認証のファイルを書き換えず、出力を使える" || ng "dv27o: creds=$(cmp -s "$T/xd27/devin/credentials.toml" "$T/cred27.bak" && echo same || echo changed) $(grep -E 'devin|FALLBACK|DISCARD' .review-reports/dv27o/status.txt)"
+G checkout -q "$back27"
 # ---- Codex は --ignore-user-config で動かす（利用者の config.toml の MCP サーバー・notify を読ませない）----
 # tomllib のある python（3.11 以上）。無い環境（Ubuntu 22.04 の 3.10 など）では、それを前提にするケースを飛ばす
 TOMLPY=""; for c in python3.14 python3.13 python3.12 python3.11 python3; do p="$(command -v "$c" 2>/dev/null)" && "$p" -I -c 'import tomllib' 2>/dev/null && { TOMLPY="$p"; break; }; done

@@ -4,7 +4,8 @@
 # 使い方:
 #   escalation-check.sh [--base <ref>] [--local] [--rules <file>] [--local-rules <file>]
 #     --base <ref>   比較元（既定: origin/HEAD の指す枝、無ければ origin/main / origin/master）
-#     --local        未コミット差分（staged + unstaged + untracked）を対象にする
+#     --local        未コミット差分（staged + unstaged + untracked）を対象にする。秘密情報は、比較元の merge-base から HEAD
+#                    までの履歴（push 前のコミット）の名前にも当てる。--local の --base は、その履歴の比較元
 #     --rules        共通ルール（既定: このスクリプトと同じディレクトリの ../escalation-rules.txt）
 #     --local-rules  プロジェクト追記（既定: $PWD/.ai-review/escalation-rules.local.txt、無ければ無視）
 #     --head <rev>   branch の判定で、HEAD の代わりに判定するコミット（既定: HEAD）。レビューする SHA を渡す
@@ -15,7 +16,7 @@
 #                    （規模による深掘りは 1 周目で済んでいる。DESIGN-v3.md §10）
 #
 # 出力: JSON 1 行を stdout に出す。
-#   {"escalate":true|false,"reasons":[...],"secret_paths":[...],"files":N,"added":N,"base":"...","size_skipped":true|false}
+#   {"escalate":true|false,"reasons":[...],"secret_paths":[...],"files":N,"added":N,"base":"...","size_skipped":true|false,"hist_base":"..."}
 # 終了コード: 0 = 判定完了（escalate の真偽は JSON で見る）、2 = git 取得失敗、またはルールの不正
 #
 # bash 3.2（macOS 既定）で動く。連想配列・mapfile は使わない。
@@ -93,7 +94,9 @@ if [ "$mode" = "branch" ]; then
   files="$(names_z diff --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
   # 秘密情報のルールは、枝の途中のコミットで足して消したファイルの名前にも当てる（Devin のコピーと隔離 worktree は
   # 履歴ごと渡すので、最終の差分に無くても git log -p で読める。2026-12-09 の 26 周目の指摘）
-  hist="$(names_z log --name-only --format= "$merge_base..$head")" || git_fail "git log --name-only"
+  # マージのコミットも、それぞれの親との差分で数える（-m。既定の git log はマージの差分を出さず、マージで足して別のマージで
+  # 消したファイルを見落とす。2026-12-09 の 27 周目の指摘）。名前の変更は元の名前も数える（--no-renames）
+  hist="$(names_z log -m --no-renames --name-only --format= "$merge_base..$head")" || git_fail "git log --name-only"
   secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
   d_all="$(git diff "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
   added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
@@ -101,6 +104,7 @@ if [ "$mode" = "branch" ]; then
   ns="$(git diff --numstat "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff --numstat"
   added_count="$(printf '%s\n' "$ns" | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')"
 else
+  hist_base="$base"   # --local の --base は、履歴の判定の比較元（Devin のコピーの再判定で、元のリポジトリの merge-base を渡す）
   base="(uncommitted)"
   # 比べる相手は HEAD。まだコミットが無いリポジトリでは空の木と比べる（HEAD が無いのはふつうの状態で、失敗ではない）。
   # それ以外の git の失敗は判定失敗にする
@@ -125,6 +129,20 @@ else
     untracked="$(printf '%s\n%s\n' "$untracked" "$(LC_ALL=C tr '\0' '\n' < "$extra_files")" | awk 'NF && !seen[$0]++')"
   fi
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
+  # Devin のコピー（と、切り替え先の Codex が読む元のリポジトリ）は HEAD の履歴ごと渡すので、まだ push していないコミット
+  # （比較元の merge-base から HEAD まで）で足して消したファイルの名前にも、秘密情報のルールを当てる。比較元が見つからなければ
+  # HEAD の履歴のすべてを見る（2026-12-09 の 27 周目の指摘）
+  hist=""
+  if [ "$cmp" = HEAD ]; then
+    [ -n "$hist_base" ] || hist_base="$(resolve_base)"
+    if [ -n "$hist_base" ]; then
+      hist_mb="$(git merge-base "$hist_base" HEAD 2>/dev/null)" && [ -n "$hist_mb" ] || git_fail "git merge-base"
+      hist="$(names_z log -m --no-renames --name-only --format= "$hist_mb..HEAD")" || git_fail "git log --name-only"
+    else
+      hist="$(names_z log -m --no-renames --name-only --format= HEAD)" || git_fail "git log --name-only"
+    fi
+  fi
+  secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
   # 追加行は、ステージ済み（index と HEAD の差）と作業ツリー（作業ツリーと HEAD の差）を合わせて取る
   # （ステージした後に作業ツリーだけ HEAD に戻した変更も、Devin のコピーには index として入る）
   d_ix="$(git diff --cached "$cmp" 2>/dev/null)" || git_fail "git diff --cached HEAD"
@@ -334,6 +352,7 @@ EOF
 escalate=false
 [ -n "$(printf '%s' "$reasons" | sed '/^$/d')" ] && escalate=true
 
-printf '{"escalate":%s,"reasons":%s,"secret_paths":%s,"files":%s,"added":%s,"base":"%s","size_skipped":%s}\n' \
+# hist_base: --local で履歴を判定した比較元の merge-base（空なら HEAD の履歴のすべてを見た）。Devin のコピーの再判定に渡す
+printf '{"escalate":%s,"reasons":%s,"secret_paths":%s,"files":%s,"added":%s,"base":"%s","size_skipped":%s,"hist_base":"%s"}\n' \
   "$escalate" "$(to_json_array "$reasons")" "$(to_json_array "$secret_paths")" \
-  "$file_count" "$added_count" "$(json_escape "$base")" "$no_size"
+  "$file_count" "$added_count" "$(json_escape "$base")" "$no_size" "$(json_escape "${hist_mb:-}")"

@@ -81,6 +81,25 @@ def read(path):
         return ""
 
 
+def _open_regular_nofollow(path, flags=os.O_RDONLY):
+    """リンクを辿らずに開き、普通のファイルであることを確かめた fd を返す（Devin が書ける場所のファイルを、サンドボックスの外の
+    後処理が読み書きするときに使う。リンクや FIFO なら OSError）"""
+    fd = os.open(path, flags | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        import stat
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file: %s" % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_nofollow(path, errors="surrogateescape"):
+    with os.fdopen(_open_regular_nofollow(path), encoding="utf-8", errors=errors) as f:
+        return f.read()
+
+
 # ---------------------------------------------------------------- 判定表の検査
 
 def _unwrap(c):
@@ -370,8 +389,11 @@ _DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
 _DEVIN_EXPLICIT_HIGH = re.compile(
     r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
     r"|\b(?:high|critical)[\s-]+(?:severity|risk|priority)\b", re.I)
-# 打ち消し・範囲の言い方（no high-severity issues・focused on the high-risk areas）。直前の数語にあれば明示の High にしない
-_DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|any|zero|nothing|never|focus(?:ed|ing)?\s+on|on\s+the)\b[\w\s,-]{0,24}$", re.I)
+# 打ち消しの言い方（no high-severity issues・not any high-risk changes）。否定の語が直前の数語にあれば明示の High にしない。
+# 範囲の言い方は、High の直前に続けて書いたもの（focused on the high-risk areas）だけを打ち消しにする。any・on the のような
+# 否定でない語は打ち消しにしない（any unauthenticated user, high severity を数える。2026-12-09 の 27 周目の指摘）
+_DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|zero|nothing|never)\b[\w\s,-]{0,24}$"
+                             r"|\bfocus(?:ed|ing)?\s+on(?:\s+the)?\s*$", re.I)
 
 
 def _devin_explicit_high(l):
@@ -458,8 +480,8 @@ _DEVIN_LOC_AT = re.compile(r"([^\s`*:|]+?):(\d+)\b")
 # 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
 # （「SQL injection in app.py:11」のような理由の文をパスにしない）
 _DEVIN_LOC_AT_SP = re.compile(r"([^`*:|\n]{1,300}?):(\d+)\b")
-# 先頭の区切りと、段の閉じ側の装飾（**[Medium]** の後ろの ** など。空白が続くもの）を外す
-_DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*(?:[*_`]+(?=\s))?[\s|:—–-]*")
+# 先頭の区切りと、段の閉じ側の装飾（**[Medium]** の後ろの ** など。空白か区切り（**[Medium]**: のコロン）が続くもの）を外す
+_DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*(?:[*_`]+(?=[\s|:：—–-]))?[\s|:：—–-]*")
 # 位置を囲む装飾（開きと閉じ）。対になっているときだけ外す（_config.py の _ や [slug] の [ はファイル名の一部）
 _DEVIN_LOC_WRAP = (("**", "**"), ("__", "__"), ("`", "`"), ("*", "*"), ("_", "_"), ("(", ")"), ("[", "]"))
 
@@ -1141,18 +1163,21 @@ def cmd_devin_redact(a):
         sys.exit(5)
     found = False
     for p in a.files:
-        if not os.path.exists(p):
+        if not os.path.lexists(p):
             continue
         try:
+            # リンクは辿らない（Devin が書ける場所のファイルをリンクに置き換えられると、リンクの先の認証のファイルなどを
+            # 書き換えうる。2026-12-09 の 27 周目の指摘）。開いた同じ fd で読み、伏せた中身を書き戻す。
             # UTF-8 でないバイトは surrogateescape でそのまま書き戻す（U+FFFD に置き換えない）
-            with open(p, encoding="utf-8", errors="surrogateescape") as f:
+            with os.fdopen(_open_regular_nofollow(p, os.O_RDWR), "r+", encoding="utf-8", errors="surrogateescape") as f:
                 t = f.read()
-            n = t
-            for v in vals:
-                n = n.replace(v, "[REDACTED]")
-            if n != t:
-                found = True
-                with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
+                n = t
+                for v in vals:
+                    n = n.replace(v, "[REDACTED]")
+                if n != t:
+                    found = True
+                    f.seek(0)
+                    f.truncate()
                     f.write(n)
         except OSError:
             sys.exit(5)
@@ -1188,8 +1213,7 @@ def _tool_args_mention(steps, names):
 def cmd_devin_models(a):
     """export に残った、エージェントの手のモデル名（重複を除いて , でつなぐ）。読めなければ終了コード 1"""
     try:
-        with open(a.export, encoding="utf-8") as f:
-            raw = f.read()
+        raw = _read_nofollow(a.export, errors="strict")   # export は Devin が書ける場所にある。リンクは辿らない
         d = json.loads(raw)
         steps = d.get("steps", [])
         names = {str(x.get("model_name")) for x in steps if isinstance(x, dict) and x.get("source") == "agent"}
@@ -1223,7 +1247,11 @@ def cmd_devin_models(a):
 
 def cmd_devin_count(a):
     """捨てる出力の段の数だけを出す（本文は出さない）"""
-    lv = devin_levels(read(a.file))
+    try:
+        t = _read_nofollow(a.file, errors="replace")   # リンクは辿らない（読めなければ終了コード 1。呼び出し元は High とみなす）
+    except (OSError, ValueError):
+        sys.exit(1)
+    lv = devin_levels(t)
     print("high=%d medium=%d low=%d loose=%d loose_high=%d unlabeled=%d"
           % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"], lv["unlabeled"]))
 

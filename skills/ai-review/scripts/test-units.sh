@@ -1325,5 +1325,61 @@ printf 'profile = "p"\n[profiles.p]\nforced_login_method = "api"\n' > "$T/cgf.to
 "$TOMLPY" -I "$GP" codex-guard --config "$T/cgf.toml" >/dev/null 2>&1 && ng "codex-guard: プロファイルの forced_login_method を通した" || ok "codex-guard: プロファイルで選んだ forced_login_method も止める"
 rm -f "$T/cgf.toml"
 else echo "  SKIP tomllib のある python が無いので、codex-guard のケースを飛ばす"; fi
+# ---- 27 周目の指摘 ----
+# escalation-check（R3）: マージのコミットで足して、別のマージで消した秘密情報のファイルも secret_paths に入れる
+r27="$T/r27"; mkdir -p "$r27" && ( cd "$r27" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && git checkout -qb side && echo s > s.txt && G add s.txt && G commit -qm side && git checkout -q feat && echo f > f.txt && G add f.txt && G commit -qm f \
+  && G merge -q --no-ff --no-commit side && printf 'K=1\n' > .env && G add -f .env && G commit -qm m1 \
+  && git checkout -qb side2 HEAD~1 && echo t > t.txt && G add t.txt && G commit -qm side2 && git checkout -q feat \
+  && G merge -q --no-ff --no-commit side2 && G rm -q .env && G commit -qm m2 ) >/dev/null 2>&1
+o27="$(cd "$r27" && git diff --name-only origin/main HEAD | tr '\n' ' ')"
+o27h="$(cd "$r27" && git log --name-only --format= origin/main..HEAD | tr '\n' ' ')"
+o27e="$(cd "$r27" && "$ESC" --base origin/main 2>/dev/null)"
+case "$o27$o27h" in *.env*) ng "escalation-check（R3 の準備）: マージの外に .env が出た: $o27 / $o27h" ;; *)
+  printf '%s' "$o27e" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check: マージのコミットで足して消した秘密情報のファイルも secret_paths に入れる" || ng "escalation-check（R3）: $o27e" ;;
+esac
+# escalation-check（R2）: --local でも、比較元から HEAD までのコミット済み（push 前）の履歴の秘密情報のファイルを数える
+r27l="$T/r27l"; mkdir -p "$r27l" && ( cd "$r27l" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm && echo y > b.txt ) >/dev/null 2>&1
+o27l="$(cd "$r27l" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o27l" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert ".env" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --local: push 前のコミットで足して消した秘密情報のファイルも secret_paths に入れる" || ng "escalation-check（R2）: $o27l"
+# 比較元を明示したとき（Devin のコピーの再判定）は、その比較元から HEAD までを見る（比較元より前の履歴は数えない）
+o27b="$(cd "$r27l" && "$ESC" --local --base "$(git -C "$r27l" rev-parse HEAD)" 2>/dev/null)"
+printf '%s' "$o27b" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["secret_paths"] == [], d' 2>/dev/null && ok "escalation-check --local --base: 比較元より前の履歴は数えない" || ng "escalation-check（R2 の比較元）: $o27b"
+# gate（R5・R7）: **[Medium]**: の後の空白を含むパスを保つ。打ち消しは否定の語だけ
+out="$(python3 -I - "$here" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+f = gate.devin_findings("**[Medium]**: src/auth/role checks.py:42 role check skipped")
+assert f and f[0][2] == "src/auth/role checks.py" and f[0][3] == 42, ("R5", f)
+f = gate.devin_findings("**[Medium]** src/auth/role checks.py:42 role check skipped")
+assert f and f[0][2] == "src/auth/role checks.py", ("R5-space", f)
+for t in ("[Low] util.py:3 minor naming issue\nThe login endpoint can be called by any unauthenticated user, high severity.\n",
+          "[Low] util.py:3 minor naming issue\nThe check runs on the admin endpoint, high severity.\n",
+          "[Low] util.py:3 x\nThe exploit focused on the admin endpoint, high severity.\n"):
+    v, lv = gate.devin_verdict(t)
+    assert v == "block", ("R7", t, v, lv)
+for t in ("No problems found.\nI found no high-severity issues.\n",
+          "No problems found.\nI focused on the high-risk areas and found nothing.\n",
+          "No problems found.\nThere are not any high-severity problems.\n"):
+    v, lv = gate.devin_verdict(t)
+    assert v == "pass", ("R7-neg", t, v, lv)
+print("ok")
+PY
+)"
+[ "$out" = "ok" ] && ok "gate: **[Medium]**: の後の空白を含むパスを保ち、打ち消しは否定の語だけにする（any・on the は打ち消しにしない）" || ng "gate（27 周目）: $out"
+# gate（R6）: Devin の出力・export がリンクなら、伏せ字・モデルの確認・段の数はリンクを辿らず、確かめられないとする
+mkdir -p "$T/r6"; printf 'token = "r6-secret-value-1234"\n' > "$T/r6/cred.toml"; cp "$T/r6/cred.toml" "$T/r6/victim.toml"
+ln -sf "$T/r6/victim.toml" "$T/r6/out.md"
+python3 -I "$GP" devin-redact --secrets-from "$T/r6/cred.toml" "$T/r6/out.md" >/dev/null 2>&1; rc6=$?
+[ $rc6 -eq 5 ] && cmp -s "$T/r6/cred.toml" "$T/r6/victim.toml" && ok "devin-redact: 出力がリンクなら辿らずに確かめられないとする（リンクの先を書き換えない）" || ng "devin-redact（R6）: rc=$rc6 victim=$(cat "$T/r6/victim.toml")"
+printf '{"steps": [{"source": "agent", "model_name": "swe-2-1-high", "tool_calls": [{"function_name": "exec", "arguments": {"command": "git diff"}}]}]}\n' > "$T/r6/real.json"
+ln -sf "$T/r6/real.json" "$T/r6/export.json"
+python3 -I "$GP" devin-models --export "$T/r6/export.json" >/dev/null 2>&1; rc6=$?
+[ $rc6 -eq 1 ] && ok "devin-models: export がリンクなら辿らずに読めないとする" || ng "devin-models（R6）: rc=$rc6"
+printf '[High] a.py:1 x\n' > "$T/r6/real.md"; ln -sf "$T/r6/real.md" "$T/r6/count.md"
+o6="$(python3 -I "$GP" devin-count --file "$T/r6/count.md" 2>/dev/null)"; rc6=$?
+[ $rc6 -ne 0 ] && ok "devin-count: 出力がリンクなら辿らない" || ng "devin-count（R6）: rc=$rc6 $o6"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
