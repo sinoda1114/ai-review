@@ -1673,7 +1673,7 @@ sed -i.bak "s|FAKE_DIR|$T|g" "$T/fcx/codex"; rm -f "$T/fcx/codex.bak"; chmod +x 
 cxrun(){ printf '{"tokens": "orig"}\n' > "$T/cxreal/auth.json"; rm -f "$T"/cx-*.log; CODEX_HOME="$T/cxreal" PATH="$T/fcx:/usr/bin:/bin" "$BASH" "$RR" --no-devin --out ".review-reports/$1" >/dev/null 2>&1; }
 cxrun cxa
 ch="$(cat "$T/cx-home.log" 2>/dev/null)"
-[ -n "$ch" ] && [ "$ch" != "$T/cxreal" ] && [ "$(cat "$T/cx-config.log")" = empty ] && [ "$(cat "$T/cx-auth.log")" = "$T/cxreal/auth.json" ] && [ ! -e "$ch" ] && ok "Codex は空の config.toml と本物の auth.json へのリンクだけの CODEX_HOME で動き、終わったら消す" || ng "cxa: home=$ch config=$(cat "$T/cx-config.log" 2>/dev/null) auth=$(cat "$T/cx-auth.log" 2>/dev/null) $(cat .review-reports/cxa/status.txt)"
+[ -n "$ch" ] && [ "$ch" != "$T/cxreal" ] && [ "$(cat "$T/cx-config.log")" = empty ] && [ "$(cat "$T/cx-auth.log")" = "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/cxreal/auth.json")" ] && [ ! -e "$ch" ] && ok "Codex は空の config.toml と本物の auth.json へのリンクだけの CODEX_HOME で動き、終わったら消す" || ng "cxa: home=$ch config=$(cat "$T/cx-config.log" 2>/dev/null) auth=$(cat "$T/cx-auth.log" 2>/dev/null) $(cat .review-reports/cxa/status.txt)"
 grep -q '"orig"' "$T/cxreal/auth.json" && ! grep -q '^WARN.*auth.json' .review-reports/cxa/status.txt && ok "auth.json が置き換わらなければ、本物はそのまま" || ng "cxa: $(cat "$T/cxreal/auth.json")"
 [ -s "$T/cx-args.log" ] && ! grep -q 'mcp_servers' "$T/cx-args.log" && ok "効かない -c mcp_servers={} は付けない" || ng "codex の引数: $(cat "$T/cx-args.log" 2>/dev/null)"
 printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; cxrun cxb; rm -f "$T/cx-rotate"
@@ -1682,5 +1682,22 @@ printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; touch "$T/cx-rotate-real"; 
 grep -q '"changed-by-other"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxc/status.txt && ok "本物の auth.json も変わっていたら、書き戻さずに WARN を残す" || ng "cxc: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxc/status.txt)"
 printf 'not json' > "$T/cx-rotate"; cxrun cxd; rm -f "$T/cx-rotate"
 grep -q '"orig"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxd/status.txt && ok "置き換わった auth.json が正しい JSON でなければ、書き戻さずに WARN を残す" || ng "cxd: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxd/status.txt)"
+# 中身は認証の形（tokens か OPENAI_API_KEY を持つ object）でなければ書き戻さない
+printf '{}\n' > "$T/cx-rotate"; cxrun cxe; rm -f "$T/cx-rotate"
+grep -q '"orig"' "$T/cxreal/auth.json" && grep -q '^WARN codex-review .*auth.json' .review-reports/cxe/status.txt && ok "置き換わった auth.json が {} なら、書き戻さずに WARN を残す" || ng "cxe: $(cat "$T/cxreal/auth.json") $(grep WARN .review-reports/cxe/status.txt)"
+rm -f "$T/cxreal/auth.lock" "$T/cxreal/auth.json.lock"; printf '{"OPENAI_API_KEY": "k"}\n' > "$T/cx-rotate"; cxrun cxe2; rm -f "$T/cx-rotate"
+grep -q '"OPENAI_API_KEY"' "$T/cxreal/auth.json" && ! grep -q '^WARN.*auth.json' .review-reports/cxe2/status.txt && ok "OPENAI_API_KEY を持つ object なら書き戻す" || ng "cxe2: $(grep WARN .review-reports/cxe2/status.txt)"
+[ "$(stat -f %Lp "$T/cxreal/auth.lock" 2>/dev/null || stat -c %a "$T/cxreal/auth.lock")" = 600 ] && ok "書き戻しのときに作る錠のファイルは 0600" || ng "auth.lock の権限"
+# 本物の Codex と同じ錠（本物の CODEX_HOME の auth.lock → auth.json.lock）を握れなければ書き戻さない
+for lk in auth.lock auth.json.lock; do
+  rm -f "$T/cx-locked"
+  python3 -c 'import fcntl,os,sys,time
+fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); open(sys.argv[2],"w").close()
+end=time.time()+60
+while time.time()<end and os.path.exists(sys.argv[2]): time.sleep(0.1)' "$T/cxreal/$lk" "$T/cx-locked" & lpid=$!
+  i=0; while [ ! -e "$T/cx-locked" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+  printf '{"tokens": "refreshed"}\n' > "$T/cx-rotate"; AI_REVIEW_CODEX_LOCK_WAIT=1 cxrun "cxf-$lk"; rm -f "$T/cx-rotate" "$T/cx-locked"; wait $lpid 2>/dev/null
+  grep -q '"orig"' "$T/cxreal/auth.json" && grep -q "^WARN codex-review .*$lk" ".review-reports/cxf-$lk/status.txt" && ok "本物の Codex が $lk を握っている間は書き戻さず WARN を残す" || ng "cxf-$lk: $(cat "$T/cxreal/auth.json") $(grep WARN ".review-reports/cxf-$lk/status.txt")"
+done
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

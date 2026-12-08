@@ -767,33 +767,91 @@ tree_cfg_dir() {
 codex_real_home="${CODEX_HOME:-$HOME/.codex}"; codex_real_home="${codex_real_home%/}"
 codex_homes=""
 codex_make_home() {  # <name>。作ったフォルダを codex_home に置く
-  local v h a; v="$(vn "$1")"; codex_home=""
+  local v h a rd ra; v="$(vn "$1")"; codex_home=""
   h="$(mktemp -d "$tmp_root/ai-review-codex.$$.XXXXXX" 2>/dev/null)" || return 1
   codex_homes="$codex_homes $1"; eval "cxh_$v=\$h"
   chmod 700 "$h" && : > "$h/config.toml" || return 1
+  # 錠は本物の CODEX_HOME（リンクを解決した実体）に置かれる。書き戻し先は本物の auth.json の実体（リンクなら行き先）
+  rd="$(cd "$codex_real_home" 2>/dev/null && pwd -P)" || rd=""
   a="$codex_real_home/auth.json"
-  if [ -f "$a" ]; then
-    ln -s "$a" "$h/auth.json" || return 1
-    eval "cxsha_$v=\$(file_sha256 \"\$a\")"
+  if [ -n "$rd" ] && [ -f "$rd/auth.json" ]; then
+    ra="$("$py" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$rd/auth.json" 2>/dev/null)" || return 1
+    [ -n "$ra" ] && ln -s "$ra" "$h/auth.json" || return 1
+    eval "cxrd_$v=\$rd; cxra_$v=\$ra; cxsha_$v=\$(file_sha256 \"\$ra\")"
   fi
   codex_home="$h"
 }
-# Codex が auth.json のリンクを普通のファイルに置き換えていたら（トークンの更新）、本物が起動前と同じで、置き換わった中身が
-# 正しい JSON のときだけ、本物に書き戻す（umask 077 の一時ファイルを mv で置き換える）。それ以外は WARN を残す。最後にフォルダを消す
+# Codex が auth.json のリンクを普通のファイルに置き換えていたら（トークンの更新）、本物に書き戻す。
+# Codex CLI は auth.json を書くとき、CODEX_HOME の auth.lock を待って取り、続けて auth.json.lock を取る（0.171.0 で実測。
+# auth.lock を握られると待ち続け、auth.json.lock を握られると 5 秒で諦める）。書き戻しも本物の CODEX_HOME で同じ順に
+# 同じ錠（flock）を取り、握ったまま「本物が起動前から変わっていないか」を比べてから、同じフォルダの一時ファイル（0600、fsync）を
+# os.replace で置き換える。書き戻すのは、中身が認証の形（tokens か OPENAI_API_KEY を持つ JSON の object）のときだけ。
+# 錠を待つのは最大 AI_REVIEW_CODEX_LOCK_WAIT 秒（既定 10。テストだけが変える）。書き戻せなければ WARN を残す。最後にフォルダを消す
 codex_finish_homes() {
-  local n v h sha a nf
+  local n v h sha rd ra why
   for n in $codex_homes; do
-    v="$(vn "$n")"; eval "h=\${cxh_$v:-}; sha=\${cxsha_$v:-}"
+    v="$(vn "$n")"; eval "h=\${cxh_$v:-}; sha=\${cxsha_$v:-}; rd=\${cxrd_$v:-}; ra=\${cxra_$v:-}"
     [ -n "$h" ] && [ -d "$h" ] || continue
-    a="$codex_real_home/auth.json"
     if [ -f "$h/auth.json" ] && [ ! -L "$h/auth.json" ]; then
-      if [ -n "$sha" ] && [ "$(file_sha256 "$a")" = "$sha" ] && "$py" -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$h/auth.json" 2>/dev/null; then
-        nf="$(umask 077; mktemp "$codex_real_home/.auth.json.ai-review.XXXXXX" 2>/dev/null)" &&
-          ( umask 077; cat "$h/auth.json" > "$nf" ) && chmod 600 "$nf" && mv -f "$nf" "$a" ||
-          { [ -n "${nf:-}" ] && rm -f "$nf"; echo "WARN $n Codex が更新した auth.json を本物に書き戻せなかった（codex login status で確かめる）" >> "$status"; }
+      if [ -z "$sha" ] || [ -z "$rd" ] || [ -z "$ra" ]; then
+        why="起動前の本物の auth.json を控えていない"
       else
-        echo "WARN $n Codex が更新した auth.json を本物に書き戻さなかった（本物が実行中に変わったか、中身が正しい JSON でない。codex login status で確かめる）" >> "$status"
+        why="$("$py" -I - "$h/auth.json" "$ra" "$rd" "$sha" "${AI_REVIEW_CODEX_LOCK_WAIT:-10}" <<'PYEOF' 2>&1
+import fcntl, hashlib, json, os, sys, tempfile, time
+src, real, home, want, wait = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
+def fail(m):
+    print(m)
+    sys.exit(1)
+try:
+    data = open(src, "rb").read()
+    obj = json.loads(data)
+except Exception:
+    fail("更新された中身が JSON として読めない")
+if not isinstance(obj, dict) or not ({"tokens", "OPENAI_API_KEY"} & set(obj)):
+    fail("更新された中身が認証の形（tokens か OPENAI_API_KEY を持つ object）でない")
+held = []
+for name in ("auth.lock", "auth.json.lock"):
+    try:
+        fd = os.open(os.path.join(home, name), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        fail("本物の CODEX_HOME に錠（%s）を作れない" % name)
+    end = time.time() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.time() > end:
+                fail("本物の Codex が認証の錠（%s）を握っている" % name)
+            time.sleep(0.1)
+    held.append(fd)
+try:
+    cur = hashlib.sha256(open(real, "rb").read()).hexdigest()
+except OSError:
+    fail("本物の auth.json を読めない")
+if cur != want:
+    fail("本物の auth.json が実行中に変わった")
+tmp = None
+try:
+    fd, tmp = tempfile.mkstemp(prefix=".auth.json.ai-review.", dir=os.path.dirname(real))
+    os.fchmod(fd, 0o600)
+    rest = data
+    while rest:
+        rest = rest[os.write(fd, rest):]
+    os.fsync(fd)
+    os.close(fd)
+    os.replace(tmp, real)
+except Exception:
+    if tmp:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    fail("本物の auth.json に書き込めない")
+PYEOF
+)" && why=""
       fi
+      [ -n "$why" ] && echo "WARN $n Codex が更新した auth.json を本物に書き戻さなかった（${why}。codex login status で確かめる）" >> "$status"
     fi
     rm -rf "$h"; eval "cxh_$v="
   done
