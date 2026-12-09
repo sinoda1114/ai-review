@@ -555,18 +555,35 @@ def _devin_empty_item(l):
 _DEVIN_RULE_LINE = re.compile(r"^[\s\-*_=|:]+$")
 
 
+def _devin_heading_level(l):
+    """# の見出しの深さ（# の数）。# の見出しでなければ 0"""
+    m = re.match(r"^\s*(#{1,6})\s", l)
+    return len(m.group(1)) if m else 0
+
+
+def _devin_sub_heading(l, level):
+    """段の見出し（深さ level）の下の、段の無いより深い # の見出し（## High の下の ### 指摘の名前）か。
+    親の段を引き継ぐ（44 周目の指摘）。level が 0（# の無いまとまりの見出し）なら引き継がない"""
+    d = _devin_heading_level(l)
+    return bool(level) and d > level and not _devin_heading_sev(l) and not _devin_group_label(l)
+
+
 def _devin_high_section(lines):
     """段の語だけの High の見出し（## High Severity Findings・**High Issues**。件数 0 は除く）の下に、中身があるか。
     中身に数えないもの: 空行・区切り・「無し」だけの行・集計の行・段の行（その段で数える）とその続き（字下げの深い子と、
     空行までの地の文）。見出しそのものは指摘に数えない（41 周目の指摘）"""
     pending = False
+    plevel = 0       # High の見出しの深さ
     finding = None   # 直前の段の行の字下げの幅
     cont = False     # 段の行の直後の、空行までの続き
     for raw in lines:
         l = raw[:_DEVIN_MAX_LINE]
+        if pending and _devin_sub_heading(l, plevel):
+            return True   # High の見出しの下の小見出し（### 指摘の名前）は、それ自体が High の中身（44 周目の指摘）
         if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l):
             g = _devin_group_label(l) or _devin_heading_sev(l)
             pending = g == "high" and _devin_label_count(l) != 0
+            plevel = _devin_heading_level(l)
             finding, cont = None, False
             continue
         if not l.strip():
@@ -764,12 +781,20 @@ def devin_levels(text):
     fenced = _devin_fenced(text)
     if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] or _DEVIN_NONE.match(l) for l in outside):
         fhead = None
+        flevel = 0       # 段の見出しの深さ（その下の小見出しは段を引き継ぐ）
         fparent = None   # 直前の指摘の字下げの幅（その子の箇条書きは数えない。40 周目の指摘）
         for l in fenced:
             sev, summary, tail = devin_line_info(l)
+            if fhead and _devin_sub_heading(l, flevel):
+                # 段の見出しの下の小見出しは、親の段を引き継ぐ。小見出しそのものも、その段の読めない形の指摘にする（44 周目の指摘）
+                fparent = None
+                if fhead == "high":
+                    loose = loose_high = True
+                continue
             if _DEVIN_ANY_HEADING.match(l):
                 fparent = None
                 fhead = _devin_heading_sev(l)
+                flevel = _devin_heading_level(l)
                 if fhead and _devin_label_count(l) == 0:
                     fhead = None
                     continue
@@ -823,14 +848,24 @@ def devin_levels(text):
                 loose_high = loose_high or fhead == "high"
     head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
     ghead = None  # 直前のまとまりの見出し（# の無い **Medium Findings** など）の段。位置の無い箇条書きにだけ使う
+    hlevel = 0    # 直前の # の見出しの深さ（その下の段の無い小見出しは、段を引き継ぐ）
     parent = None  # 直前の指摘（段の行か、数えた箇条書き）の字下げの幅。その子の箇条書きは数えない（40 周目の指摘）
     hcount = {"high": 0, "medium": 0, "low": 0}  # 件数付きの見出しが示す、段ごとの件数の和
     for l in _devin_lines(text):
         sev, summary, tail = devin_line_info(l)
+        if (head or ghead) and _devin_sub_heading(l, hlevel):
+            # 段の見出しの下の小見出し（## High の下の ### 指摘の名前）は、親の段を引き継ぐ。小見出しそのものも、その段の
+            # 読めない形の指摘として数える（44 周目の指摘）
+            # （Medium・Low の小見出しは、下の行をその段で数えるだけにする。重い側に倒すのは High だけ）
+            parent = None
+            if (head or ghead) == "high":
+                loose = loose_high = True
+            continue
         if _DEVIN_ANY_HEADING.match(l):
             parent = None
             head = _devin_heading_sev(l)
             ghead = None
+            hlevel = _devin_heading_level(l)
             if head and _devin_label_count(l) == 0:
                 head = None   # 件数 0 の見出し（## High Severity Findings (0)）は集計で、段に数えない（34 周目の指摘）
                 continue
@@ -876,7 +911,12 @@ def devin_levels(text):
             hs = _devin_heading_sev(l)
             if hs:
                 f, h = True, h or hs == "high"
-            if _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l):
+            if (_DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)) and _devin_child_item(l, parent) \
+                    and not head and not _devin_high_word(l):
+                # 直前の指摘より深く字下げした、位置の参照（補足の「See also b.py:9」など）は、その指摘の続きで、別の指摘に
+                # 数えない（44 周目の指摘）
+                pass
+            elif _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l):
                 unlabeled = True  # 段の無い path:line の行（段を付け忘れた指摘かもしれない）
                 # 形を問わず High に寄せる単語があれば High（読めない形の段として数える）
                 if _devin_high_word(l):

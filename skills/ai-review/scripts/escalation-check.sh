@@ -530,11 +530,15 @@ secret_paths="$(printf '%s\n%s\n' "$secret_paths" "$local_secret_paths" | awk 'N
 # 本文のルールに当てて理由に載せない。secret_exempt にも外させない。30 周目の指摘）。改名の連なり（.env → a → b）もたどる
 secret_closure() {
   [ -s "$_pairs" ] || { printf '%s\n' "$secret_paths"; return; }
-  printf '%s\n' "$secret_paths" | awk -v pf="$_pairs" '
+  # 一覧のパスは環境変数で文字どおりに渡す（awk -v はバックスラッシュをエスケープとして解く）。読めなければ判定を止める
+  # （複写先を秘密情報にできないまま外部モデルを起動しない。44 周目の指摘）
+  printf '%s\n' "$secret_paths" | AIR_PAIRS="$_pairs" awk '
     NF { s[$0] = 1; print }
     END {
+      pf = ENVIRON["AIR_PAIRS"]
       n = 0
-      while ((getline a < pf) > 0) { if ((getline b < pf) <= 0) break; n++; src[n] = a; dst[n] = b }
+      while ((r = (getline a < pf)) > 0) { if ((getline b < pf) <= 0) break; n++; src[n] = a; dst[n] = b }
+      if (r < 0) exit 3
       do {
         ch = 0
         for (i = 1; i <= n; i++) if ((src[i] in s) && !(dst[i] in s)) { s[dst[i]] = 1; print dst[i]; ch = 1 }
@@ -542,7 +546,12 @@ secret_closure() {
     }'
 }
 # 中身ごとの中継の名前（//b/…）は外す（git のパスは / で始まらない）
-secret_paths="$(secret_closure | awk 'substr($0, 1, 2) != "//"')"
+if ! sc="$(secret_closure)"; then
+  echo "ERROR: 秘密情報のファイルの改名先・複写先の一覧を読めません" >&2
+  echo '{"error":"秘密情報のファイルの改名先・複写先の一覧を読めません"}'
+  exit 2
+fi
+secret_paths="$(printf '%s\n' "$sc" | awk 'substr($0, 1, 2) != "//"')"
 
 content_lines="$added_lines"
 if [ -n "$(printf '%s' "$secret_paths" | tr -d '[:space:]')" ]; then

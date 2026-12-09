@@ -1488,9 +1488,15 @@ devin_unavailable() {
   # 呼び出し元が環境変数で別の git のディレクトリ・オブジェクトを指していると、Devin のコピーを作る git（env -i）は
   # 作業ツリーの側の HEAD・index・オブジェクトを読み、判定した差分と違うものを Devin に渡しうる（43 周目の指摘）。
   # オブジェクトの置き場の指定があるか、git のディレクトリが食い違えば使わない
-  if [ -n "${GIT_OBJECT_DIRECTORY:-}" ] || [ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]; then
-    echo "GIT_OBJECT_DIRECTORY か GIT_ALTERNATE_OBJECT_DIRECTORIES が指定されている（Devin のコピーに同じオブジェクトを写せない）"; return
-  fi
+  # 履歴の見え方を変える指定（浅い履歴・置換・grafts・名前空間・共通のディレクトリ）も同じく、判定（呼び出し元の環境を
+  # 引き継ぐ）と Devin のコピー（env -i で落とす）とで見える履歴が食い違うので使わない（44 周目の指摘）
+  local gv
+  for gv in GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE \
+            GIT_NO_REPLACE_OBJECTS GIT_COMMON_DIR GIT_NAMESPACE; do
+    if [ -n "$(printenv "$gv" 2>/dev/null)" ]; then
+      echo "$gv が指定されている（判定と Devin のコピーとで、見えるオブジェクト・履歴が食い違う）"; return
+    fi
+  done
   local gd_caller gd_devin
   gd_caller="$(git rev-parse --absolute-git-dir 2>/dev/null)"
   gd_devin="$("${devin_git[@]}" -C "$repo_top" rev-parse --absolute-git-dir 2>/dev/null)"

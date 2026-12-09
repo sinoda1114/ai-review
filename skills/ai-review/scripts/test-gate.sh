@@ -1294,6 +1294,10 @@ grep -q '^FALLBACK devin-review -> codex-review (呼び出し元の git のデ�
 GIT_OBJECT_DIRECTORY="$(git rev-parse --git-path objects)" run --local --out .review-reports/dvod43
 rm -f dv43.txt
 grep -q '^FALLBACK devin-review -> codex-review (GIT_OBJECT_DIRECTORY' .review-reports/dvod43/status.txt && ok "GIT_OBJECT_DIRECTORY が指定されていれば Codex に切り替える" || ng "dvod43: $(cat .review-reports/dvod43/status.txt 2>/dev/null)"
+# 44 周目の指摘: 履歴の見え方を変える指定（GIT_SHALLOW_FILE など）があれば、Devin を使わずに切り替える（branch でも）
+: > "$T/shallow44"
+GIT_SHALLOW_FILE="$T/shallow44" run --out .review-reports/dvsh44
+grep -q '^FALLBACK devin-review -> codex-review (GIT_SHALLOW_FILE' .review-reports/dvsh44/status.txt && ! grep -q '^started devin-review' .review-reports/dvsh44/status.txt && ok "GIT_SHALLOW_FILE が指定されていれば、Devin を使わずに Codex に切り替える" || ng "dvsh44: $(cat .review-reports/dvsh44/status.txt 2>/dev/null)"
 run --out .review-reports/dvf-off --no-devin
 grep -q '^FALLBACK devin-review -> codex-review (--no-devin)' .review-reports/dvf-off/status.txt && ! grep -q '^started devin' .review-reports/dvf-off/status.txt && ok "--no-devin は最初から Codex で回す" || ng "dvf-off: $(cat .review-reports/dvf-off/status.txt)"
 run --out .review-reports/dvf-ext --no-external

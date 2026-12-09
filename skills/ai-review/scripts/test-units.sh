@@ -2053,5 +2053,33 @@ print("ok")
 PY43
 )"
 [ "$out" = "ok" ] && ok "gate: 段の語だけの見出しは指摘にせず、Medium・Low の見出しの下の位置の無い箇条書きも数える" || ng "gate（43 周目 見出し）: $out"
+# ---- 44 周目の指摘 ----
+# gate: 段の見出しの下の、段の無い小見出し（## High の下の ### 指摘の名前）は親の段を引き継ぐ。直前の指摘より深く
+# 字下げした位置の参照（補足）は、別の段の無い指摘に数えない
+out="$(python3 -I - "$here" <<'PY44' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("## High\n### SQL injection in login\nThe query concatenates input.\n\n[Low] a.py:1 typo\n", "block", None),
+    ("## High\n### SQL injection in login\n- a.py:3 builds the query by concatenation\n\n[Low] b.py:1 typo\n", "block", None),
+    ("[Low] a.py:1 x\n\n```\n## High\n### Auth\n- missing check\n```\n", "block", None),
+    ("## High\n- None.\n\n## Low\n### Typo\n[Low] a.py:1 typo\n", "must-address", None),
+    ("## Findings\n### Notes\n[Low] a.py:1 typo\n", "must-address", None),
+    ("[Medium] a.py:1 race\n  - See also b.py:9 for the caller\n", "must-address", False),
+    ("[Medium] a.py:1 race\n- b.py:9 another problem\n", "must-address", True),
+    ("[Low] a.py:1 x\n  - b.py:9 critical auth bypass\n", "block", None),
+]
+for text, want, unl in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+    assert unl is None or lv["unlabeled"] == unl, (text, lv)
+print("ok")
+PY44
+)"
+[ "$out" = "ok" ] && ok "gate: 段の見出しの下の小見出しは親の段を引き継ぎ、字下げした補足の位置は別の指摘に数えない" || ng "gate（44 周目 小見出し）: $out"
+# escalation-check: 一時フォルダの名前にバックスラッシュがあっても、秘密情報のファイルの複写先を秘密情報にする
+mkdir -p "$T/bs\\n44" && o44="$(cd "$r30c" && TMPDIR="$T/bs\\n44" "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o44" | no_secret_body copy.txt 2>/dev/null && ok "escalation-check: 一時フォルダの名前にバックスラッシュがあっても、複写先を秘密情報にする" || ng "escalation-check（44 周目 バックスラッシュ）: $o44"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
