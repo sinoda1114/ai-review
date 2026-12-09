@@ -635,7 +635,7 @@ python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.to
 python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.toml --secrets-from "$T/no-such.toml" >/dev/null 2>&1; [ $? -eq 1 ] && ok "認証のファイルを読めなければ export を確かめられない（1）" || ng "export: 読めない認証で通した"
 # 捨てた出力の段だけを数える（本文は出さない）
 printf '[High] a.py:1 x\n[Medium] b.py:2 y\n' > "$T/disc.md"
-[ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0 unlabeled=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
+[ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0 unlabeled=0 unreadable=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
 echo "27. Devin（9 回目の指摘）"
 out="$(python3 -I - "$here" <<'PY' 2>&1
 import sys
@@ -1823,5 +1823,33 @@ print("ok")
 PY38
 )"
 [ "$out" = "ok" ] && ok "gate: フェンスの中の位置の無い段の行も数える（[High] は High）" || ng "gate（38 周目 フェンスの位置の無い段）: $out"
+# ---- 39 周目の指摘 ----
+# gate: 段の見出し（### High）の下の、位置も段も無い箇条書きも、その見出しの段の指摘として数える（「- None」は数えない）。
+# 捨てた Devin の出力が読めない形（段も位置も「No problems found.」も無い文章）なら、DISCARDED に unreadable=1 を残して MUST-ADDRESS
+out="$(python3 -I - "$here" "$T" <<'PY39' 2>&1
+import os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] a.py:1 typo\n\n### High\n- Crashes on empty input.\n")
+assert v == "block", ("high-section-bullet", v, lv)
+v, lv = gate.devin_verdict("### High\n- None\n\n### Low\n[Low] a.py:1 typo\n")
+assert v == "must-address", ("high-section-none", v, lv)
+v, lv = gate.devin_verdict("### Medium\n[Medium] a.py:1 race\n  - Suggestion: add a lock.\n")
+assert v == "must-address", ("medium-sub-bullet", v, lv)
+d = os.path.join(sys.argv[2], "d39"); os.makedirs(d, exist_ok=True)
+f = os.path.join(d, "prose.md")
+open(f, "w").write("The new admin endpoint lacks an authentication check and anyone can call it.\n")
+r = subprocess.run([sys.executable, "-I", os.path.join(sys.argv[1], "gate.py"), "devin-count", "--file", f], capture_output=True, text=True)
+assert "unreadable=1" in r.stdout, ("count", r.stdout, r.stderr)
+open(os.path.join(d, "own-review.md"), "w").write("## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n")
+open(os.path.join(d, "codex-review.md"), "w").write("No findings.\n")
+open(os.path.join(d, "status.txt"), "w").write("FALLBACK devin-review -> codex-review (テスト)\nstarted codex-review pid=1\nok codex-review 1 lines\n"
+                                                 "DISCARDED devin-review high=0 medium=0 low=0 loose=0 loose_high=0 unlabeled=0 unreadable=1\n")
+s = gate.summarize(d)
+assert s["floor"] == "must-address" and any(i["source"] == "discarded:devin-review" for i in s["auto_items"]), s
+print("ok")
+PY39
+)"
+[ "$out" = "ok" ] && ok "gate: High の見出しの下の位置の無い箇条書きを High にし、捨てた読めない出力を MUST-ADDRESS にする" || ng "gate（39 周目）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

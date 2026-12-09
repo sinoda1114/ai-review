@@ -269,7 +269,7 @@ on_signal() {
   # 止めないと、worktree が消えた後もレビュアーが動き続けてトークンを使う。
   # SIGTERM を送り、2 秒待っても残っていれば SIGKILL を送る（Devin はプロセスグループごと）
   local rc="$1" ps=() p n i k
-  trap '' INT TERM
+  trap '' INT TERM HUP
   for p in ${pids:-}; do ps+=("$p"); done
   i=0
   for n in ${names:-}; do
@@ -397,6 +397,7 @@ if [ "$mode" != "local" ]; then
       trap cleanup_all EXIT
       trap 'on_signal 143' TERM
       trap 'on_signal 130' INT
+      trap 'on_signal 129' HUP
     fi
     if [ -n "$wt" ] && git worktree add -q --detach "$wt" "$reviewed_sha" >/dev/null 2>&1; then
       link_ignored "$top" "$wt"
@@ -476,6 +477,12 @@ if [ -n "$local_hp" ]; then
 fi
 # 昇格判定（escalation.json）を作る。record は branch の記録にこれを必須にし、下限として使う。
 esc_cur="$out/escalation.json"   # 追加の判定を当てる昇格判定のファイル（狭い範囲の判定は、伏せるまで一時ファイルに置く）
+# 昇格判定の前に、隔離するかどうかに関係なく中断の処理を張る（隔離しない実行の INT・TERM と、HUP でも、伏せる前の
+# 一時ファイルを消す。39 周目の指摘）。cleanup_wt は wt が空なら何もしない
+trap cleanup_all EXIT
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
 # 通常の実行（--deep を含む）は毎回作り直す（--out を使い回したとき、前の差分の判定を使わない）。
 # --security は同じ run に足すものなので、あればそのまま使う。比較元はレビューと同じものを渡す。
 if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
@@ -813,6 +820,7 @@ done
 trap cleanup_all EXIT
 trap 'on_signal 143' TERM
 trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
 
 # 自前観点を起動する。<name> <model> <prompt>
 # プロンプトは -p の直後に置く（--allowedTools などの可変長オプションの後ろに置くと、道具名として飲み込まれる）

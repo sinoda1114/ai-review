@@ -458,6 +458,10 @@ _DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
 _DEVIN_MAX_LINE = 2000
 _DEVIN_LOC = re.compile(r"([\w./@+-]+\.[\w]+|[\w./@+-]+/[\w.@+-]+):(\d+)")
 # 拡張子もスラッシュも無いファイル名（Dockerfile:12、Makefile:3）。上で見つからないときだけ使う
+# 行頭の箇条書き（字下げなし）。段の見出しの下の、位置も段も無い指摘に使う（39 周目の指摘）
+_DEVIN_TOP_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+\S")
+# 「無し」だけの箇条書き（- None・- N/A・- No issues found.・- なし）。見出しの下でも指摘に数えない
+_DEVIN_EMPTY_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+[*_`]*\s*(?:none|n/?a|nothing|no (?:issues|findings|problems)(?: found)?|なし)\.?\s*[*_`]*\s*$", re.I)
 _DEVIN_LOC_BARE = re.compile(r"(?<![\w./@+-])([A-Za-z_][\w@+-]*):(\d+)\b")
 
 
@@ -703,6 +707,10 @@ def devin_levels(text):
                 loose, loose_high = loose or f, loose_high or h
                 if not f:
                     unlabeled = True  # 段の無い path:line の行（外と同じく、段を付け忘れた指摘かもしれない）
+            elif not sev and fhead and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l):
+                # 外と同じく、段の見出しの下の位置の無い箇条書きも数える（39 周目の指摘）
+                loose = True
+                loose_high = loose_high or fhead == "high"
     head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
     hcount = {"high": 0, "medium": 0, "low": 0}  # 件数付きの見出しが示す、段ごとの件数の和
     for l in _devin_lines(text):
@@ -758,6 +766,9 @@ def devin_levels(text):
                 # 見出し（### Critical など）の下の位置付きの行は、見出しの段で数える
                 if head:
                     f, h = True, h or head == "high"
+            elif head and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l):
+                # 段の見出しの下の、位置も段も無い行頭の箇条書きも、見出しの段の指摘として数える（読めない形。39 周目の指摘）
+                f, h = True, h or head == "high"
             loose, loose_high = loose or f, loose_high or h
     # 件数付きの見出しの件数が、その段の行の数より多ければ、残りは読めない形で書かれている（**High Issues (1)** の下の
     # 位置の無い指摘を、ほかの [Low] の行があるからと MUST-ADDRESS に下げない。35 周目の指摘）
@@ -1486,9 +1497,11 @@ def cmd_devin_count(a):
         t = _read_nofollow(a.file, errors="replace")   # リンクは辿らない（読めなければ終了コード 1。呼び出し元は High とみなす）
     except (OSError, ValueError):
         sys.exit(1)
-    lv = devin_levels(t)
-    print("high=%d medium=%d low=%d loose=%d loose_high=%d unlabeled=%d"
-          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"], lv["unlabeled"]))
+    v, lv = devin_verdict(t)
+    # unreadable: 段も位置も読める「No problems found.」も無い（文章だけの）出力。本文は残さないので、読めなかったことだけを
+    # 残す（明示の「指摘なし」と区別する。39 周目の指摘）
+    print("high=%d medium=%d low=%d loose=%d loose_high=%d unlabeled=%d unreadable=%d"
+          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"], lv["unlabeled"], int(v is None)))
 
 
 def summarize(run):
@@ -1602,13 +1615,24 @@ def summarize(run):
     # 本文は無いので位置は分からないが、High を見つけたことは落とさない
     for st in ("status.txt", "status-security.txt"):
         for l in read(os.path.join(run, st)).splitlines():
-            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)(?: unlabeled=(\d+))?", l)
+            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)(?: unlabeled=(\d+))?(?: unreadable=(\d+))?", l)
             if not m or m.group(1) not in DEVIN_REVIEWERS:
                 continue
             name = m.group(1)
             h, md, lo, ls, lh = (int(m.group(k)) for k in range(2, 7))
             unl = int(m.group(7) or 0)
+            unr = int(m.group(8) or 0)
             if not (h or md or lo or ls):
+                if unr and not unl:
+                    # 段も位置も「No problems found.」も無い、読めない出力（文章で書いた指摘かもしれない。39 周目の指摘）
+                    raise_to("must-address")
+                    reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
+                    auto_items.append({
+                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                        "summary": "本文を残さずに捨てた %s の実行（%s）の出力は、段も位置も「No problems found.」も無く読めなかった。"
+                                   "回し直すか、切り替え先の結果と突き合わせてコードで確かめる" % (name, reason),
+                    })
+                    continue
                 if unl:
                     # 段の無い path:line の行だけ（段を付け忘れた指摘かもしれない）。本文は無いので、回し直すか切り替え先と突き合わせる
                     raise_to("must-address")

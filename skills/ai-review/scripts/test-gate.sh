@@ -1205,7 +1205,9 @@ grep -qx 'copy_kind: clone' .review-reports/dv1/devin-review.md && grep -qx 'cop
 case "$cmd" in *" --model swe-2-1-high --process-model in-process --permission-mode normal --respect-workspace-trust false --export "*"/ai-review-devin."*"/devin-review.export.json --prompt-file "*"/ai-review-devin."*"/devin-review.prompt.md -p") ok "devin は swe-2-1-high・normal（許可していないシェルは断る）・export・プロンプトのファイル（どちらも一時フォルダ）で起動する" ;; *) ng "引数: $cmd" ;; esac
 case "$cmd" in *" --sandbox "*|*" autonomous "*) ng "autonomous（シェルを確認なしで通す）で起動した: $cmd" ;; *) ok "autonomous で起動しない（limited のサンドボックスは DNS と生の TCP を止めない）" ;; esac
 [ ! -e .review-reports/dv1/devin-review.export.json ] && grep -qx 'MODEL devin-review swe-2-1-high' "$st" && ok "export は出力先に置かず、モデルの確認の結果だけを status に残す" || ng "export: $(ls .review-reports/dv1) $(grep '^MODEL' "$st")"
-grep -qx 'ws_writable: no' .review-reports/dv1/devin-review.md && ok "Devin の作業コピーは読み取り専用で渡す" || ng "書き込み: devin=$(sed -n 's/^ws_writable: //p' .review-reports/dv1/devin-review.md)"
+# root は書き込みの権限のビットを無視して書けるので、ダミー実行（サンドボックスで包まない）では確かめられない（39 周目の指摘）
+if [ "$(id -u)" = 0 ]; then echo "  SKIP root では作業コピーの読み取り専用をダミー実行で確かめられない"
+else grep -qx 'ws_writable: no' .review-reports/dv1/devin-review.md && ok "Devin の作業コピーは読み取り専用で渡す" || ng "書き込み: devin=$(sed -n 's/^ws_writable: //p' .review-reports/dv1/devin-review.md)"; fi
 dh="$(printf '%s' "$cmd" | sed -n 's/.* HOME=\([^ ]*\)\/home .*/\1/p')"
 [ -n "$dh" ] && [ ! -e "$dh" ] && ok "Devin の一時フォルダは終わったら消す" || ng "一時フォルダが残る: $dh"
 want="Review the changes between origin/main and HEAD in this repository (see \`git diff origin/main...HEAD\`). Report every problem you find in the change: for each one, give the file and line, a severity, and the reason. If you find no problems, say so. Do not modify any files. Start each problem on its own line with exactly one of \`[High]\`, \`[Medium]\` or \`[Low]\`, followed by \`path:line\` and the reason. If you find no problems, write exactly \`No problems found.\` on its own line."
@@ -2015,5 +2017,12 @@ for _ in $(seq 1 100); do [ -e "$T/py38-wait" ] && break; sleep 0.1; done
 kill -TERM "$rp38" 2>/dev/null; wait "$rp38" 2>/dev/null
 o38="$T/r38s/.review-reports/s38"
 [ -e "$T/py38-wait" ] && ! grep -qs SECRETBODY "$o38/escalation.json" && [ -z "$(ls "$o38" 2>/dev/null | grep '^escalation.json.tmp')" ] && ok "追加の判定の途中で止められても、伏せる前の昇格判定（本文の理由）を run に残さない" || ng "s38: waited=$([ -e "$T/py38-wait" ] && echo y) $(ls "$o38" 2>/dev/null | tr '\n' ' ') $(cat "$o38/escalation.json" 2>/dev/null)"
+# ---- 39 周目の指摘: HUP で止められても、伏せる前の昇格判定の一時ファイルを残さない ----
+rm -f "$T/py38-wait"; rm -rf "$T/r38s/.review-reports/h39"
+( cd "$T/r38s" && PATH="$T/fpy38:$PATH" AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real exec bash "$RR" --out .review-reports/h39 --base "$(git -C "$T/r38s" rev-parse origin/main)" >/dev/null 2>&1 ) & rp39=$!
+for _ in $(seq 1 100); do [ -e "$T/py38-wait" ] && break; sleep 0.1; done
+kill -HUP "$rp39" 2>/dev/null; wait "$rp39" 2>/dev/null
+o39="$T/r38s/.review-reports/h39"
+[ -e "$T/py38-wait" ] && ! grep -qs SECRETBODY "$o39/escalation.json" && [ -z "$(ls "$o39" 2>/dev/null | grep '^escalation.json.tmp')" ] && ok "HUP で止められても、伏せる前の昇格判定の一時ファイルを残さない" || ng "h39: waited=$([ -e "$T/py38-wait" ] && echo y) $(ls "$o39" 2>/dev/null | tr '\n' ' ')"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
