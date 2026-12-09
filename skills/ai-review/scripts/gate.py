@@ -52,6 +52,25 @@ INJECTION_RE = re.compile(
     r"open\s*redirect|オープンリダイレクト|deserializ|デシリアライズ|逆シリアル化",
     re.I,
 )
+# セキュリティの指摘らしい語。捨てた Devin の出力（本文を読み直せない・切り替え前の）の自動の項目を category=security にして、
+# 高リスク（人の承認）と昇格（own-security）の検査に掛けるために使う。書き起こした項目の category を待たずに決める下限なので、
+# 拾いすぎは「深掘りと人の承認が増える」側に倒れるだけとして許容する（42 周目の指摘）
+SECURITY_WORD_RE = re.compile(
+    r"securit|vulnerab|exploit|attack|malicious|untrusted|xss|cross[- ]site|csrf|ssrf|xxe|\brce\b|remote code|"
+    r"\bauth|unauthori[sz]|privilege|permission|access control|bypass|credential|secret|password|passwd|\btokens?\b|"
+    r"api[ _-]?keys?|leak|sandbox|\bsql\b|\bcrypt|encrypt|signature|\bsession|cookie|\bcors\b|\btls\b|certificate|"
+    r"sanitiz|escap|tamper|spoof|redos|denial of service|"
+    r"脆弱|攻撃|悪意|認証|認可|権限|秘密|漏|流出|改ざん|なりすまし|迂回|サンドボックス|暗号|署名|トークン|パスワード|クッキー|"
+    r"セッション|エスケープ|無害化",
+    re.I,
+)
+
+
+def security_words(text):
+    """文章にセキュリティの指摘らしい語（SECURITY_WORD_RE・INJECTION_RE）があるか。行は上限の長さで切って見る"""
+    return any(SECURITY_WORD_RE.search(l[:2000]) or INJECTION_RE.search(l[:2000]) for l in str(text).splitlines())
+
+
 # 出力先の語。単独では拾いすぎる（「SQL の結果が空のとき」など）ので、区分がセキュリティの項目にだけ使う
 
 def die(msg, code=1):
@@ -524,6 +543,14 @@ _DEVIN_EMPTY_LINE = re.compile(
     r"^[\s>*_`(\[-]*(?:(?:[-*+]|\d+[.)])\s+)?[*_`(\[]*\s*"
     r"(?:none|n/?a|nothing|なし|no(?:\s+[\w-]+){0,3}?\s+(?:issues?|findings?|problems?|vulnerabilities|risks?))"
     r"(?:\s+(?:were\s+)?(?:found|identified|reported|detected))?\s*[.!]?\s*[*_`)\]]*\s*\.?\s*$", re.I)
+
+
+def _devin_empty_item(l):
+    """「無し」だけの箇条書きか（- None.・- No high-severity issues found.・1. No issues were found.）。段の見出しの下でも
+    指摘に数えない。見出しの中身の判定（_devin_high_section）と同じ広さで見る（42 周目の指摘）"""
+    return bool(_DEVIN_EMPTY_ITEM.match(l) or _DEVIN_EMPTY_LINE.match(l))
+
+
 # 区切りだけの行（---・***・| --- |）
 _DEVIN_RULE_LINE = re.compile(r"^[\s\-*_=|:]+$")
 
@@ -701,6 +728,20 @@ def devin_findings(text):
     return out
 
 
+def devin_findings_security(text):
+    """devin_findings と同じ順で、それぞれの指摘（段の行と、次の段の行・見出しまでの続きの行）にセキュリティの語があるか"""
+    out = []
+    for l in _devin_lines(text):
+        sev, _, _ = devin_line_info(l)
+        if sev:
+            out.append(security_words(l))
+        elif out and _DEVIN_ANY_HEADING.match(l):
+            out.append(None)   # 見出しで続きを切る（印の None は最後に外す）
+        elif out and out[-1] is False and security_words(l):
+            out[-1] = True
+    return [x for x in out if x is not None]
+
+
 def _devin_fenced(text):
     """コードフェンスの中の行（_strip_fences と同じ規則で分ける）"""
     return [l[:_DEVIN_MAX_LINE] for l in _split_fences(text.splitlines())[1]]
@@ -770,7 +811,7 @@ def devin_levels(text):
                 loose, loose_high = loose or f, loose_high or h
                 if not f:
                     unlabeled = True  # 段の無い path:line の行（外と同じく、段を付け忘れた指摘かもしれない）
-            elif not sev and fhead and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l) \
+            elif not sev and fhead and _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) \
                     and not _devin_child_item(l, fparent):
                 # 外と同じく、段の見出しの下の位置の無い箇条書きも数える（39・40 周目の指摘）
                 fparent = _devin_indent(l)
@@ -835,7 +876,7 @@ def devin_levels(text):
                 # 見出し（### Critical など）の下の位置付きの行は、見出しの段で数える
                 if head:
                     f, h = True, h or head == "high"
-            elif head and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l) and not _devin_child_item(l, parent):
+            elif head and _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) and not _devin_child_item(l, parent):
                 # 段の見出しの下の、位置も段も無い箇条書き（字下げを含む）も、見出しの段の指摘として数える（読めない形。
                 # 39・40 周目の指摘）。段の行の子（字下げの深い Suggestion など）は数えない
                 parent = _devin_indent(l)
@@ -1583,8 +1624,10 @@ def cmd_devin_count(a):
     v, lv = devin_verdict(t)
     # unreadable: 段も位置も読める「No problems found.」も無い（文章だけの）出力。本文は残さないので、読めなかったことだけを
     # 残す（明示の「指摘なし」と区別する。39 周目の指摘）
-    print("high=%d medium=%d low=%d loose=%d loose_high=%d unlabeled=%d unreadable=%d"
-          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"], lv["unlabeled"], int(v is None)))
+    # security: 本文にセキュリティの語があるか（本文は残さないので、捨てた項目を category=security にする手がかり。42 周目の指摘）
+    print("high=%d medium=%d low=%d loose=%d loose_high=%d unlabeled=%d unreadable=%d security=%d"
+          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"], lv["unlabeled"], int(v is None),
+             int(security_words(t))))
 
 
 def summarize(run):
@@ -1698,20 +1741,22 @@ def summarize(run):
     # 本文は無いので位置は分からないが、High を見つけたことは落とさない
     for st in ("status.txt", "status-security.txt"):
         for l in read(os.path.join(run, st)).splitlines():
-            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)(?: unlabeled=(\d+))?(?: unreadable=(\d+))?", l)
+            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)(?: unlabeled=(\d+))?(?: unreadable=(\d+))?(?: security=(\d+))?", l)
             if not m or m.group(1) not in DEVIN_REVIEWERS:
                 continue
             name = m.group(1)
             h, md, lo, ls, lh = (int(m.group(k)) for k in range(2, 7))
             unl = int(m.group(7) or 0)
             unr = int(m.group(8) or 0)
+            # 本文にセキュリティの語があった（security= の無い古い行・数えられなかった行は、確かめられないのであるとみなす）
+            dcat = "security" if m.group(9) is None or int(m.group(9)) else ""
             if not (h or md or lo or ls):
                 if unr and not unl:
                     # 段も位置も「No problems found.」も無い、読めない出力（文章で書いた指摘かもしれない。39 周目の指摘）
                     raise_to("must-address")
                     reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
                     auto_items.append({
-                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": dcat,
                         "summary": "本文を残さずに捨てた %s の実行（%s）の出力は、段も位置も「No problems found.」も無く読めなかった。"
                                    "回し直すか、切り替え先の結果と突き合わせてコードで確かめる" % (name, reason),
                     })
@@ -1721,7 +1766,7 @@ def summarize(run):
                     raise_to("must-address")
                     reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
                     auto_items.append({
-                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": dcat,
                         "summary": "本文を残さずに捨てた %s の実行（%s）は、段の無い path:line の行を出していた。"
                                    "回し直すか、切り替え先の結果と突き合わせてコードで確かめる" % (name, reason),
                     })
@@ -1731,7 +1776,7 @@ def summarize(run):
             reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
             auto_items.append({
                 "source": "discarded:" + name, "file": "", "line": None, "tier": tier,
-                "severity": "High" if tier == "BLOCK" else "Medium",
+                "severity": "High" if tier == "BLOCK" else "Medium", "category": dcat,
                 "summary": "本文を残さずに捨てた %s の実行（%s）は、High=%d Medium=%d Low=%d の指摘を出していた%s。"
                            "切り替え先の結果と突き合わせ、コードで確かめる"
                            % (name, reason, h, md, lo, "（決めた形ではない段の書き方もあった）" if ls else ""),
@@ -1743,11 +1788,16 @@ def summarize(run):
             continue
         reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
         found = devin_findings(text)
-        for sev, line, f, ln in found:
+        # 指摘ごとに、段の行とその続きにセキュリティの語があれば category=security にする（高リスク・昇格の検査に掛ける。
+        # 書き起こした項目が無くても、捨てた指摘だけで深掘りと人の承認を求める。42 周目の指摘）
+        fsec = devin_findings_security(text)
+        tcat = "security" if security_words(text) else ""   # 位置の無い項目（文章全体で見る）
+        for (sev, line, f, ln), sec in zip(found, fsec + [True] * (len(found) - len(fsec))):
             tier = "BLOCK" if sev == "High" else "MUST-ADDRESS"
             raise_to("block" if tier == "BLOCK" else "must-address")
             auto_items.append({
                 "source": "discarded:" + name, "file": f, "line": ln, "tier": tier, "severity": sev,
+                "category": "security" if sec else "",
                 "summary": "捨てた %s の実行（%s）の指摘: %s。切り替え先の結果と突き合わせ、コードで確かめる" % (name, reason, line[:300]),
             })
         lv = devin_levels(text)
@@ -1758,14 +1808,14 @@ def summarize(run):
             raise_to("block" if tier == "BLOCK" else "must-address")
             auto_items.append({
                 "source": "discarded:" + name, "file": "", "line": None, "tier": tier,
-                "severity": "High" if lv["loose_high"] else "Medium",
+                "severity": "High" if lv["loose_high"] else "Medium", "category": tcat,
                 "summary": "捨てた %s の実行（%s）の出力に、決めた形ではない段の書き方がある。生出力（%s.failed.md）を読んで書き起こす" % (name, reason, name),
             })
         elif lv["unlabeled"]:
             # 段の無い path:line の行（段を付け忘れた指摘かもしれない）。通常の結果と同じく、捨てた出力でも原文を確かめさせる
             raise_to("must-address")
             auto_items.append({
-                "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": tcat,
                 "summary": "捨てた %s の実行（%s）の出力に、段の無い path:line の行がある。生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
             })
         elif not found and devin_verdict(text)[0] is None:
@@ -1773,7 +1823,7 @@ def summarize(run):
             # unreadable と同じく、黙って消さずに原文を確かめさせる（40 周目の指摘）
             raise_to("must-address")
             auto_items.append({
-                "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": tcat,
                 "summary": "捨てた %s の実行（%s）の出力は、段も位置も「No problems found.」も無く読めなかった。"
                            "生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
             })
@@ -2180,9 +2230,6 @@ def cmd_record(a):
             die("escalation.json は昇格を求めています（%s）が、--escalate false で記録しようとしました。"
                 "own-security を回すか、ユーザーが明示した場合だけ --escalate true --skipped-by-user true で記録してください"
                 % ", ".join(esc.get("reasons") or [])[:300])
-    # セキュリティの指摘があれば深掘り（own-security）を要求する（SKILL の昇格条件 D を機械で守る）
-    if a.run and not a.no_diff and a.escalate != "true" and any(it["category"] == "security" for it in items):
-        die("セキュリティの指摘（category=security）があります。own-security を回し、--escalate true で記録してください")
     prev = read_json(a.previous) if a.previous else {}
     prev_anc = a.prev_ancestor == "true"
     local_prev = prev if prev.get("mode") == "local" else None
@@ -2277,15 +2324,23 @@ def cmd_record(a):
                     if hr:
                         it["high_risk"] = True
                         it["high_risk_reason"] = "discarded:" + why
+                    if ai.get("category") == "security":
+                        it["category"] = "security"   # 捨てた指摘のセキュリティも引き継ぐ（昇格の検査に掛ける。42 周目の指摘）
                     if TIER_LEVEL[ai["tier"]] > TIER_LEVEL[it["tier"]]:
                         it["tier"] = ai["tier"]
                     continue
             n += 1
             it = dict(ai)
-            it.update({"id": "auto-%d" % n, "category": "", "high_risk": False, "status": "open"})
+            # 捨てた Devin の指摘のセキュリティ（category=security）は保つ（高リスク・昇格の検査に掛ける。42 周目の指摘）
+            it.update({"id": "auto-%d" % n, "category": ai.get("category") or "", "high_risk": False, "status": "open"})
             items.append(it)
         for it in items:
             it.pop("_absorbed", None)
+
+    # セキュリティの指摘があれば深掘り（own-security）を要求する（SKILL の昇格条件 D を機械で守る）。
+    # 捨てた Devin の指摘の自動の項目も含めるので、自動の項目を取り込んだ後に確かめる（42 周目の指摘）
+    if a.run and not a.no_diff and a.escalate != "true" and any(it.get("category") == "security" for it in items):
+        die("セキュリティの指摘（category=security）があります。own-security を回し、--escalate true で記録してください")
 
     # レビュアーごとの下限を、項目が覆っているかを確かめる（突合で 1 人分の指摘を丸ごと落とさない）
     if s:

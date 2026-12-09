@@ -1276,6 +1276,12 @@ grep -q 'TIMEOUT after 3s: devin-deep' "$st" && grep -q '^FALLBACK devin-deep ->
 AI_REVIEW_DRY_FAIL="devin-review:fail,codex-review:other" run --out .review-reports/dvf-both; rcb=$?
 st=.review-reports/dvf-both/status.txt
 [ $rcb -eq 1 ] && grep -q '^FAILED codex-review' "$st" && python3 "$GP" summary --run .review-reports/dvf-both | python3 -c 'import json,sys;d=json.load(sys.stdin);s=[i["source"] for i in d["auto_items"]];assert d["floor"]=="must-address" and "unavailable:codex-review" in s and "unavailable:devin-review" not in s, d' 2>/dev/null && ok "切り替え先の Codex も失敗したら、Codex を未取得の項目にする" || ng "dvf-both: $(cat "$st")"
+# 42 周目の指摘: --deep で devin-review が早く失敗したら、devin-deep の終わりを待たずに切り替え先の Codex を起動する
+AI_REVIEW_DRY_FAIL="devin-review:fail,devin-deep:timeout" run --out .review-reports/dvf42 --deep --timeout 60 --deep-timeout 6
+st=.review-reports/dvf42/status.txt
+l_cx="$(grep -n '^started codex-review ' "$st" | head -1 | cut -d: -f1)"; l_to="$(grep -n '^TIMEOUT after 6s: devin-deep' "$st" | head -1 | cut -d: -f1)"
+[ -n "$l_cx" ] && [ -n "$l_to" ] && [ "$l_cx" -lt "$l_to" ] && grep -q '^FALLBACK devin-review -> codex-review (非ゼロ終了' "$st" && grep -q '^ok codex-review ' "$st" && grep -q '^FALLBACK devin-deep -> codex-astra (タイムアウト' "$st" && grep -q '^ok codex-astra ' "$st" &&
+  ok "--deep で devin-review が早く失敗したら、devin-deep の終わりを待たずに codex-review を起動する" || ng "dvf42: cx=$l_cx to=$l_to $(cat "$st")"
 run --out .review-reports/dvf-off --no-devin
 grep -q '^FALLBACK devin-review -> codex-review (--no-devin)' .review-reports/dvf-off/status.txt && ! grep -q '^started devin' .review-reports/dvf-off/status.txt && ok "--no-devin は最初から Codex で回す" || ng "dvf-off: $(cat .review-reports/dvf-off/status.txt)"
 run --out .review-reports/dvf-ext --no-external
@@ -1621,7 +1627,7 @@ python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];a
 # 記録: 捨てた Devin の指摘は、書き起こした項目が source に discarded:<名前> を挙げたときだけ 1 件にまとめる
 AI_REVIEW_DRY_DEVIN='[Medium] dv.js:1 権限を確かめていない' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd2
 itd="$(items '[{"id":"C1","source":"codex-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
-bash "$RG" --verdict must-address --items "$itd" --escalate false --escalation-done false --report .review-reports/dvdd2/report.md >"$T/rg.out" 2>&1
+bash "$RG" --verdict must-address --items "$itd" --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い（捨てた指摘がセキュリティ）" --report .review-reports/dvdd2/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==2, m' "$latest" 2>/dev/null && ok "同じ行でも、同じ問題と示していなければ捨てた Devin の指摘を別の項目に残す" || ng "dvdd2: $(cat "$T/rg.out") $(jget must_address)"
 # 捨てた出力の全体がフェンスで囲まれていても、High を BLOCK の自動項目にする
 d="$T/dv-fence"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
@@ -1661,7 +1667,7 @@ rm -rf lnk; G update-index --no-skip-worktree lnk; G checkout -q -- lnk 2>/dev/n
 # 記録: 同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけを吸収する
 AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n[Medium] dv.js:1 権限を確かめていない' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd3
 itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
-bash "$RG" --verdict must-address --items "$itd" --escalate false --escalation-done false --report .review-reports/dvdd3/report.md >"$T/rg.out" 2>&1
+bash "$RG" --verdict must-address --items "$itd" --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い（捨てた指摘がセキュリティ）" --report .review-reports/dvdd3/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==2, m' "$latest" 2>/dev/null && ok "同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけをまとめる" || ng "dvdd3: $(cat "$T/rg.out") $(jget must_address)"
 # --local: Codex に切り替える前に、作業ツリーの秘密情報を確かめ直す（Devin のコピーを確かめた後に足されたもの）
 AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_BEFORE_FALLBACK="touch .env.late && printf 'K=v\\n' > .env.late" run --local --out .review-reports/dvlate; rcl=$?
@@ -1703,8 +1709,15 @@ rm -f lnk-in
 # 記録: 捨てた指摘をまとめても、捨てた指摘の高リスク（人の承認）を引き継ぐ
 AI_REVIEW_DRY_DEVIN='[High] dv.js:1 SQL injection（id を連結している）' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvhr
 itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"BLOCK","severity":"High","summary":"クエリの組み立て","category":"correctness"}]')"
-bash "$RG" --verdict block --items "$itd" --escalate false --escalation-done false --report .review-reports/dvhr/report.md >"$T/rg.out" 2>&1
-python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==1 and m[0]["high_risk"] is True, m' "$latest" 2>/dev/null && ok "捨てた指摘をまとめても、その高リスク（人の承認）を引き継ぐ" || ng "dvhr: $(cat "$T/rg.out") $(jget must_address)"
+# 捨てた指摘がセキュリティ（SQL injection）なので、昇格の検査にも掛かる（42 周目の指摘）。ここでは昇格をスキップ扱いで記録する
+bash "$RG" --verdict block --items "$itd" --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い" --report .review-reports/dvhr/report.md >"$T/rg.out" 2>&1
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==1 and m[0]["high_risk"] is True and m[0]["category"] == "security", m' "$latest" 2>/dev/null && ok "捨てた指摘をまとめても、その高リスク（人の承認）とセキュリティを引き継ぐ" || ng "dvhr: $(cat "$T/rg.out") $(jget must_address)"
+# 42 周目の指摘: 書き起こした項目が無くても、捨てた Devin のセキュリティの指摘（自動の項目）は昇格を求め、高リスクにする
+AI_REVIEW_DRY_DEVIN=$'[High] dv.js:1 admin route\n  Anyone can delete users without an authentication check.' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvsec42
+bash "$RG" --verdict block --escalate false --escalation-done false --report .review-reports/dvsec42/report.md >"$T/rg.out" 2>&1 && ng "捨てた Devin のセキュリティの指摘を、深掘りなしで記録できた" || {
+  grep -q 'セキュリティの指摘' "$T/rg.out" && ok "捨てた Devin のセキュリティの指摘（自動の項目）だけでも、深掘り（own-security）を求める" || ng "dvsec42: $(cat "$T/rg.out")"; }
+bash "$RG" --verdict block --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い" --report .review-reports/dvsec42/report.md >"$T/rg.out" 2>&1
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=[i for i in d["must_address"] if i["source"]=="discarded:devin-review"];assert m and all(i["high_risk"] is True and i["category"]=="security" for i in m), d["must_address"]' "$latest" 2>/dev/null && ok "捨てた Devin のセキュリティの指摘の自動の項目は、高リスク（人の承認）にする" || ng "dvsec42 記録: $(cat "$T/rg.out") $(jget must_address)"
 # Devin のコピーを作る git は、利用者の属性のファイル（~/.config/git/attributes）を読まない
 mkdir -p "$T/hm/.config/git"; printf '* text eol=crlf\n' > "$T/hm/.config/git/attributes"
 HOME="$T/hm" AI_REVIEW_DRY_CAT="dv.js" run --local --out .review-reports/dvattr

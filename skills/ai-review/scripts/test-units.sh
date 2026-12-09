@@ -635,7 +635,7 @@ python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.to
 python3 -I "$GP" devin-models --export "$T/ex3.json" --creds-name credentials.toml --secrets-from "$T/no-such.toml" >/dev/null 2>&1; [ $? -eq 1 ] && ok "認証のファイルを読めなければ export を確かめられない（1）" || ng "export: 読めない認証で通した"
 # 捨てた出力の段だけを数える（本文は出さない）
 printf '[High] a.py:1 x\n[Medium] b.py:2 y\n' > "$T/disc.md"
-[ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0 unlabeled=0 unreadable=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
+[ "$(python3 -I "$GP" devin-count --file "$T/disc.md")" = "high=1 medium=1 low=0 loose=0 loose_high=0 unlabeled=0 unreadable=0 security=0" ] && ok "devin-count は段の数だけを出す" || ng "devin-count: $(python3 -I "$GP" devin-count --file "$T/disc.md")"
 echo "27. Devin（9 回目の指摘）"
 out="$(python3 -I - "$here" <<'PY' 2>&1
 import sys
@@ -1979,5 +1979,50 @@ d = json.loads(sys.stdin.buffer.read())
 assert d["escalate"] is True and any(r.startswith("A:path:src/auth/") and "ÿ" in r for r in d["reasons"]), d
 assert any("þ" in p for p in d["secret_paths"]), d' 2>/dev/null &&
   ok "escalation-check: UTF-8 でない名前も正しい JSON で出す（昇格・秘密情報の判定は保つ）" || ng "UTF-8 でない名前: $(printf '%s' "$o41u" | od -c | head -5)"
+# ---- 42 周目の指摘 ----
+# gate: 段の見出しの下の「無し」だけの箇条書き（- No high-severity issues found. など）は、本体でもフェンスの中でも
+# 指摘に数えない（見出しの中身の判定と同じ広さ）。中身のある箇条書きは今までどおり数える
+out="$(python3 -I - "$here" <<'PY42' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("## High Severity Findings\n- No high-severity issues found.\n\n## Low\n[Low] a.py:1 typo\n", "must-address"),
+    ("**High Issues**\n- No high severity findings.\n\n**Low Issues**\n[Low] a.py:1 typo\n", "must-address"),
+    ("### High\n1. No issues were found.\n\n[Low] a.py:1 typo\n", "must-address"),
+    ("### Critical\n- (none)\n\n[Low] a.py:1 typo\n", "must-address"),
+    ("[Low] a.py:1 typo\n\n```\n### High\n- No high-severity issues found.\n```\n", "must-address"),
+    ("[Low] a.py:1 typo\n\n```\n**High Issues**\n- No vulnerabilities identified.\n```\n", "must-address"),
+    ("### High\n- No authentication on the admin route\n\n[Low] a.py:1 typo\n", "block"),
+    ("[Low] a.py:1 typo\n\n```\n### High\n- No authentication on the admin route\n```\n", "block"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+print("ok")
+PY42
+)"
+[ "$out" = "ok" ] && ok "gate: 段の見出しの下の「無し」だけの箇条書きは、本体でもフェンスの中でも指摘に数えない" || ng "gate（42 周目 無しの箇条書き）: $out"
+# gate: 捨てた Devin の出力の自動の項目は、本文（段の行とその続き・文章全体）にセキュリティの語があれば category=security
+# にする（高リスク・昇格の検査に掛ける）。本文を残さない DISCARDED は security= で決め、無い・数えられないならあるとみなす
+d="$T/dv42"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
+printf '[High] dv.js:1 admin route\n  Anyone can delete users without an authentication check.\n[Low] b.py:2 typo in the message\n' > "$d/devin-review.failed.md"
+printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
+for k in 1 0 x; do
+  case $k in x) sx="" ;; *) sx=" security=$k" ;; esac
+  printf 'started devin-deep pid=3\nDISCARDED devin-deep high=1 medium=0 low=0 loose=0 loose_high=0 unlabeled=0 unreadable=0%s\nFALLBACK devin-deep -> codex-astra (x)\nstarted codex-astra pid=4\nok codex-astra 1 lines\n' "$sx" > "$d/status-security.txt"
+  printf 'No findings.\n' > "$d/codex-astra.md"
+  python3 "$GP" summary --run "$d" | python3 -c 'import json,sys
+k = sys.argv[1]
+d = json.load(sys.stdin)
+a = {(i["source"], i["file"]): i for i in d["auto_items"] if i["source"].startswith("discarded:")}
+assert a[("discarded:devin-review", "dv.js")]["category"] == "security", a
+assert a[("discarded:devin-review", "b.py")]["category"] == "", a
+assert a[("discarded:devin-deep", "")]["category"] == ("" if k == "0" else "security"), a' "$k" 2>/dev/null || { ng "dv42（security=${k}）: $(python3 "$GP" summary --run "$d" | head -c 900)"; continue; }
+  ok "gate: 捨てた Devin の項目のセキュリティ（指摘ごと・DISCARDED の security=${k}）を category に残す"
+done
+c1="$(printf '[High] a.py:1 leaks the session token\n' > "$T/dc42a.md"; python3 "$GP" devin-count --file "$T/dc42a.md")"
+c0="$(printf '[Low] a.py:1 typo in the message\n' > "$T/dc42b.md"; python3 "$GP" devin-count --file "$T/dc42b.md")"
+case "$c1|$c0" in *" security=1|"*" security=0") ok "devin-count: 本文のセキュリティの語の有無を security= で出す（本文は出さない）" ;; *) ng "devin-count: $c1 / $c0" ;; esac
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

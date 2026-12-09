@@ -1811,65 +1811,31 @@ if [ -z "$(printf '%s' "$names" | tr -d '[:space:]')" ]; then
   cat "$status"; exit 1
 fi
 
-# ---- 自前タイムアウト（timeout コマンド非依存）----
-# 上限はレビュアーごと（devin-deep だけ --deep-timeout、ほかは --timeout）で、それぞれが起動した時刻から測る。
-# 上限を過ぎたものには SIGTERM を送り、2 秒待っても残っていれば SIGKILL を送る（Devin はプロセスグループごと）。
-# 終了コードを名前ごとに保存する。捨てると、レビュアーが認証エラー等で落ちて
-# 途中まで stdout を吐いた場合に「指摘ゼロのレビュー済み」として突合へ入り、
-# 二重化が黙って壊れて block が pass に落ちる。
-run_t0="$(date +%s)"; elapsed=0; rc_all=0; timed_out=""; failed=""
-is_timed_out() { case " $timed_out " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-is_failed() { case " $failed " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-wait_group() {
-  local gp="$1" gn="$2" alive p n i lim t0 ta v now
-  while :; do
-    alive=0; now="$(date +%s)"; set -- $gp; i=1
-    for n in $gn; do
-      eval "p=\${$i}"; i=$((i + 1)); v="$(vn "$n")"
-      if ! kill -0 "$p" 2>/dev/null; then
-        case "$n" in devin-*) reap_devin_pg "$p" ;; esac
-        continue
-      fi
-      if is_timed_out "$n"; then
-        eval "ta=\${term_$v:-0}"
-        if [ $((now - ta)) -ge 2 ]; then
-          kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (SIGTERM から 2 秒たっても残っていた)" >> "$status"
-          continue
-        fi
-        alive=1; continue
-      fi
-      eval "t0=\${t0_$v:-$now}"; lim="$(limit_of "$n")"
-      if [ $((now - t0)) -ge "$lim" ]; then
-        # まだ生きているものだけを timed_out に記録する（完走済みは巻き込まない）
-        timed_out="$timed_out $n"; kill_rev TERM "$p" "$n"; eval "term_$v=$now"
-        echo "TIMEOUT after ${lim}s: $n" >> "$status"; echo "TERM $n pid=$p" >> "$status"
-        # Devin の失敗は Codex への切り替えで決める（切り替えが通れば失敗にしない）
-        case "$n" in devin-*) ;; *) rc_all=1 ;; esac
-      fi
-      alive=1
-    done
-    [ $alive -eq 0 ] && break
-    sleep 1
-  done
-  set -- $gp; i=1
-  for n in $gn; do
-    eval "p=\${$i}"; i=$((i + 1))
-    if wait "$p" 2>/dev/null; then :; else failed="$failed $n"; fi
-  done
-  elapsed=$(( $(date +%s) - run_t0 ))
-}
-wait_group "$pids" "$names"
-
 # ---- Devin の結果を確かめ、使えなければ Codex に切り替える ----
 # 失敗・タイムアウト・空の出力・別のモデルで動いた Devin の出力は、レビュアーの結果として数えない
 # （<名前>.failed.* に移す。gate.py は <名前>.md を結果として読み、FALLBACK の行で切り替え先の Codex を数える。
 # <名前>.failed.md に段の行があれば、捨てた実行の指摘として自動の項目にする）
-# 名前と PID は同じ位置で詰める（中断の処理が位置で対応させるため）
+# Devin が終わった時点で（ほかのレビュアーの終わりを待たずに）確かめ、使えなければすぐ Codex を起動する
+# （--deep で devin-review が早く失敗しても、切り替え先を devin-deep の終わりまで待たせない。42 周目の指摘）
 redact_opt=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && redact_opt=(--allow-missing)   # ダミー実行では認証のファイルが無くてよい
-keep=""; keep_p=""; fb_list=""; fb_names=""; set -- $pids
-for n in $names; do
-  p="${1:-}"; [ $# -gt 0 ] && shift
-  case "$n" in devin-*) ;; *) keep="$keep $n"; keep_p="$keep_p $p"; continue ;; esac
+# 名前と PID は同じ位置で詰める（中断の処理が位置で対応させるため）。<名前>
+drop_reviewer() {
+  local d="$1" n k="" kp="" p
+  set -- $pids
+  for n in $names; do
+    p="${1:-}"; [ $# -gt 0 ] && shift
+    [ "$n" = "$d" ] && continue
+    k="$k $n"; kp="$kp $p"
+  done
+  names="$k"; pids="$kp"
+}
+# 終わった Devin を確かめる。使えなければ names・pids から外して Codex を起動し、起動したものを settle_new_n・settle_new_p に
+# 入れる（呼び出した wait_group が続けて待つ）。<名前> <pid>
+settle_new_n=""; settle_new_p=""
+devin_settle() {
+  local n="$1" p="$2" dd do_ cb a rr dreal cr empty why x nb pb
+  local sfa=()
+  settle_new_n=""; settle_new_p=""
   reap_devin_pg "$p"   # 検査の前に、グループの残りを止める（検査の後に書き足させない）
   # 生の出力は一時フォルダにある。認証の値を伏せてから出力先へ移す（仕込まれた指示で読ませて書かせる経路）
   eval "dd=\${dvd_$(vn "$n"):-}"
@@ -1916,26 +1882,94 @@ for n in $names; do
     why="$(devin_check "$n")"
   fi
   rm -f "$dd/$n.export.json"   # 会話の記録（木の外のファイルの中身も入りうる）は読み終えたらすぐ消す
-  if [ -z "$why" ]; then keep="$keep $n"; keep_p="$keep_p $p"; continue; fi
+  [ -z "$why" ] && return 0
   for x in md err; do
     if [ -e "$out/$n.$x" ]; then mv -f "$out/$n.$x" "$out/$n.failed.$x" 2>/dev/null || rm -f "$out/$n.$x"; fi
   done
   timed_out="$(printf ' %s ' "$timed_out" | sed "s/ $n / /g")"
   failed="$(printf ' %s ' "$failed" | sed "s/ $n / /g")"
-  fb_list="${fb_list}${n}$(printf '\t')${why}
-"
-  fb_names="$fb_names $n"
-done
-names="$keep"; pids="$keep_p"
+  drop_reviewer "$n"
+  pb="$pids"; nb="$names"
+  devin_fallback_line "$n" "$why"; devin_fallback_start "$n"
+  settle_new_p="${pids#"$pb"}"; settle_new_n="${names#"$nb"}"
+}
+# ---- 自前タイムアウト（timeout コマンド非依存）----
+# 上限はレビュアーごと（devin-deep だけ --deep-timeout、ほかは --timeout）で、それぞれが起動した時刻から測る。
+# 上限を過ぎたものには SIGTERM を送り、2 秒待っても残っていれば SIGKILL を送る（Devin はプロセスグループごと）。
+# 終了コードを名前ごとに保存する。捨てると、レビュアーが認証エラー等で落ちて
+# 途中まで stdout を吐いた場合に「指摘ゼロのレビュー済み」として突合へ入り、
+# 二重化が黙って壊れて block が pass に落ちる。
+run_t0="$(date +%s)"; elapsed=0; rc_all=0; timed_out=""; failed=""
+is_timed_out() { case " $timed_out " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+is_failed() { case " $failed " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+wait_group() {
+  local gp="$1" gn="$2" alive p n i lim t0 ta v now sd
+  while :; do
+    alive=0; now="$(date +%s)"; set -- $gp; i=1
+    for n in $gn; do
+      eval "p=\${$i}"; i=$((i + 1)); v="$(vn "$n")"
+      if ! kill -0 "$p" 2>/dev/null; then
+        case "$n" in
+          devin-*)
+            reap_devin_pg "$p"
+            # 終わった Devin は、ほかのレビュアーを待たずにその場で確かめ、使えなければ切り替え先をすぐ起動して
+            # この組で続けて待つ（42 周目の指摘）
+            eval "sd=\${settled_$v:-}"
+            if [ -z "$sd" ]; then
+              eval "settled_$v=1"
+              wait "$p" 2>/dev/null || failed="$failed $n"
+              devin_settle "$n" "$p"
+              if [ -n "$(printf '%s' "$settle_new_n" | tr -d '[:space:]')" ]; then
+                gp="$gp $settle_new_p"; gn="$gn $settle_new_n"; alive=1
+              fi
+            fi ;;
+        esac
+        continue
+      fi
+      if is_timed_out "$n"; then
+        eval "ta=\${term_$v:-0}"
+        if [ $((now - ta)) -ge 2 ]; then
+          kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (SIGTERM から 2 秒たっても残っていた)" >> "$status"
+          continue
+        fi
+        alive=1; continue
+      fi
+      eval "t0=\${t0_$v:-$now}"; lim="$(limit_of "$n")"
+      if [ $((now - t0)) -ge "$lim" ]; then
+        # まだ生きているものだけを timed_out に記録する（完走済みは巻き込まない）
+        timed_out="$timed_out $n"; kill_rev TERM "$p" "$n"; eval "term_$v=$now"
+        echo "TIMEOUT after ${lim}s: $n" >> "$status"; echo "TERM $n pid=$p" >> "$status"
+        # Devin の失敗は Codex への切り替えで決める（切り替えが通れば失敗にしない）
+        case "$n" in devin-*) ;; *) rc_all=1 ;; esac
+      fi
+      alive=1
+    done
+    [ $alive -eq 0 ] && break
+    sleep 1
+  done
+  local np="" nn=""
+  set -- $gp; i=1
+  for n in $gn; do
+    eval "p=\${$i}"; i=$((i + 1))
+    eval "sd=\${settled_$(vn "$n"):-}"
+    [ -n "$sd" ] && continue   # 確かめた Devin は、終わったときに待ち終えている
+    if wait "$p" 2>/dev/null; then :; else failed="$failed $n"; fi
+    case "$n" in
+      devin-*)
+        # 上の見回りで終わりを見なかった Devin（SIGKILL で止めた直後に組の全員が終わったなど）も、ここで確かめる
+        eval "settled_$(vn "$n")=1"
+        reap_devin_pg "$p"
+        devin_settle "$n" "$p"
+        np="$np $settle_new_p"; nn="$nn $settle_new_n" ;;
+    esac
+  done
+  elapsed=$(( $(date +%s) - run_t0 ))
+  # ここで起動した切り替え先も待つ
+  [ -n "$(printf '%s' "$nn" | tr -d '[:space:]')" ] && wait_group "$np" "$nn"
+  return 0
+}
+wait_group "$pids" "$names"
 cleanup_devin   # 残ったプロセスを止めてから、作業コピーと一時フォルダ（export を含む）を消す
-if [ -n "$fb_list" ]; then
-  pids_before="$pids"; names_before="$names"
-  while IFS="$(printf '\t')" read -r n why; do
-    [ -n "$n" ] && { devin_fallback_line "$n" "$why"; devin_fallback_start "$n"; }
-  done < <(printf '%s' "$fb_list")
-  new_pids="${pids#"$pids_before"}"; new_names="${names#"$names_before"}"
-  [ -n "$(printf '%s' "$new_names" | tr -d '[:space:]')" ] && wait_group "$new_pids" "$new_names"
-fi
 # Devin を使えず（起動の前でも後でも）、切り替え先の Codex も起動できなければ、この run は失敗
 [ $fb_fail -eq 1 ] && rc_all=1
 
