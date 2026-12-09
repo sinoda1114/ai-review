@@ -1099,6 +1099,13 @@ devin_head() {
 # （$(...) の中で呼ばない。devin_wts への登録が親に残らず、後片づけで消せなくなる）
 # ignore 済みの項目のリンクは置かない。--local は HEAD のコピーに、未コミットの状態を写す
 # （ステージ済みは index と作業ツリーに、未ステージは作業ツリーに、--binary の差分で。未追跡はファイルの写し）
+# リンクの先を lt に、末尾の改行も含めてそのまま入れる（$(readlink) は末尾の改行を落とし、元と違う先を指すリンクを写す。
+# 47 周目の指摘）。読めなければ偽。<リンク>
+link_target() {
+  local t
+  t="$(readlink -n "$1" && echo .)" || return 1   # -n: 区切りの改行を足さない（リンクの先をそのまま出す）
+  lt="${t%.}"
+}
 devin_make_copy() {
   local d="$1" ws="$1/ai-review-copy.$$.$2" log="$3" f rev full bsha top_p out_rel="" rest p c lt links=()
   devin_ws=""
@@ -1172,7 +1179,7 @@ devin_make_copy() {
       # ここは文字列だけで見る（途中のリンクは、コピーが出来てから実際に解決して確かめる）
       if [ -L "$repo_top/$f" ]; then
         links+=("$f")
-        lt="$(readlink "$repo_top/$f")" || return 1
+        link_target "$repo_top/$f" || return 1
         "$py" -I -c 'import os, sys
 f, t = sys.argv[1], sys.argv[2]
 r = os.path.normpath(os.path.join(os.path.dirname(f), t))
@@ -1343,9 +1350,10 @@ devin_read_args() {
   # 認証は一時フォルダの写し（devin_snapshot_creds）を読ませ、本物の認証のファイルの読み取りは許さない。署名の ID を渡したら、
   # 写しは、その ID のプロセス（devin 本体）だけに読ませる（写しは許した一時フォルダの下にあり、規則が無いと許したシェル・
   # 門番の git からも読める。46 周目の指摘）
-  if [ -n "$sid" ] && [ -e "$devin_data_real/devin/credentials.toml" ]; then
-    printf '%s\0' --signed-id "$sid" --signed-read-file "$d/data/devin/credentials.toml"
-  fi
+  # 写しの規則は本物の有無に関係なく出す（写しを取った後に本物が消えても、写しは残る）。本物は、拒否の場所の外
+  # （HOME の外の XDG_DATA_HOME）にあっても明示して断る（47 周目の指摘）
+  [ -n "$sid" ] && printf '%s\0' --signed-id "$sid" --signed-read-file "$d/data/devin/credentials.toml"
+  printf '%s\0' --deny-read-file "$devin_data_real/devin/credentials.toml"
   "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" <<'PYEOF'
 import os, sys
 home = os.path.realpath(sys.argv[1])

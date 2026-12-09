@@ -2129,7 +2129,7 @@ o46a="$( fn="$(sed -n '/^devin_read_args() {$/,/^}$/p' "$here/run-reviews.sh")";
   devin_git=(git)
   devin_read_args "$r46d" "" devin 2>/dev/null | tr '\0' '\n' )"
 printf '%s\n' "$o46a" | grep -qxF -- "--signed-read-file" && printf '%s\n' "$o46a" | grep -A1 -xF -- "--signed-read-file" | grep -qxF "$r46d/data/devin/credentials.toml" \
-  && ! printf '%s\n' "$o46a" | grep -qxF "$r46h/xd/devin/credentials.toml" \
+  && ! printf '%s\n' "$o46a" | grep -A1 -xE -- "--(signed-read-file|allow-read-file|allow-read)" | grep -qxF "$r46h/xd/devin/credentials.toml" \
   && ok "devin_read_args: 署名の ID の規則は一時フォルダの認証の写しに付け、本物の認証のファイルは許さない" || ng "devin_read_args（46 周目 認証の写し）: $o46a"
 # gate: Medium・Low の見出しの下の、小見出しだけで書いた指摘は、その下に「無し」が無ければ読めない形の指摘に数え、後ろの節の
 # 「No problems found.」で PASS にしない（46 周目の指摘）
@@ -2152,5 +2152,66 @@ print("ok")
 PY46
 )"
 [ "$out" = "ok" ] && ok "gate: Medium・Low の見出しの下の小見出しだけの指摘を、後ろの節の No problems found. で PASS にしない" || ng "gate（46 周目 小見出しだけ）: $out"
+# run-reviews.sh の devin_read_args: 本物の認証のファイルは、拒否の場所の外（HOME の外の XDG_DATA_HOME）にあっても明示して断る。
+# 写しの署名の規則は、本物の有無に関係なく出す（写しを取った後に本物が消えても、写しを守る。47 周目の指摘）
+r47h="$T/r47h"; r47x="$T/r47x"; r47d="$T/r47d"; r47r="$T/r47r"; mkdir -p "$r47h" "$r47x/devin" "$r47d/data/devin" "$r47r" \
+  && printf 'token = "x"\n' > "$r47x/devin/credentials.toml" && cp "$r47x/devin/credentials.toml" "$r47d/data/devin/credentials.toml" \
+  && ( cd "$r47r" && git init -q -b main && echo x > a && G add . && G commit -qm i ) >/dev/null 2>&1
+r47fn="$(sed -n '/^devin_read_args() {$/,/^}$/p' "$here/run-reviews.sh")"
+r47run() { ( eval "$r47fn"
+  HOME="$r47h"; devin_data_real="$r47x"; repo_top="$r47r"; tmp_root="$T/r47tmp"; out=""; wt=""; py=python3; devin_bin=/usr/bin/true
+  devin_git=(git)
+  devin_read_args "$r47d" "" "$1" 2>/dev/null | tr '\0' '\n' ); }
+o47a="$(r47run devin)"; o47b="$(r47run "")"
+rm -f "$r47x/devin/credentials.toml"; o47c="$(r47run devin)"
+printf '%s\n' "$o47a" | grep -A1 -xF -- "--deny-read-file" | grep -qxF "$r47x/devin/credentials.toml" \
+  && printf '%s\n' "$o47b" | grep -A1 -xF -- "--deny-read-file" | grep -qxF "$r47x/devin/credentials.toml" \
+  && printf '%s\n' "$o47c" | grep -A1 -xF -- "--signed-read-file" | grep -qxF "$r47d/data/devin/credentials.toml" \
+  && ok "devin_read_args: HOME の外の本物の認証のファイルを明示して断り、写しの署名の規則は本物が無くても出す" || ng "devin_read_args（47 周目）: a=[$o47a] b=[$o47b] c=[$o47c]"
+# gate devin-sandbox --deny-read-file: 許し直しの規則の後ろで、そのファイル（リンクとその実体）の読み取りを断る（47 周目の指摘）
+mkdir -p "$T/sbx47/ok" "$T/sbx47/real"; printf 'k = 1\n' > "$T/sbx47/real/cred.toml"; ln -s "$T/sbx47/real" "$T/sbx47/ln"; rm -f "$T/sbx47/a.sb"
+python3 -I "$GP" devin-sandbox --dst "$T/sbx47/a.sb" --exe /bin/cat --deny-read "$T/sbx47/other" --allow-read "$T/sbx47/ok" --deny-read-file "$T/sbx47/ln/cred.toml" 2>/dev/null
+python3 -I - "$T/sbx47/a.sb" "$T/sbx47/real/cred.toml" "$T/sbx47/ln/cred.toml" <<'PY' && ok "devin-sandbox --deny-read-file: 許し直しの後ろで、そのファイルの読み取りを断る" || ng "devin-sandbox --deny-read-file: $(cat "$T/sbx47/a.sb" 2>/dev/null)"
+import json, os, sys
+ls = open(sys.argv[1]).read().splitlines()
+real, ln = os.path.realpath(sys.argv[2]), os.path.abspath(sys.argv[3])
+d = [i for i, l in enumerate(ls) if l.startswith("(deny file-read* ") and "(literal %s)" % json.dumps(real) in l and "(literal %s)" % json.dumps(ln) in l]
+a = [i for i, l in enumerate(ls) if l.startswith("(allow file-read* ")]
+assert d and a and d[-1] > max(a), ls
+PY
+if command -v sandbox-exec >/dev/null 2>&1 && [ -f "$T/sbx47/a.sb" ]; then
+  r47o="$(sandbox-exec -f "$T/sbx47/a.sb" /bin/cat "$T/sbx47/real/cred.toml" 2>/dev/null)"
+  [ -z "$r47o" ] && ok "devin-sandbox --deny-read-file: 拒否の場所の外のファイルも sandbox-exec で読めない" || ng "devin-sandbox --deny-read-file: 読めた"
+fi
+# gate: 「No problems found.」と、段も位置も無い箇条書きの指摘が並んだら PASS にしない。High の見出しの下の「無し」の小見出しは
+# High の中身に数えない（47 周目の指摘）
+out="$(python3 -I - "$here" <<'PY47' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("No problems found.\n\n1. The app stops at startup.\n", None),
+    ("No problems found.\n- The app stops at startup.\n", None),
+    ("1. The app stops at startup.\n\nNo problems found.\n", None),
+    ("No problems found.\n", "pass"),
+    ("- None.\n\nNo problems found.\n", "pass"),
+    ("[Low] a.py:1 typo\n  - Suggestion: fix the word\n", "must-address"),
+    ("## High\n### No issues found\n\nNo problems found.\n", "pass"),
+    ("```\n## High\n### No issues found\n```\nNo problems found.\n", "pass"),
+    ("## High\n### Race in the cache\n\nNo problems found.\n", "block"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+print("ok")
+PY47
+)"
+[ "$out" = "ok" ] && ok "gate: No problems found. と段の無い箇条書きの指摘を PASS にせず、High の下の「無し」の小見出しで block にしない" || ng "gate（47 周目 指摘なしと箇条書き）: $out"
+# run-reviews.sh の link_target: --local の未追跡のリンクの先は、末尾の改行も含めてそのまま取る（$(readlink) は末尾の改行を
+# 落とし、元と違う先を指すリンクを写す。47 周目の指摘）
+mkdir -p "$T/r47l"; ln -s $'dv.js\n' "$T/r47l/nl"; ln -s 'a b' "$T/r47l/sp"
+o47l="$( fn="$(sed -n '/^link_target() {$/,/^}$/p' "$here/run-reviews.sh")"; eval "$fn"
+  link_target "$T/r47l/nl" && [ "$lt" = $'dv.js\n' ] && link_target "$T/r47l/sp" && [ "$lt" = 'a b' ] && ! link_target "$T/r47l/none" 2>/dev/null && echo ok )"
+[ "$o47l" = ok ] && ok "link_target: リンクの先を末尾の改行も含めてそのまま取り、読めなければ偽を返す" || ng "link_target（47 周目）: $o47l"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

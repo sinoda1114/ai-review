@@ -565,7 +565,9 @@ def _devin_sub_heading(l, level):
     """段の見出し（深さ level）の下の、段の無いより深い # の見出し（## High の下の ### 指摘の名前）か。
     親の段を引き継ぐ（44 周目の指摘）。level が 0（# の無いまとまりの見出し）なら引き継がない"""
     d = _devin_heading_level(l)
-    return bool(level) and d > level and not _devin_heading_sev(l) and not _devin_group_label(l)
+    # 「無し」だけの小見出し（### No issues found）は中身ではない（47 周目の指摘）
+    return bool(level) and d > level and not _devin_heading_sev(l) and not _devin_group_label(l) \
+        and not _devin_empty_item(re.sub(r"^\s*#{1,6}\s*", "", l))
 
 
 def _devin_high_section(lines, levels=("high",)):
@@ -790,6 +792,7 @@ def devin_levels(text):
     """段の形の行を数える。none は「No problems found.」の行があるか、loose は段に見える語が行の途中にあるか"""
     c = {"High": 0, "Medium": 0, "Low": 0}
     none = loose = loose_high = unlabeled = False
+    plain = False  # 段の見出しの外の、段も位置も無い箇条書き（「No problems found.」と並べば読めない形の指摘。47 周目の指摘）
     # フェンスの外に指摘（段の行）か「No problems found.」があるときは、フェンスの中の path:line を伴う段の行も、
     # 読めない形の指摘として数える（指摘の一覧の一部をフェンスで囲んだ形）
     # 内外が混ざっているかは、実際にフェンスの外にある行だけで見る（回答全体がフェンスなら、中の行は下で 1 回だけ数える）
@@ -947,7 +950,11 @@ def devin_levels(text):
                 # 39・40 周目の指摘）。段の行の子（字下げの深い Suggestion など）は数えない
                 parent = _devin_indent(l)
                 f, h = True, h or head == "high"
+            elif _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) and not _devin_child_item(l, parent):
+                plain = True
             loose, loose_high = loose or f, loose_high or h
+    if none and plain:
+        loose = True
     # 件数付きの見出しの件数が、その段の行の数より多ければ、残りは読めない形で書かれている（**High Issues (1)** の下の
     # 位置の無い指摘を、ほかの [Low] の行があるからと MUST-ADDRESS に下げない。35 周目の指摘）
     for k, n in hcount.items():
@@ -1358,6 +1365,7 @@ def cmd_devin_sandbox(a):
     allow_read = _sbx_paths(allow_read)
     allow_file = _sbx_paths(a.allow_read_file)
     signed_file = _sbx_paths(a.signed_read_file)
+    deny_file = _sbx_paths(a.deny_read_file)
     if deny_read:
         # 許したプログラム・場所に至る道の途中のリンク（mise の python/3.14 → 3.14.5 など）は、リンクそのものを読めないと
         # たどれないので、リンクだけを literal で許す（リンクの先は、許した場所か HOME の外にある）
@@ -1373,7 +1381,7 @@ def cmd_devin_sandbox(a):
     if a.signed_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", a.signed_id):
         sys.stderr.write("devin-sandbox: 署名の ID に書けない文字がある\n")
         sys.exit(2)
-    for p in names + launch + deny_read + allow_read + allow_file + signed_file + list(a.write_dir) + _sbx_paths(a.write_dir) + \
+    for p in names + launch + deny_read + allow_read + allow_file + signed_file + deny_file + list(a.write_dir) + _sbx_paths(a.write_dir) + \
             _sbx_paths(a.deny_write):
         if not _sbx_ok(p):
             sys.stderr.write("devin-sandbox: プロファイルに書けない文字を含むパス\n")
@@ -1466,6 +1474,9 @@ def cmd_devin_sandbox(a):
                         anc.append(cur)
             if anc:
                 f.write("(allow file-read-metadata %s)\n" % " ".join("(literal %s)" % json.dumps(x) for x in anc))
+        if deny_file:
+            # 読み取りを断るファイル（本物の認証のファイル）。拒否の場所の外にあっても、許し直しの規則の後ろで断る（47 周目の指摘）
+            f.write("(deny file-read* %s)\n" % " ".join("(literal %s)" % json.dumps(x) for x in deny_file))
         if signed_file:
             # 認証のファイルは、ほかの読み取りの規則の後で（SBPL は最後に当たった規則が効く）、まず明示して断ってから（拒否の範囲の外にあっても (allow default) で読めないように）、
             # 署名の ID が合うプロセス（devin 本体）だけに許す。require-all で、パスと ID の両方を条件にする
@@ -2787,6 +2798,7 @@ def main():
     psb.add_argument("--signed-id", default="")
     psb.add_argument("--deny-write", action="append", default=[])
     psb.add_argument("--signed-read-file", action="append", default=[])
+    psb.add_argument("--deny-read-file", action="append", default=[])
     psb.set_defaults(fn=cmd_devin_sandbox)
     pcg = sp.add_parser("codex-guard")
     pcg.add_argument("--config", required=True)
