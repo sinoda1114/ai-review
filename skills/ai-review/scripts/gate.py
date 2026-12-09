@@ -579,14 +579,22 @@ def _devin_high_section(lines, levels=("high",)):
     # Medium・Low の見出しは、位置も段も無い文章だけを見る（箇条書き・位置の行・小見出しは本体の数え方がその段で数える。
     # 45 周目の指摘）
     prose_only = "high" not in levels
+    sub = False      # Medium・Low の見出しの下の小見出しで、下にまだ中身（段の行・位置・箇条書き・「無し」）が無い
     for raw in lines:
         l = raw[:_DEVIN_MAX_LINE]
         if pending and _devin_sub_heading(l, plevel):
             if prose_only:
+                # 小見出しだけで書いた指摘は、下に中身が無ければ読めない形の指摘に数える（小見出しの名前が「無し」なら
+                # 数えない。46 周目の指摘）
+                if sub:
+                    return True
+                sub = not _devin_empty_item(re.sub(r"^\s*#{1,6}\s*", "", l))
                 finding, cont = None, False
                 continue
             return True   # High の見出しの下の小見出し（### 指摘の名前）は、それ自体が High の中身（44 周目の指摘）
         if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l):
+            if sub:
+                return True
             g = _devin_group_label(l) or _devin_heading_sev(l)
             pending = g in levels and _devin_label_count(l) != 0
             plevel = _devin_heading_level(l)
@@ -598,6 +606,8 @@ def _devin_high_section(lines, levels=("high",)):
         if not pending:
             continue
         sev, summary, _ = devin_line_info(l)
+        if sub and not _DEVIN_RULE_LINE.match(l):
+            sub = False   # 小見出しの下の中身は、ほかの行と同じに見る
         if sev:
             finding, cont = _devin_indent(l), True
             continue
@@ -610,7 +620,7 @@ def _devin_high_section(lines, levels=("high",)):
         if prose_only and (_DEVIN_TOP_ITEM.match(l) or _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)):
             continue
         return True
-    return False
+    return sub
 
 
 # 見出しの末尾の件数（## High Severity Findings (0)・**High Issues (2)**・### Critical: 0）

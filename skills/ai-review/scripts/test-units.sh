@@ -2119,5 +2119,38 @@ print("ok")
 PY45
 )"
 [ "$out" = "ok" ] && ok "gate: Medium の見出しの下の文章の指摘を、後ろの節の No problems found. で PASS にしない" || ng "gate（45 周目 節の指摘なし）: $out"
+# run-reviews.sh の devin_read_args: 署名の ID を渡したら、Devin の一時フォルダの認証の写しに署名の ID の規則を付け、
+# 本物の認証のファイルの読み取りは許さない（写しは許した場所の下にあり、署名の規則が無いとシェル・門番の git からも読める。46 周目の指摘）
+r46h="$T/r46h"; r46d="$T/r46d"; r46r="$T/r46r"; mkdir -p "$r46h/xd/devin" "$r46d/data/devin" "$r46r" \
+  && printf 'token = "x"\n' > "$r46h/xd/devin/credentials.toml" && cp "$r46h/xd/devin/credentials.toml" "$r46d/data/devin/credentials.toml" \
+  && ( cd "$r46r" && git init -q -b main && echo x > a && G add . && G commit -qm i ) >/dev/null 2>&1
+o46a="$( fn="$(sed -n '/^devin_read_args() {$/,/^}$/p' "$here/run-reviews.sh")"; eval "$fn"
+  HOME="$r46h"; devin_data_real="$r46h/xd"; repo_top="$r46r"; tmp_root="$T/r46tmp"; out=""; wt=""; py=python3; devin_bin=/usr/bin/true
+  devin_git=(git)
+  devin_read_args "$r46d" "" devin 2>/dev/null | tr '\0' '\n' )"
+printf '%s\n' "$o46a" | grep -qxF -- "--signed-read-file" && printf '%s\n' "$o46a" | grep -A1 -xF -- "--signed-read-file" | grep -qxF "$r46d/data/devin/credentials.toml" \
+  && ! printf '%s\n' "$o46a" | grep -qxF "$r46h/xd/devin/credentials.toml" \
+  && ok "devin_read_args: 署名の ID の規則は一時フォルダの認証の写しに付け、本物の認証のファイルは許さない" || ng "devin_read_args（46 周目 認証の写し）: $o46a"
+# gate: Medium・Low の見出しの下の、小見出しだけで書いた指摘は、その下に「無し」が無ければ読めない形の指摘に数え、後ろの節の
+# 「No problems found.」で PASS にしない（46 周目の指摘）
+out="$(python3 -I - "$here" <<'PY46' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("## Medium\n### Race condition in the cache\n\n## Low\nNo problems found.\n", None),
+    ("## Medium\n### Race condition in the cache\n", None),
+    ("## Low\n### Typo in the log message\n\n## Summary\nNo problems found.\n", None),
+    ("## Medium\n### Race condition in the cache\n- None.\n\n## Low\nNo problems found.\n", "pass"),
+    ("## Medium\n### No issues found\n\n## Low\nNo problems found.\n", "pass"),
+    ("## High\n- None.\n\n## Low\n### Typo\n[Low] a.py:1 typo\n", "must-address"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+print("ok")
+PY46
+)"
+[ "$out" = "ok" ] && ok "gate: Medium・Low の見出しの下の小見出しだけの指摘を、後ろの節の No problems found. で PASS にしない" || ng "gate（46 周目 小見出しだけ）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

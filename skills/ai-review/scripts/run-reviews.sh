@@ -1300,7 +1300,7 @@ devin_start_proxy() {
   devin_px_port="$h"
 }
 # Devin のプロファイルの読み取りの制限の引数を NUL 区切りで出す。本物の HOME（秘密情報や元の作業ツリーがある）と、元の作業ツリー・
-# 出力先・隔離 worktree の読み取りを断り、Devin が要るものだけを許し直す: 一時フォルダ、本物の認証のファイル、HOME の下にあるときの devin の実体のフォルダと
+# 出力先・隔離 worktree の読み取りを断り、Devin が要るものだけを許し直す: 一時フォルダ（認証の写しを含む）、HOME の下にあるときの devin の実体のフォルダと
 # git の本体の置き場所（作業コピーは取り込んだ専用のリポジトリで、元の .git/objects を借りないので許し直さない）。
 # <一時フォルダ> [<作業コピー>]
 # devin 本体の署名の ID（codesign の Identifier）を出す。プロファイルで、認証のファイルの読み取りとプロキシへの通信を
@@ -1340,10 +1340,11 @@ devin_read_args() {
   printf '%s\0' --deny-read "$repo_top"
   [ -n "$out" ] && printf '%s\0' --deny-read "$out"
   [ -n "$wt" ] && printf '%s\0' --deny-read "$wt"
-  # 本物の認証のファイル。署名の ID を渡したら、その ID のプロセス（devin 本体）だけに許す
-  if [ -e "$devin_data_real/devin/credentials.toml" ]; then
-    if [ -n "$sid" ]; then printf '%s\0' --signed-id "$sid" --signed-read-file "$devin_data_real/devin/credentials.toml"
-    else printf '%s\0' --allow-read-file "$devin_data_real/devin/credentials.toml"; fi
+  # 認証は一時フォルダの写し（devin_snapshot_creds）を読ませ、本物の認証のファイルの読み取りは許さない。署名の ID を渡したら、
+  # 写しは、その ID のプロセス（devin 本体）だけに読ませる（写しは許した一時フォルダの下にあり、規則が無いと許したシェル・
+  # 門番の git からも読める。46 周目の指摘）
+  if [ -n "$sid" ] && [ -e "$devin_data_real/devin/credentials.toml" ]; then
+    printf '%s\0' --signed-id "$sid" --signed-read-file "$d/data/devin/credentials.toml"
   fi
   "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" <<'PYEOF'
 import os, sys
