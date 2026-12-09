@@ -449,7 +449,7 @@ _DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|zero|no)"
                             r"(?:\s+(?:issues?|problems?|findings?|items?|found|identified|reported|detected))*\.?", re.I)
 # High に寄せる段の語の集計の行（Critical: 1 finding、| P1 | 2 |）の頭。後ろが件数だけのときだけ集計の行にする
 # （Critical: 0-length buffer … は指摘の行。32 周目の指摘）
-_DEVIN_HIGH_COUNT_HEAD = re.compile(r"^[\s*_`|#>-]*(critical|blocker|p0|p1)\b[*_`\])]*\s*[:：|]", re.I)
+_DEVIN_HIGH_COUNT_HEAD = re.compile(r"^[\s*_`|#>-]*(?:\d+[.)]\s+)?[\s*_`]*(critical|blocker|p0|p1)\b[*_`\])]*\s*[:：|]", re.I)
 # 明示の重大度の集計の行（| Severity: High | 0 findings |・- Severity: High: 0 issues）の頭（32 周目の指摘）
 _DEVIN_EXPLICIT_ROW = re.compile(r"^[\s*_`|#>-]*(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
                                  r"[*_`\])]*\s*[:：|—–-]", re.I)
@@ -496,6 +496,18 @@ def _devin_high_label(l):
 _DEVIN_GROUP_LABEL = re.compile(
     r"^\s*(?:>\s*)*(?:[-*+]\s+)?(?:[^\w\s*_`]+\s*)?[*_`]*\s*(high|medium|low|critical|blocker|p0|p1)"
     r"(?:\s+(?:issues?|findings?|severity|priority|problems?|risks?))?\s*(?:\(\d+\))?\s*[*_`]*\s*[:：—–-]?\s*[*_`]*\s*$", re.I)
+
+
+# 見出しの末尾の件数（## High Severity Findings (0)・**High Issues (2)**・### Critical: 0）
+_DEVIN_LABEL_COUNT = re.compile(r"(?:\(\s*(\d+)\s*\)|[:：]\s*(\d+))\s*[*_`]*\s*[:：]?\s*[*_`]*\s*$")
+
+
+def _devin_label_count(l):
+    """見出しの末尾に件数があればその数、無ければ None（件数 0 の見出しは段に数えない。34 周目の指摘）"""
+    m = _DEVIN_LABEL_COUNT.search(l)
+    if not m:
+        return None
+    return int(m.group(1) or m.group(2))
 
 
 def _devin_group_label(l):
@@ -648,13 +660,16 @@ def devin_levels(text):
             sev, summary, tail = devin_line_info(l)
             if _DEVIN_ANY_HEADING.match(l):
                 fhead = _devin_heading_sev(l)
+                if fhead and _devin_label_count(l) == 0:
+                    fhead = None
+                    continue
             hc = _devin_high_count(l)
             if hc or _devin_high_label(l):
                 # Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding）と、そのラベルの指摘の行（P1: …）
                 loose = loose_high = True
                 continue
             if not sev and not summary and _devin_group_label(l):
-                fhead = _devin_group_label(l)   # **High Issues** のような # の無い見出し（33 周目の指摘）
+                fhead = _devin_group_label(l) if _devin_label_count(l) != 0 else None   # **High Issues** のような # の無い見出し（33・34 周目の指摘）
                 continue
             if summary:
                 # 集計の行（High: 1 finding）。外と同じく、件数が 1 以上なら読めない形の指摘として数える
@@ -683,6 +698,9 @@ def devin_levels(text):
         sev, summary, tail = devin_line_info(l)
         if _DEVIN_ANY_HEADING.match(l):
             head = _devin_heading_sev(l)
+            if head and _devin_label_count(l) == 0:
+                head = None   # 件数 0 の見出し（## High Severity Findings (0)）は集計で、段に数えない（34 周目の指摘）
+                continue
         hc = _devin_high_count(l)
         if hc is not None:
             # Critical・Blocker・P0・P1 の集計の行（| P1 | 2 |・Critical: 1 finding）。フェンスの中と同じく、件数が 1 以上なら
@@ -711,7 +729,7 @@ def devin_levels(text):
         elif _devin_group_label(l):
             # **High Issues** のような # の無いまとまりの見出し。High なら次の位置付きの行を High にし、Medium・Low なら
             # High のまとまりを終える（33 周目の指摘）
-            head = "high" if _devin_group_label(l) == "high" else None
+            head = "high" if _devin_group_label(l) == "high" and _devin_label_count(l) != 0 else None
         else:
             f, h = _devin_loose(l)
             hs = _devin_heading_sev(l)
@@ -744,6 +762,9 @@ def devin_levels(text):
         sev, _, tail = devin_line_info(l)
         if sev:
             return _devin_explicit_high(tail, label_only=True)
+        # 件数 0 の見出し（## High Severity Findings (0)）は集計で、明示の High にしない（34 周目の指摘）
+        if (_DEVIN_ANY_HEADING.match(l) or _devin_group_label(l)) and _devin_label_count(l) == 0:
+            return False
         # 明示の重大度の集計の行（| Severity: High | 0 findings |）は、件数が 1 以上のときだけ High（32 周目の指摘）
         ec = _devin_explicit_count(l)
         if ec is not None:
@@ -1102,7 +1123,7 @@ def cmd_devin_sandbox(a):
         sys.exit(2)
     if a.with_python:
         progs.append(sys.executable)
-    # --launch-exe（devin 本体）は、sandbox-exec からの最初の起動だけに許す。許したシェルから、別の設定（XDG_CONFIG_HOME・
+    # --launch-exe（devin 本体）は、sandbox-exec と devin 自身からの起動だけに許す。許したシェルから、別の設定（XDG_CONFIG_HOME・
     # --config）で起動し直させない（process-exec の signing-identifier は、起動する側のプロセスの署名を見る。32 周目の指摘）
     launch = _sbx_paths(a.launch_exe)
     names = [x for x in _sbx_paths(progs) if x not in launch]
@@ -1146,8 +1167,18 @@ def cmd_devin_sandbox(a):
         f.write("(version 1)\n(allow default)\n(deny process-exec)\n")
         if names:
             f.write("(allow process-exec %s)\n" % lit)
+        # devin 本体は、devin 自身が起動し直すことがある（3000.16.16 のレビューの経路で実測。sandbox-exec からだけに許すと
+        # 非ゼロ終了になった）。--signed-id があれば、その署名の ID のプロセス（devin 本体）からの起動も許す。許したシェルからは
+        # 起動させない
+        callers = '(signing-identifier "com.apple.sandbox-exec")'
+        if a.signed_id:
+            callers = '(require-any %s (signing-identifier %s))' % (callers, json.dumps(a.signed_id))
         for x in launch:
-            f.write('(allow process-exec (require-all (literal %s) (signing-identifier "com.apple.sandbox-exec")))\n' % json.dumps(x))
+            f.write('(allow process-exec (require-all (literal %s) %s))\n' % (json.dumps(x), callers))
+        # シグナルは同じサンドボックスの中のプロセスにだけ送らせる（許したシェルの組み込みの kill で、同じ利用者のほかの
+        # プロセスを止めさせない。34 周目の own-security の指摘。sandbox-exec で、中の子は止められ、外のプロセスへの
+        # kill -0 は Operation not permitted になることを確かめた）
+        f.write("(deny signal)\n(allow signal (target same-sandbox))\n")
         # LaunchServices・Apple Events でほかのプログラムに起動を頼ませない（launchd が起動するプロセスには process-exec の
         # 拒否が効かず、サンドボックスの外で動く。許した python から ctypes で LSOpen を呼ぶ経路。2026-12-09 の 28 周目の指摘）
         f.write('(deny lsopen)\n(deny appleevent-send)\n'

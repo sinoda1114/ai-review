@@ -1006,6 +1006,8 @@ import json, os, sys
 t = open(sys.argv[1]).read().splitlines()
 lit = "(allow process-exec (literal %s) (literal %s))" % (json.dumps(os.path.abspath(sys.argv[2])), json.dumps(os.path.realpath(sys.argv[2])))
 assert t[:4] == ["(version 1)", "(allow default)", "(deny process-exec)", lit], t
+assert t[4:6] == ["(deny signal)", "(allow signal (target same-sandbox))"], t
+t = t[:4] + t[6:]
 assert t[4:6] == ["(deny lsopen)", "(deny appleevent-send)"] and t[6].startswith("(deny mach-lookup ") and t[7] == "(deny job-creation)" and t[8].startswith("(deny mach-lookup ") and len(t) == 9, t
 PY
 # gate devin-sandbox --write-dir: 書き込みは指定のフォルダ（とその実体）と /dev の一部だけ、通信は 443 の TCP と DNS だけにする
@@ -1692,5 +1694,63 @@ printf '{"escalate": true, "reasons": ["B:content:SECRETBODY=eval(1)"], "secret_
 printf '{"secret_paths": ["a.env"]}\n' > "$T/m33f.json"
 python3 -I "$here/gate.py" merge-secrets --esc "$T/m33.json" --full "$T/m33f.json" >/dev/null 2>&1
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["reasons"] == ["B:content:SECRETBODY=eval(1)"], d' "$T/m33.json" 2>/dev/null && ok "merge-secrets: 秘密情報のファイルが増えなければ理由を変えない" || ng "merge-secrets（33 周目 同じ）: $(cat "$T/m33.json")"
+# ---- 34 周目の指摘 ----
+# escalation-check: リンクを普通のファイルに置き換えて秘密情報の中身にしたもの（T）も秘密情報にする
+r34a="$T/r34a"; mkdir -p "$r34a" && ( cd "$r34a" && git init -q -b main && printf 'SECRETBODY=eval(1)\nA=1\n' > .env && ln -s x plain.txt && G add -f .env plain.txt && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && rm plain.txt && cp .env plain.txt && G add plain.txt && G commit -qm t ) >/dev/null 2>&1
+o34a="$(cd "$r34a" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o34a" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check: リンクから普通のファイルに変えて秘密情報の中身にしたもの（T）も秘密情報にする" || ng "escalation-check（34 周目 T）: $o34a"
+# escalation-check: マージで足した秘密情報の中身で、後のコミットが上書きしたファイルも秘密情報にする（マージも親から子の順に見る）
+r34b="$T/r34b"; mkdir -p "$r34b" && ( cd "$r34b" && git init -q -b main && echo old > plain.txt && G add plain.txt && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb side && printf 'K=0\n' > .env && G add -f .env && G commit -qm env \
+  && git checkout -qb feat main && echo f > f.txt && G add f.txt && G commit -qm f && { G merge -q --no-commit --no-ff side || true; } \
+  && printf 'SECRETBODY=eval(1)\nA=1\n' > .env && G add -f .env && G commit -qm merge \
+  && cp .env plain.txt && G commit -qam over && G rm -q .env && G commit -qm rm ) >/dev/null 2>&1
+o34b="$(cd "$r34b" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o34b" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check: マージで足した秘密情報の中身で上書きしたファイルも秘密情報にする" || ng "escalation-check（34 周目 マージの順）: $o34b"
+# escalation-check --local: 追跡済みのファイルの名前に改行があれば、判定失敗（終了コード 2 と error の JSON）にする
+r34c="$T/r34c"; mkdir -p "$r34c" && ( cd "$r34c" && git init -q -b main && printf 'x\n' > "$(printf 'a\nb')" && echo y > c.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && echo u > u.txt ) >/dev/null 2>&1
+o34c="$(cd "$r34c" && "$ESC" --local 2>/dev/null)"; rc34c=$?
+[ $rc34c -eq 2 ] && printf '%s' "$o34c" | grep -q '"error"' && ok "escalation-check --local: 追跡済みの名前に改行があれば終了コード 2 と error を返す" || ng "escalation-check（34 周目 終了コード）: rc=$rc34c $o34c"
+# 門番の git: ファイルのパスは直上の親を実パスにして確かめる（絶対パスの作業コピーの中のファイルは通し、途中のリンクの先が外なら拒む）
+( cd "$T/gwr" && "$gw2" log -1 --oneline -- "$T/gwr/a" >/dev/null 2>&1 ) && ok "門番の git は作業コピーの中のファイルの絶対パスを通す" || ng "門番の git が絶対パスの中のファイルを拒んだ: $( cd "$T/gwr" && "$gw2" log -1 --oneline -- "$T/gwr/a" 2>&1 )"
+mkdir -p "$T/gwout34" "$T/gwr/sub34" && echo s > "$T/gwout34/f" && ln -sfn "$T/gwout34" "$T/gwr/sub34/lnk"
+e34="$( cd "$T/gwr" && "$gw2" log -1 --oneline -- sub34/lnk/f 2>&1 >/dev/null )"; rc34=$?
+[ $rc34 -ne 0 ] && printf '%s' "$e34" | grep -q 'outside the review copy' && ok "門番の git は途中のリンクの先が外のファイルを拒む" || ng "門番の git が途中のリンクを通した: rc=$rc34 $e34"
+rm -rf "$T/gwr/sub34"
+# gate: 番号付きの P1: の指摘は High、件数 0 の High の見出しは High にしない
+out="$(python3 -I - "$here" <<'PY34' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n1. P1: Startup fails when the cache is empty.\n")
+assert v == "block", ("numbered-p1", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n\n## High Severity Findings (0)\n")
+assert v == "must-address", ("zero-high-heading", v, lv)
+v, lv = gate.devin_verdict("## High Severity Findings (1)\n- auth.py:40 SQL injection\n")
+assert v == "block", ("one-high-heading", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n**High Issues (0)**\n")
+assert v == "must-address", ("zero-high-bold", v, lv)
+print("ok")
+PY34
+)"
+[ "$out" = "ok" ] && ok "gate: 番号付きの P1: を High にし、件数 0 の High の見出しは High にしない" || ng "gate（34 周目）: $out"
+# devin-sandbox: シグナルは同じサンドボックスの中のプロセスにだけ送らせる（34 周目の own-security の指摘）
+rm -f "$T/sb34.sb"; python3 -I "$here/gate.py" devin-sandbox --dst "$T/sb34.sb" --exe /bin/bash --exe /bin/sleep >/dev/null 2>&1
+grep -qx '(deny signal)' "$T/sb34.sb" 2>/dev/null && grep -qx '(allow signal (target same-sandbox))' "$T/sb34.sb" && ok "devin-sandbox: シグナルを同じサンドボックスの中に限る" || ng "devin-sandbox（34 周目 signal）: $(cat "$T/sb34.sb" 2>/dev/null | head -5)"
+if [ "$(uname)" = Darwin ] && command -v sandbox-exec >/dev/null 2>&1; then
+  sleep 30 & sp34=$!
+  o34s="$(sandbox-exec -f "$T/sb34.sb" /bin/bash -c "/bin/sleep 20 & p=\$!; kill \$p && echo inner-ok; kill -0 $sp34 2>/dev/null && echo outer-visible || echo outer-denied" 2>/dev/null)"
+  kill "$sp34" 2>/dev/null
+  [ "$o34s" = "$(printf 'inner-ok\nouter-denied')" ] && ok "devin-sandbox: 中の子は止められ、外のプロセスにはシグナルを送れない" || ng "devin-sandbox（34 周目 signal 実測）: [$o34s]"
+else echo "  SKIP sandbox-exec が無いので、シグナルの実測を飛ばす"; fi
+# devin-sandbox: --signed-id があれば、devin 自身からの起動し直しも許す（本物の devin 3000.16.16 はレビューの経路で自分を
+# 起動し直し、sandbox-exec からだけでは非ゼロ終了になった。34 周目の実機の確認）。シェルからは許さない
+rm -f "$T/sb34l.sb"; python3 -I "$here/gate.py" devin-sandbox --dst "$T/sb34l.sb" --exe /bin/bash --launch-exe /bin/echo --signed-id devin >/dev/null 2>&1
+grep -qF '(allow process-exec (require-all (literal "/bin/echo") (require-any (signing-identifier "com.apple.sandbox-exec") (signing-identifier "devin"))))' "$T/sb34l.sb" 2>/dev/null && ok "devin-sandbox: --signed-id があれば devin 自身からの起動も許す" || ng "devin-sandbox（34 周目 起動し直し）: $(grep process-exec "$T/sb34l.sb" 2>/dev/null)"
+if [ "$(uname)" = Darwin ] && command -v sandbox-exec >/dev/null 2>&1; then
+  o34l="$(sandbox-exec -f "$T/sb34l.sb" /bin/bash -c 'echo shell-ok; /bin/echo again' 2>/dev/null)"
+  [ "$o34l" = "shell-ok" ] && ok "devin-sandbox: devin 自身を許しても、シェルからは起動し直せない" || ng "devin-sandbox（34 周目 シェル）: [$o34l]"
+else echo "  SKIP sandbox-exec が無いので、起動し直しの実測を飛ばす"; fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -142,7 +142,8 @@ raw_lines() {
 }
 # 中身（blob）の同じファイルの組を、$_pairs に辺として足す。<入力のファイル>。入力の行は次の 3 つ:
 #   S<TAB>blob<TAB>名前   すぐに複写元として数える（比較元の木・追跡済みのファイル）
-#   E<TAB>状態<TAB>blob<TAB>名前   区切りの中の変更。状態が A・M なら複写先、A・M・T なら区切りの後で複写元にもする
+#   E<TAB>状態<TAB>blob<TAB>名前   区切りの中の変更。状態が A・M・T（種類の変更。リンクから普通のファイルなど。34 周目の
+#       指摘）なら複写先にし、区切りの後で複写元にもする
 #   C   区切り（コミット）。区切りの中の複写先は、それより前の複写元とだけ組にする（同じコミットで一緒に足した同じ中身の
 #       ファイルどうしは組にしない）
 # 組を全組み合わせで書き出さないように、中身ごとの中継の名前（//b/<blob>/<区切りの番号>。git のパスは / で始まらない）を
@@ -162,7 +163,7 @@ blob_edges() {
       edge(h, p, cur[h])
     }
     function flush(   a) {
-      for (a = 1; a <= ng; a++) if (gs[a] ~ /^[AM]/ && !skip(gh[a]) && (gh[a] in cur)) { edge(gh[a], cur[gh[a]], gp[a]); used[gh[a]] = 1 }
+      for (a = 1; a <= ng; a++) if (gs[a] ~ /^[AMT]/ && !skip(gh[a]) && (gh[a] in cur)) { edge(gh[a], cur[gh[a]], gp[a]); used[gh[a]] = 1 }
       for (a = 1; a <= ng; a++) if (gs[a] ~ /^[AMT]/) reg(gh[a], gp[a])
       ng = 0
     }
@@ -178,18 +179,18 @@ blob_edges() {
 # 見つける。32・33 周目の指摘）。<比較元 or 空> <範囲>。コミットは古い順に見る。マージの差分は hist_names が $_mtmp に
 # 置いた組で取り、最後に見る
 hist_blob_pairs() {
-  local hb="$1" range="$2" t="" l m="" c
+  local hb="$1" range="$2" t="" l="" c
   if [ -n "$hb" ]; then t="$(names_z ls-tree -r "$hb")" || return 1; fi
-  c="$(git rev-list --reverse --no-merges "$range" 2>/dev/null)" || return 1
+  # マージも含めて親から子の順に並べ、マージは hist_names が $_mtmp に置いた組（マージ 親）に置き換える（マージで足した
+  # 中身で後のコミットが上書きした形も、その中身を先に複写元に数える。34 周目の指摘）
+  c="$(git rev-list --reverse --topo-order "$range" 2>/dev/null)" || return 1
   if [ -n "$c" ]; then
-    l="$(printf '%s\n' "$c" | names_z diff-tree -r --root --no-renames --raw --no-abbrev --stdin)" || return 1
-  else l=""; fi
-  if [ -s "$_mtmp" ]; then
-    m="$(names_z diff-tree -r --no-renames --raw --no-abbrev --stdin < "$_mtmp")" || return 1
+    l="$(printf '%s\n' "$c" | MT="$_mtmp" awk 'FILENAME == ENVIRON["MT"] { split($0, x, " "); if (x[1] != "") { mm[x[1]] = mm[x[1]] $0 "\n" } next }
+           NF { if ($0 in mm) printf "%s", mm[$0]; else print }' "$_mtmp" - | names_z diff-tree -r --root --no-renames --raw --no-abbrev --stdin)" || return 1
   fi
   {
     [ -z "$t" ] || printf '%s\n' "$t" | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "S\t" x[3] "\t" substr($0, length($1) + 2) }'
-    printf '%s\n%s\n' "$l" "$m" | raw_lines
+    printf '%s\n' "$l" | raw_lines
   } > "$_btmp" || return 1
   blob_edges "$_btmp" || return 1
 }
@@ -318,7 +319,8 @@ else
     # 追跡済みの blob と名前（ls-tree は「モード 種類 SHA<TAB>名前」、ls-files -s は「モード SHA 段<TAB>名前」）。
     # index の、ステージした変更のあるファイルの blob も複写先にする（作業ツリーだけ戻した形）
     ix="$(names_z ls-files -s)" || git_fail "git ls-files -s"
-    {
+    # サブシェルで書く（中の exit 1 が外の git_fail に届くように。34 周目の指摘）
+    (
       if [ "$cmp" = HEAD ]; then names_z ls-tree -r HEAD | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "S\t" x[3] "\t" substr($0, length($1) + 2) }' || exit 1; fi
       printf '%s\n' "$ix" | awk -F'\t' 'NF { split($1, x, " "); print "S\t" x[2] "\t" substr($0, length($1) + 2) }'
       echo C
@@ -329,7 +331,7 @@ else
         printf '%s\n' "$ix" | MT="$_mtmp" awk -F'\t' 'FILENAME == ENVIRON["MT"] { if ($0 != "") w[$0] = 1; next }
           NF { p = substr($0, length($1) + 2); if (p in w) { split($1, x, " "); print "E\tA\t" x[2] "\t" p } }' "$_mtmp" - || exit 1
       fi
-    } > "$_btmp" || git_fail "git ls-tree / ls-files -s"
+    ) > "$_btmp" || git_fail "git ls-tree / ls-files -s"
     blob_edges "$_btmp" || git_fail "複写の組"
   fi
   # Devin のコピー（と、切り替え先の Codex が読む元のリポジトリ）は HEAD の履歴ごと渡すので、まだ push していないコミット

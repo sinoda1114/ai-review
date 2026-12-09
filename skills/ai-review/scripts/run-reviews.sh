@@ -1566,7 +1566,7 @@ seal_devin() {
   # 専用は同じユーザーなら戻せる。2026-12-09 の 27 周目の指摘）
   # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
   # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
-  # devin 本体は sandbox-exec からの最初の起動だけに許す（--launch-exe。許したシェルから、書ける場所に置いた設定
+  # devin 本体は sandbox-exec と devin 自身からの起動だけに許す（--launch-exe。許したシェルから、書ける場所に置いた設定
   # （XDG_CONFIG_HOME・--config）で起動し直させない。32 周目の指摘）
   local sid
   if ! sid="$(devin_sign_id)"; then
