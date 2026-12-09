@@ -481,8 +481,30 @@ def _devin_row_count(head, l, digits_only):
 
 
 def _devin_high_count(l):
-    """Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding・| P1 | 2 |）なら件数、そうでなければ None"""
-    return _devin_row_count(_DEVIN_HIGH_COUNT_HEAD, l, True)
+    """Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding・| P1 | 2 |・Critical: none）なら件数、そうでなければ None"""
+    return _devin_row_count(_DEVIN_HIGH_COUNT_HEAD, l, False)
+
+
+def _devin_high_label(l):
+    """行頭が Critical・Blocker・P0・P1 のラベル（P1: The service stops …）で、集計の行でない指摘か（位置の有無を問わない。
+    33 周目の指摘）"""
+    return bool(_DEVIN_HIGH_COUNT_HEAD.match(l)) and _devin_high_count(l) is None
+
+
+# 段の語だけの、まとまりの見出し（**High Issues**・🔴 High・High (2):・Critical findings —）。# の無い見出しも、
+# 次の位置付きの行に段を効かせる（33 周目の指摘）
+_DEVIN_GROUP_LABEL = re.compile(
+    r"^\s*(?:>\s*)*(?:[-*+]\s+)?(?:[^\w\s*_`]+\s*)?[*_`]*\s*(high|medium|low|critical|blocker|p0|p1)"
+    r"(?:\s+(?:issues?|findings?|severity|priority|problems?|risks?))?\s*(?:\(\d+\))?\s*[*_`]*\s*[:：—–-]?\s*[*_`]*\s*$", re.I)
+
+
+def _devin_group_label(l):
+    """まとまりの見出しなら high / medium / low、そうでなければ None"""
+    m = _DEVIN_GROUP_LABEL.match(l)
+    if not m:
+        return None
+    w = m.group(1).lower()
+    return "high" if w in _DEVIN_HIGH_WORDS else w
 
 
 def _devin_explicit_count(l):
@@ -627,9 +649,12 @@ def devin_levels(text):
             if _DEVIN_ANY_HEADING.match(l):
                 fhead = _devin_heading_sev(l)
             hc = _devin_high_count(l)
-            if hc:
-                # Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding）。フェンスの外では _DEVIN_LOOSE が High にする
+            if hc or _devin_high_label(l):
+                # Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding）と、そのラベルの指摘の行（P1: …）
                 loose = loose_high = True
+                continue
+            if not sev and not summary and _devin_group_label(l):
+                fhead = _devin_group_label(l)   # **High Issues** のような # の無い見出し（33 周目の指摘）
                 continue
             if summary:
                 # 集計の行（High: 1 finding）。外と同じく、件数が 1 以上なら読めない形の指摘として数える
@@ -665,6 +690,11 @@ def devin_levels(text):
             if hc > 0:
                 loose = loose_high = True
             continue
+        if _devin_high_label(l):
+            # 行頭の Critical・Blocker・P0・P1 のラベルの指摘（P1: The service stops on startup.）。位置が無くても High
+            # （33 周目の指摘）
+            loose = loose_high = True
+            continue
         if summary:
             # 集計の行。件数が 1 以上なら、その段の指摘がどこかにある（読めない形で書かれている）
             m = re.search(r"\d+", tail)
@@ -678,6 +708,10 @@ def devin_levels(text):
             loose, loose_high = loose or f, loose_high or h
         elif _DEVIN_NONE.match(l):
             none = True
+        elif _devin_group_label(l):
+            # **High Issues** のような # の無いまとまりの見出し。High なら次の位置付きの行を High にし、Medium・Low なら
+            # High のまとまりを終える（33 周目の指摘）
+            head = "high" if _devin_group_label(l) == "high" else None
         else:
             f, h = _devin_loose(l)
             hs = _devin_heading_sev(l)
@@ -700,7 +734,8 @@ def devin_levels(text):
         # 集計の行（High: 0 issues・| P1 | 0 |）の段の語は数えない（31 周目の指摘）
         def _counted(l):
             return devin_line_info(l)[1] or _devin_high_count(l) is not None or _devin_explicit_count(l) is not None
-        if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in outside if not _counted(l[:_DEVIN_MAX_LINE])):
+        # 回答全体がフェンスのときは、本体の数え方と同じくフェンスの中の行も見る（33 周目の指摘）
+        if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in _devin_lines(text) if not _counted(l[:_DEVIN_MAX_LINE])):
             loose = loose_high = True
     # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
     # フェンスの中の行も同じに扱う（26 周目の指摘。フェンスの外の [Low] とフェンスの中の Risk: High. の混在）
@@ -1792,12 +1827,23 @@ def merge_secret_paths(esc, full):
     # 読めなければ例外で落とす（黙って空にすると、秘密情報が無いことにされ Codex を起動してしまう）
     with open(esc, encoding="utf-8") as fh:
         d = json.load(fh)
+    before = d.get("secret_paths") or []
     if full:
         with open(full, encoding="utf-8") as fh:
             f = json.load(fh)
-        d["secret_paths"] = list(dict.fromkeys((d.get("secret_paths") or []) + (f.get("secret_paths") or [])))
+        d["secret_paths"] = list(dict.fromkeys(before + (f.get("secret_paths") or [])))
+        grown = any(x not in before for x in d["secret_paths"])
     else:
         d["secret_paths"] = "?"
+        grown = True
+    if grown:
+        # 範囲の外の判定で秘密情報のファイルが増えた（か、確かめられない）。狭い範囲の判定は、そのファイルを普通のファイルとして
+        # 本文のルールに当て、行を理由に書いている。本文の理由は、どのファイルの行かを持たないので、すべて伏せる（33 周目の指摘）
+        rs = d.get("reasons") or []
+        kept = [r for r in rs if not (isinstance(r, str) and r.startswith("B:content:"))]
+        if len(kept) != len(rs):
+            kept.append("B:content:（範囲の外の判定で秘密情報のファイルが見つかったので、本文の理由を伏せた）")
+        d["reasons"] = kept
     write_json_atomic(esc, d)
 
 

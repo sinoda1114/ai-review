@@ -1407,6 +1407,15 @@ devin_fallback_line() {
   why="$(printf '%s' "$2" | tr -d '\000-\037\177')"
   echo "FALLBACK $1 -> $fb ($why)" >> "$status"
 }
+# --local の Codex は元の作業ツリーを読むので、起動の直前に作業ツリーの秘密情報を確かめ直す。あるか確かめられなければ
+# UNAVAILABLE の行を書いて 1 を返す。<名前> <起動しないことの説明>
+local_codex_recheck() {
+  local c
+  c="$(devin_copy_secrets "$repo_top")"
+  [ "$c" = "0" ] && return 0
+  echo "UNAVAILABLE $1 (秘密情報のファイルが作業ツリーにある、または確かめられない（${c}）。$2)" >> "$status"
+  return 1
+}
 # Devin の代わりに Codex を起動する。起動できなければ fb_fail を立てる（この run は終了コード 1）。<devin の名前>
 fb_fail=0
 devin_fallback_start() {
@@ -1418,12 +1427,7 @@ devin_fallback_start() {
     if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ -n "${AI_REVIEW_DRY_BEFORE_FALLBACK:-}" ]; then
       ( cd "$repo_top" && sh -c "$AI_REVIEW_DRY_BEFORE_FALLBACK" ) 2>/dev/null   # テスト用: 切り替えの直前に作業ツリーを変える
     fi
-    local c
-    c="$(devin_copy_secrets "$repo_top")"
-    if [ "$c" != "0" ]; then
-      echo "UNAVAILABLE $fb (秘密情報のファイルが作業ツリーにある、または確かめられない（${c}）。切り替え先の Codex を起動しない)" >> "$status"
-      fb_fail=1; return
-    fi
+    local_codex_recheck "$fb" "切り替え先の Codex を起動しない" || { fb_fail=1; return; }
   fi
   start_codex "$fb" "$model"
   case " $names " in *" $fb "*) ;; *) fb_fail=1 ;; esac
@@ -1857,6 +1861,10 @@ rerun_one() {
     ( dry_write "$n" ) &
   else
     has_cmd "$n" || return 1
+    # --local の Codex の回し直しも、最初の起動の後に作業ツリーへ足された秘密情報を確かめ直す（33 周目の指摘）
+    if [ "$mode" = "local" ]; then
+      case "$n" in codex-*) local_codex_recheck "$n" "回し直しの Codex を起動しない" || { fb_fail=1; return 1; } ;; esac
+    fi
     local retry_cmd=() v
     v="$(vn "$n")"
     eval "retry_cmd=(\"\${cmd_$v[@]}\")"

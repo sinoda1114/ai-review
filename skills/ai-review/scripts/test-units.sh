@@ -1645,5 +1645,52 @@ if [ "$(uname)" = Darwin ] && command -v sandbox-exec >/dev/null 2>&1; then
   o32s="$(sandbox-exec -f "$T/sb32.sb" /bin/bash -c 'echo shell-ok; /bin/echo again' 2>/dev/null)"
   [ "$o32s" = "shell-ok" ] && ok "devin-sandbox: シェルは動くが、シェルから --launch-exe のプログラムを起動し直せない" || ng "devin-sandbox: 起動し直しの実測: [$o32s]"
 else echo "  SKIP sandbox-exec が無いので、起動し直しの実測を飛ばす"; fi
+# ---- 33 周目の指摘 ----
+# escalation-check: 既にある追跡済みのファイルを、変更していない秘密情報のファイルの中身で上書きしたもの（M）も秘密情報にする
+r33a="$T/r33a"; mkdir -p "$r33a" && ( cd "$r33a" && git init -q -b main && printf 'SECRETBODY=eval(1)\nA=1\n' > .env && echo old > plain.txt && G add -f .env plain.txt && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && cp .env plain.txt && G commit -qam over ) >/dev/null 2>&1
+o33a="$(cd "$r33a" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o33a" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check: 追跡済みのファイルを秘密情報の中身で上書きしたものも秘密情報にする" || ng "escalation-check（33 周目 上書き）: $o33a"
+r33b="$T/r33b"; mkdir -p "$r33b" && ( cd "$r33b" && git init -q -b main && printf 'SECRETBODY=eval(1)\nA=1\n' > .env && echo old > plain.txt && G add -f .env plain.txt && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && cp .env plain.txt ) >/dev/null 2>&1
+o33b="$(cd "$r33b" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o33b" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check --local: 未コミットで追跡済みのファイルを秘密情報の中身で上書きしたものも秘密情報にする" || ng "escalation-check（33 周目 --local 上書き）: $o33b"
+# escalation-check: 同じ中身のファイルが多くても、複写の組を全組み合わせで増やさない（中身ごとにまとめる）
+r33c="$T/r33c"; mkdir -p "$r33c" && ( cd "$r33c" && git init -q -b main && mkdir -p s && for i in $(seq 1 300); do echo same > "s/a$i"; done && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && mkdir -p t && for i in $(seq 1 300); do echo same > "t/b$i"; done && G add . && G commit -qm many ) >/dev/null 2>&1
+mkdir -p "$T/esc33tmp"
+o33c="$(cd "$r33c" && TMPDIR="$T/esc33tmp" bash -c '"$1" --base origin/main & p=$!; m=0; while kill -0 $p 2>/dev/null; do s=$(cat "$2"/escalation-pairs.* 2>/dev/null | wc -l); [ "$s" -gt "$m" ] && m=$s; sleep 0.05; done; wait $p; echo "MAXPAIRS=$m" >&2' _ "$ESC" "$T/esc33tmp" 2>"$T/esc33.err")"
+mx="$(sed -n 's/^MAXPAIRS=//p' "$T/esc33.err")"
+printf '%s' "$o33c" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and d["secret_paths"] == [], d' 2>/dev/null && [ "${mx:-0}" -lt 20000 ] && ok "escalation-check: 同じ中身のファイルが多くても、複写の組を全組み合わせで増やさない（最大 ${mx:-0} 行）" || ng "escalation-check（33 周目 組の数）: max=${mx:-?} $(printf '%s' "$o33c" | head -c 200)"
+# gate: 位置の無い P1: の指摘・太字の High の見出しの下の指摘・フェンスで囲んだ回答も High にする
+out="$(python3 -I - "$here" <<'PY33' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] a.py:1 x\nP1: The service stops on startup.\n")
+assert v == "block", ("p1-noloc", v, lv)
+v, lv = gate.devin_verdict("[Low] utils.py:3 unused import\n\n**High Issues**\n- auth.py:40 SQL injection via string concatenation\n")
+assert v == "block", ("bold-high-label", v, lv)
+v, lv = gate.devin_verdict("```\n**High Issues**\n- auth.py:40 SQL injection\n```\n")
+assert v == "block", ("fenced-bold-high", v, lv)
+v, lv = gate.devin_verdict("Critical: none\nNo problems found.\n")
+assert v == "pass", ("critical-none", v, lv)
+v, lv = gate.devin_verdict("| P1 | 0 |\nNo problems found.\n")
+assert v == "pass", ("zero-p1", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n**Low Issues**\n- b.py:2 y\n")
+assert v == "must-address", ("bold-low-label", v, lv)
+print("ok")
+PY33
+)"
+[ "$out" = "ok" ] && ok "gate: 位置の無い P1: の指摘、太字の High の見出しの下の指摘、フェンスで囲んだ回答を High にする" || ng "gate（33 周目）: $out"
+# gate merge-secrets: 範囲の外の判定で秘密情報のファイルが増えたら、本文の理由を伏せる
+printf '{"escalate": true, "reasons": ["B:content:SECRETBODY=eval(1)", "A:path:x.sh"], "secret_paths": []}\n' > "$T/m33.json"
+printf '{"secret_paths": ["plain.txt"]}\n' > "$T/m33f.json"
+python3 -I "$here/gate.py" merge-secrets --esc "$T/m33.json" --full "$T/m33f.json" >/dev/null 2>&1
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "plain.txt" in d["secret_paths"] and not any("SECRETBODY" in r for r in d["reasons"]) and "A:path:x.sh" in d["reasons"], d' "$T/m33.json" 2>/dev/null && ok "merge-secrets: 秘密情報のファイルが増えたら本文の理由を伏せる" || ng "merge-secrets（33 周目）: $(cat "$T/m33.json")"
+printf '{"escalate": true, "reasons": ["B:content:SECRETBODY=eval(1)"], "secret_paths": ["a.env"]}\n' > "$T/m33.json"
+printf '{"secret_paths": ["a.env"]}\n' > "$T/m33f.json"
+python3 -I "$here/gate.py" merge-secrets --esc "$T/m33.json" --full "$T/m33f.json" >/dev/null 2>&1
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["reasons"] == ["B:content:SECRETBODY=eval(1)"], d' "$T/m33.json" 2>/dev/null && ok "merge-secrets: 秘密情報のファイルが増えなければ理由を変えない" || ng "merge-secrets（33 周目 同じ）: $(cat "$T/m33.json")"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

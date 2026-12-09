@@ -1938,5 +1938,20 @@ G init -q --bare -b main "$T/o32.git" >/dev/null 2>&1; G clone -q "$T/o32.git" "
 n2="$T/r32n/.review-reports/n2"
 [ "$(sget "$n2/scope.json" scope 2>/dev/null)" = "incremental" ] && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert "error" not in d and ".env" not in d["secret_paths"], d' "$n2/escalation.json" 2>/dev/null \
   && ok "差分レビューの周でも、元の比較元がリモート追跡の参照なら、push 済みの履歴を判定しない（--base-auto を付けない）" || ng "r32n: $(cat "$n2/scope.json" 2>/dev/null) $(cat "$n2/escalation.json" 2>/dev/null)"
+# ---- 33 周目の指摘: --local の Codex を回し直す前にも、作業ツリーの秘密情報を確かめ直す ----
+mkdir -p "$T/fcx33"; ln -sf "$(command -v git)" "$T/fcx33/git"; ln -sf "${TOMLPY:-$(command -v python3)}" "$T/fcx33/python3"
+cat > "$T/fcx33/codex" <<'SH'
+#!/bin/sh
+if [ ! -e FAKE_DIR/cx33-first ]; then : > FAKE_DIR/cx33-first; printf 'K=1\n' > .env; exit 0; fi
+echo second >> FAKE_DIR/cx33-second.log
+o=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done
+[ -n "$o" ] && echo "No findings." > "$o"
+echo "No findings."
+SH
+sed -i.bak "s|FAKE_DIR|$T|g" "$T/fcx33/codex"; rm -f "$T/fcx33/codex.bak"; chmod +x "$T/fcx33/codex"
+G clone -q "$T/origin.git" "$T/r33l" >/dev/null 2>&1 && ( cd "$T/r33l" && echo l > l33.txt )
+rm -f "$T/cx33-first" "$T/cx33-second.log"
+( cd "$T/r33l" && CODEX_HOME="$T/cxreal" PATH="$T/fcx33:/usr/bin:/bin" AI_REVIEW_DRY_SLEEP=0 "$BASH" "$RR" --local --no-devin --out .review-reports/l33 >/dev/null 2>&1 )
+[ -e "$T/cx33-first" ] && [ ! -e "$T/cx33-second.log" ] && grep -q '^UNAVAILABLE codex-review' "$T/r33l/.review-reports/l33/status.txt" && ok "--local の Codex を回し直す前に、作業ツリーに足された秘密情報を見つけて起動しない" || ng "l33: first=$([ -e "$T/cx33-first" ] && echo y) second=$(cat "$T/cx33-second.log" 2>/dev/null) $(cat "$T/r33l/.review-reports/l33/status.txt" 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

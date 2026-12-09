@@ -140,10 +140,43 @@ raw_lines() {
        /^:/ { split($0, x, " "); sha = x[4]; st = x[5]; want = 1; next }
        NF { print "C" }'
 }
-# 履歴で足したファイルのうち、中身（blob）が、それより前（比較元の木か、前のコミット）にあったほかのファイルと完全に同じものを、
-# 複写の組にして $_pairs に足す（変更していない秘密情報のファイルの複写を、--find-copies-harder なしで見つける。
-# 同じコミットで一緒に足した同じ中身のファイルどうしは組にしない。32 周目の指摘）。<比較元 or 空> <範囲>。
-# コミットは古い順に見る。マージの差分は hist_names が $_mtmp に置いた組で取り、最後に見る
+# 中身（blob）の同じファイルの組を、$_pairs に辺として足す。<入力のファイル>。入力の行は次の 3 つ:
+#   S<TAB>blob<TAB>名前   すぐに複写元として数える（比較元の木・追跡済みのファイル）
+#   E<TAB>状態<TAB>blob<TAB>名前   区切りの中の変更。状態が A・M なら複写先、A・M・T なら区切りの後で複写元にもする
+#   C   区切り（コミット）。区切りの中の複写先は、それより前の複写元とだけ組にする（同じコミットで一緒に足した同じ中身の
+#       ファイルどうしは組にしない）
+# 組を全組み合わせで書き出さないように、中身ごとの中継の名前（//b/<blob>/<区切りの番号>。git のパスは / で始まらない）を
+# 挟む: 複写元 → 中継、前の中継 → 新しい中継、中継 → 複写先。複写先のある中身の辺だけを書く（33 周目の指摘）
+blob_edges() {
+  EMPTY="$(git hash-object -t blob /dev/null 2>/dev/null)" awk '
+    function skip(h) { return h == "" || h == ENVIRON["EMPTY"] || h ~ /^0+$/ }
+    function edge(h, a, b) { ne++; eh[ne] = h; ea[ne] = a; eb[ne] = b }
+    function reg(h, p,   nd) {
+      if (skip(h) || ((h, p) in seen)) return
+      seen[h, p] = 1
+      if (!(h in nstep) || nstep[h] != step) {
+        nd = "//b/" h "/" step
+        if (h in cur) edge(h, cur[h], nd)
+        cur[h] = nd; nstep[h] = step
+      }
+      edge(h, p, cur[h])
+    }
+    function flush(   a) {
+      for (a = 1; a <= ng; a++) if (gs[a] ~ /^[AM]/ && !skip(gh[a]) && (gh[a] in cur)) { edge(gh[a], cur[gh[a]], gp[a]); used[gh[a]] = 1 }
+      for (a = 1; a <= ng; a++) if (gs[a] ~ /^[AMT]/) reg(gh[a], gp[a])
+      ng = 0
+    }
+    { i = index($0, "\t"); k = i ? substr($0, 1, i - 1) : $0; r = substr($0, i + 1) }
+    k == "C" { flush(); step++; next }
+    k == "S" { j = index(r, "\t"); reg(substr(r, 1, j - 1), substr(r, j + 1)); next }
+    k == "E" { j = index(r, "\t"); s = substr(r, 1, j - 1); r = substr(r, j + 1); j = index(r, "\t")
+               ng++; gs[ng] = s; gh[ng] = substr(r, 1, j - 1); gp[ng] = substr(r, j + 1) }
+    END { flush(); for (a = 1; a <= ne; a++) if (eh[a] in used) printf "%s\n%s\n", ea[a], eb[a] }' "$1" >> "$_pairs"
+}
+# 履歴で足したか書き換えたファイル（A・M）のうち、中身（blob）が、それより前（比較元の木か、前のコミット）にあったほかの
+# ファイルと完全に同じものを、複写の組にする（変更していない秘密情報のファイルの複写・上書きを、--find-copies-harder なしで
+# 見つける。32・33 周目の指摘）。<比較元 or 空> <範囲>。コミットは古い順に見る。マージの差分は hist_names が $_mtmp に
+# 置いた組で取り、最後に見る
 hist_blob_pairs() {
   local hb="$1" range="$2" t="" l m="" c
   if [ -n "$hb" ]; then t="$(names_z ls-tree -r "$hb")" || return 1; fi
@@ -155,22 +188,10 @@ hist_blob_pairs() {
     m="$(names_z diff-tree -r --no-renames --raw --no-abbrev --stdin < "$_mtmp")" || return 1
   fi
   {
-    [ -z "$t" ] || printf '%s\n' "$t" | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "B\t" x[3] "\t" substr($0, length($1) + 2) }'
+    [ -z "$t" ] || printf '%s\n' "$t" | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "S\t" x[3] "\t" substr($0, length($1) + 2) }'
     printf '%s\n%s\n' "$l" "$m" | raw_lines
   } > "$_btmp" || return 1
-  EMPTY="$(git hash-object -t blob /dev/null 2>/dev/null)" awk '
-    function add(h, p) { if (h != ENVIRON["EMPTY"] && h !~ /^0+$/ && !((h, p) in seen)) { seen[h, p] = 1; n[h]++; src[h, n[h]] = p } }
-    function flush(   a, q, h) {
-      for (a = 1; a <= ne; a++) { h = eh[a]
-        if (es[a] ~ /^A/ && h != ENVIRON["EMPTY"]) for (q = 1; q <= n[h]; q++) if (src[h, q] != ep[a]) printf "%s\n%s\n", src[h, q], ep[a] }
-      for (a = 1; a <= ne; a++) if (es[a] ~ /^[AMT]/) add(eh[a], ep[a])
-      ne = 0 }
-    { i = index($0, "\t"); k = i ? substr($0, 1, i - 1) : $0; r = substr($0, i + 1) }
-    k == "C" { flush(); next }
-    k == "B" { j = index(r, "\t"); add(substr(r, 1, j - 1), substr(r, j + 1)); next }
-    k == "E" { j = index(r, "\t"); s = substr(r, 1, j - 1); r = substr(r, j + 1); j = index(r, "\t")
-               ne++; es[ne] = s; eh[ne] = substr(r, 1, j - 1); ep[ne] = substr(r, j + 1) }
-    END { flush() }' "$_btmp" >> "$_pairs" || return 1
+  blob_edges "$_btmp" || return 1
 }
 
 git_fail() {
@@ -283,24 +304,33 @@ else
     untracked="$(printf '%s\n%s\n' "$untracked" "$(LC_ALL=C tr '\0' '\n' < "$extra_files")" | awk 'NF && !seen[$0]++')"
   fi
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
-  # 未追跡のファイルで、中身が追跡済みのファイル（HEAD か index）と同じもの（git を通さない mv・cp）を複写の組にする
-  # （複写元が秘密情報なら、下で複写先も秘密情報にする。変更していない秘密情報のファイルの複写も見る。30・31 周目の指摘）
-  ulist="$(printf '%s\n' "$untracked" | while IFS= read -r f; do [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$f"; done)"
-  if [ -n "$ulist" ]; then
-    # 名前に ./ を付けて渡す（--stdin-paths は " で始まる行を引用符付きの名前として外す。32 周目の指摘）
-    uhash="$(printf '%s\n' "$ulist" | sed 's|^|./|' | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
-    [ "$(printf '%s\n' "$uhash" | wc -l)" = "$(printf '%s\n' "$ulist" | wc -l)" ] || git_fail "git hash-object"
-    # 追跡済みの blob と名前（ls-tree は「モード 種類 SHA<TAB>名前」、ls-files -s は「モード SHA 段<TAB>名前」）
+  # 未追跡のファイルと、変更した追跡済みのファイル（作業ツリーと index）で、中身が追跡済みのファイル（HEAD か index）と
+  # 同じもの（git を通さない mv・cp・上書き）を複写の組にする（複写元が秘密情報なら、下で複写先も秘密情報にする。
+  # 変更していない秘密情報のファイルの複写も見る。30・31・33 周目の指摘）
+  ulist="$(printf '%s\n%s\n' "$untracked" "$tracked" | awk 'NF && !seen[$0]++' | while IFS= read -r f; do [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$f"; done)"
+  if [ -n "$ulist" ] || [ -n "$t_ix" ]; then
+    uhash=""
+    if [ -n "$ulist" ]; then
+      # 名前に ./ を付けて渡す（--stdin-paths は " で始まる行を引用符付きの名前として外す。32 周目の指摘）
+      uhash="$(printf '%s\n' "$ulist" | sed 's|^|./|' | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
+      [ "$(printf '%s\n' "$uhash" | wc -l)" = "$(printf '%s\n' "$ulist" | wc -l)" ] || git_fail "git hash-object"
+    fi
+    # 追跡済みの blob と名前（ls-tree は「モード 種類 SHA<TAB>名前」、ls-files -s は「モード SHA 段<TAB>名前」）。
+    # index の、ステージした変更のあるファイルの blob も複写先にする（作業ツリーだけ戻した形）
+    ix="$(names_z ls-files -s)" || git_fail "git ls-files -s"
     {
-      if [ "$cmp" = HEAD ]; then names_z ls-tree -r HEAD | awk -F'\t' '{ split($1, x, " "); print x[3] "\t" substr($0, length($1) + 2) }' || exit 1; fi
-      names_z ls-files -s | awk -F'\t' '{ split($1, x, " "); print x[2] "\t" substr($0, length($1) + 2) }' || exit 1
+      if [ "$cmp" = HEAD ]; then names_z ls-tree -r HEAD | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "S\t" x[3] "\t" substr($0, length($1) + 2) }' || exit 1; fi
+      printf '%s\n' "$ix" | awk -F'\t' 'NF { split($1, x, " "); print "S\t" x[2] "\t" substr($0, length($1) + 2) }'
+      echo C
+      [ -z "$ulist" ] || paste -d '\t' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | awk 'NF { print "E\tA\t" $0 }'
+      # 名前の一覧は環境変数でなくファイルで渡す（大きな一覧で上限を超えない。32 周目の指摘）。$_mtmp は履歴の判定が後で作り直す
+      if [ -n "$t_ix" ]; then
+        printf '%s\n' "$t_ix" > "$_mtmp" || exit 1
+        printf '%s\n' "$ix" | MT="$_mtmp" awk -F'\t' 'FILENAME == ENVIRON["MT"] { if ($0 != "") w[$0] = 1; next }
+          NF { p = substr($0, length($1) + 2); if (p in w) { split($1, x, " "); print "E\tA\t" x[2] "\t" p } }' "$_mtmp" - || exit 1
+      fi
     } > "$_btmp" || git_fail "git ls-tree / ls-files -s"
-    # 空のファイル（どの空のファイルとも同じ中身）は組にしない
-    empty_blob="$(git hash-object -t blob /dev/null 2>/dev/null)"
-    paste -d '\n' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | EMPTY="$empty_blob" BTMP="$_btmp" awk '
-      FILENAME == ENVIRON["BTMP"] { t = index($0, "\t"); if (t) { h = substr($0, 1, t - 1); p = substr($0, t + 1); if (!((h, p) in seen)) { seen[h, p] = 1; n[h]++; src[h, n[h]] = p } } next }
-      FNR % 2 == 1 { h = $0; next }
-      h != ENVIRON["EMPTY"] && (h in n) { for (k = 1; k <= n[h]; k++) printf "%s\n%s\n", src[h, k], $0 }' "$_btmp" - >> "$_pairs" || git_fail "複写の組"
+    blob_edges "$_btmp" || git_fail "複写の組"
   fi
   # Devin のコピー（と、切り替え先の Codex が読む元のリポジトリ）は HEAD の履歴ごと渡すので、まだ push していないコミット
   # （比較元の merge-base から HEAD まで）で足して消したファイルの名前にも、秘密情報のルールを当てる。比較元が見つからなければ
@@ -425,7 +455,7 @@ $pat"
 # reasons に入りレポートと外部モデルへ流出する（SKILL.md は「ファイル名だけ」と規定）。
 # 改名・複写の元も、秘密情報のルールを当てる候補にする（変更していない .env からの複写は、元の名前が差分にも履歴にも出ない。
 # 31 周目の指摘）
-[ -s "$_pairs" ] && secret_candidates="$(printf '%s\n%s\n' "$secret_candidates" "$(awk 'NR % 2 == 1' "$_pairs")" | awk 'NF && !seen[$0]++')"
+[ -s "$_pairs" ] && secret_candidates="$(printf '%s\n%s\n' "$secret_candidates" "$(awk 'NR % 2 == 1 && substr($0, 1, 2) != "//"' "$_pairs")" | awk 'NF && !seen[$0]++')"
 secret_only=1
 secret_exempts=""
 local_secret_paths=""
@@ -466,7 +496,8 @@ secret_closure() {
       } while (ch)
     }'
 }
-secret_paths="$(secret_closure)"
+# 中身ごとの中継の名前（//b/…）は外す（git のパスは / で始まらない）
+secret_paths="$(secret_closure | awk 'substr($0, 1, 2) != "//"')"
 
 content_lines="$added_lines"
 if [ -n "$(printf '%s' "$secret_paths" | tr -d '[:space:]')" ]; then
