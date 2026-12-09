@@ -518,9 +518,12 @@ fi
 if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
   if ( cd "$repo_top" && "$script_dir/escalation-check.sh" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) > "$out/escalation-default.json" 2>> "$status"; then
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-default.json" 2>> "$status" ||
-      { echo "WARN: 既定の比較元からの秘密情報の判定を足せなかった（外部モデルを起動しない）" >> "$status"; secret_full_failed=1; }
+      { echo "WARN: 既定の比較元からの秘密情報の判定を足せなかった（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
+        "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"; }
   else
+    # 判定できなければ、狭い範囲の判定が普通のファイルとして書いた本文の理由も伏せる（差分レビューの周と同じ。36 周目の指摘）
     echo "WARN: 既定の比較元からの秘密情報の判定ができない（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
+    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"
   fi
 fi
 # 追加の判定の出力は、秘密情報のパスを足したら消す。範囲が違うと秘密情報のファイルを普通のファイルとして本文のルールに当て、
@@ -984,7 +987,8 @@ devin_snapshot_creds() {
 devin_logged_in() {
   [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && return 0
   local o
-  devin_iso_run "$1" "$2" "$1/auth.out" 60 auth status --process-model in-process
+  # 終了コードが 0 でなければ、出力に「Logged in」や個人のプランの欄があっても通さない（36 周目の指摘）
+  devin_iso_run "$1" "$2" "$1/auth.out" 60 auth status --process-model in-process || return 1
   o="$(cat "$1/auth.out" 2>/dev/null)"
   case "$o" in "Logged in"*) return 0 ;; esac
   return 1
@@ -1358,9 +1362,14 @@ devin_attr_filter() {
   # リポジトリの info/attributes と、利用者の属性のファイル（core.attributesFile。無ければ既定の XDG_CONFIG_HOME/git/attributes）も
   # 見る。自前観点の worktree ではこれらの filter が効き、Devin のコピーでは効かない（35 周目の指摘）。読む git は呼び出し元と
   # 同じ設定のもの（devin_git ではない）
-  local af
+  # 相対パスの core.attributesFile は、git と同じくリポジトリの直下から解決する。システムの属性のファイル
+  # （git var GIT_ATTR_SYSTEM。GIT_ATTR_NOSYSTEM なら読まない）も見る（36 周目の指摘）
+  local af sysattr=""
+  [ -n "${GIT_ATTR_NOSYSTEM:-}" ] || sysattr="$(git -C "$repo_top" var GIT_ATTR_SYSTEM 2>/dev/null)"
   for af in "$(git -C "$repo_top" rev-parse --path-format=absolute --git-path info/attributes 2>/dev/null)" \
-            "$(git -C "$repo_top" config --path core.attributesFile 2>/dev/null || printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes")"; do
+            "$(git -C "$repo_top" config --path core.attributesFile 2>/dev/null || printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes")" \
+            "$sysattr"; do
+    case "$af" in ""|/*) ;; *) af="$repo_top/$af" ;; esac
     [ -n "$af" ] && [ -f "$af" ] || continue
     c="$(cat "$af" 2>/dev/null)"
     case "$c" in *filter=*) echo "$af"; return 0 ;; esac

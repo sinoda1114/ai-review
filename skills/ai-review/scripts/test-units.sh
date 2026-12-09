@@ -1790,5 +1790,21 @@ r35c="$T/r35c"; mkdir -p "$r35c" && ( cd "$r35c" && git init -q -b main && git c
   && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && cp .env plain.txt ) >/dev/null 2>&1
 o35c="$(cd "$r35c" && "$ESC" --local 2>/dev/null)"
 printf '%s' "$o35c" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check --local: core.autocrlf で LF にした秘密情報のファイルの CRLF の写しも秘密情報にする" || ng "escalation-check（35 周目 CRLF）: $o35c"
+# ---- 36 周目の指摘 ----
+# gate: フェンスの外に [Low] や「No problems found.」があり、フェンスの中に件数付きの High の見出しがあれば High
+out="$(python3 -I - "$here" <<'PY36' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n\n```\n## High Issues (1)\n- The service crashes on startup.\n```\n")
+assert v == "block", ("fenced-heading-low", v, lv)
+v, lv = gate.devin_verdict("No problems found.\n\n```\n**High Issues (1)**\n- crashes\n```\n")
+assert v == "block", ("fenced-bold-none", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n\n```\n## High Issues (0)\n```\n")
+assert v == "must-address", ("fenced-zero", v, lv)
+print("ok")
+PY36
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の件数付きの High の見出しも High にする（件数 0 は数えない）" || ng "gate（36 周目 フェンスの見出し）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

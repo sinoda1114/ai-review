@@ -317,6 +317,11 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
   - Devin のコピーは、元のリポジトリと同じオブジェクトの形式（sha1・sha256）で作る。
   - filter= の検査に、リポジトリの `info/attributes` と、利用者の `core.attributesFile`（無ければ `XDG_CONFIG_HOME/git/attributes`）を足した。
   - `--local` の複写の照合は、中身を `git hash-object --no-filters` で hash にする（clean フィルターを動かすと、`filter.<名前>.required` の失敗で判定全体が止まり、ハングや副作用も起きる）。CR を含むファイルは、行末の CR を外した中身の hash も照合する（`core.autocrlf` で index に LF で入れたファイルの CRLF の写し）。
+- **36 周目（2026-12-09）の追加**:
+  - `--base` のときの既定の比較元からの追加の判定が失敗したら、外部モデルを止めるのに加えて、`escalation.json` の本文の理由も伏せる（差分レビューの周と同じ）。
+  - フェンスの中の件数付きの見出し（件数 1 以上）も、その段の指摘として数える（フェンスの外に段の行か「No problems found.」があるとき）。
+  - filter= の検査は、相対パスの `core.attributesFile` をリポジトリの直下から解決し、git のシステムの属性のファイル（`git var GIT_ATTR_SYSTEM`）も見る。
+  - `devin auth status` の終了コードが 0 でなければ、出力に関係なくログインしていないとみなす。
 - **読み取りを断る範囲（2026-12-09、24 周目の指摘）**: 本物の HOME に加え、元の作業ツリー（`repo_top`）・出力先（`--out`）・自前観点の隔離 worktree の読み取りも断る（リポジトリが HOME の外にあっても、ignore 済みの `.env`・未コミットの変更・並列に書かれている他のレビュアーの出力を読ませない）。本物の devin 3000.16.16 で、HOME の外のリポジトリで通常の経路が通り、同じプロファイルで作業ツリーのファイルは `Operation not permitted`、`/etc/hosts` は読めることを確かめた。
 - Critical・Blocker・P0・P1 の集計の行（`Critical: 1 finding`・`| P1 | 2 |`）は、フェンスの内外を問わず、件数が 1 以上なら High として数える（以前はフェンスの外だけだった）。タグの形でない High（`**Severity**: High`・`Risk: High.`・`high severity`）も、フェンスの外にあれば High として BLOCK にする（`Risk: Medium` のような High でない段は、これまでどおり読めない形の行として扱う）。2026-12-08 の 23 周目の指摘。
 - フェンスの内外は 1 つの規則（開いた種類の印でだけ閉じる。閉じていなければ全体を外とみなす）で分ける。フェンスの外に段の行か「No problems found.」があるとき、フェンスの中の位置付きの行にも、明示の段と見出しの段（`### Critical` など）を当てる（外が「No problems found.」でも、中に位置付きの High があれば矛盾として重い側に倒す）。

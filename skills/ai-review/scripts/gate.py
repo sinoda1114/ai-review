@@ -663,6 +663,11 @@ def devin_levels(text):
                 if fhead and _devin_label_count(l) == 0:
                     fhead = None
                     continue
+                if fhead and _devin_label_count(l):
+                    # 件数が 1 以上の見出し（## High Issues (1)）。フェンスの中の指摘はどれも読めない形として数えるので、
+                    # 件数だけで、その段の指摘があるとみなす（36 周目の指摘）
+                    loose = True
+                    loose_high = loose_high or fhead == "high"
             hc = _devin_high_count(l)
             if hc or _devin_high_label(l):
                 # Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding）と、そのラベルの指摘の行（P1: …）
@@ -670,6 +675,9 @@ def devin_levels(text):
                 continue
             if not sev and not summary and _devin_group_label(l):
                 fhead = _devin_group_label(l) if _devin_label_count(l) != 0 else None   # **High Issues** のような # の無い見出し（33・34 周目の指摘）
+                if fhead and _devin_label_count(l):
+                    loose = True   # 件数が 1 以上のまとまりの見出し（**High Issues (1)**。36 周目の指摘）
+                    loose_high = loose_high or fhead == "high"
                 continue
             if summary:
                 # 集計の行（High: 1 finding）。外と同じく、件数が 1 以上なら読めない形の指摘として数える

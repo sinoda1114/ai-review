@@ -1431,7 +1431,7 @@ if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fa
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-rotate ]; then rm -f ../data/devin/credentials.toml; printf 'token = "RotatedAuthToken0123456789"\n' > ../data/devin/credentials.toml; echo "refreshed RotatedAuthToken0123456789" >&2; echo "Not logged in"; exit 0; fi
 # アカウントの種別の欄（devin 3000.16.16 の形）。env -i で起動するので、種別はファイルで渡す（fake-tier に Tier の値、
 # fake-ent に Enterprise の値、fake-nofields があれば欄を出さない）
-if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; if [ ! -e FAKE_DIR/fake-nofields ]; then tier="Devin Pro"; ent=no; [ -s FAKE_DIR/fake-tier ] && tier="$(cat FAKE_DIR/fake-tier)"; [ -s FAKE_DIR/fake-ent ] && ent="$(cat FAKE_DIR/fake-ent)"; printf 'Account:\n  Team ID:           t-1\n  Tier:              %s\n  Enterprise:        %s\n' "$tier" "$ent"; fi; fi; exit 0; fi
+if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; if [ ! -e FAKE_DIR/fake-nofields ]; then tier="Devin Pro"; ent=no; [ -s FAKE_DIR/fake-tier ] && tier="$(cat FAKE_DIR/fake-tier)"; [ -s FAKE_DIR/fake-ent ] && ent="$(cat FAKE_DIR/fake-ent)"; printf 'Account:\n  Team ID:           t-1\n  Tier:              %s\n  Enterprise:        %s\n' "$tier" "$ent"; fi; fi; [ -e FAKE_DIR/fake-auth-fail ] && exit 1; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
 echo "proxy=${HTTPS_PROXY:-}|${https_proxy:-}" > FAKE_DIR/fake-proxy.log
 # レビューの途中でトークンを更新し、リンクを普通のファイルに置き換える（rename で差し替える書き方のふり）
@@ -1518,6 +1518,9 @@ touch "$T/fake-plugins-stderr"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdat
 grep -q '^ok devin-review' .review-reports/dvplg3/status.txt && ! grep -q '^FALLBACK devin-review' .review-reports/dvplg3/status.txt && ok "plugins list の標準エラーに何か出ても、標準出力だけで判定する" || ng "dvplg3: $(cat .review-reports/dvplg3/status.txt)"
 touch "$T/fake-plugins-fail"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvplg2 >/dev/null 2>&1; rm -f "$T/fake-plugins-fail"
 grep -q '^FALLBACK devin-review -> codex-review (Devin にプラグインが入っている' .review-reports/dvplg2/status.txt && ok "プラグインの一覧を取れない（終了コードが 0 でない）ときも切り替える" || ng "dvplg2: $(cat .review-reports/dvplg2/status.txt)"
+# devin auth status が「Logged in」と個人のプランの欄を出しても、終了コードが 0 でなければ切り替える（36 周目の指摘）
+touch "$T/fake-auth-fail"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvauthrc >/dev/null 2>&1; rm -f "$T/fake-auth-fail"
+grep -q '^FALLBACK devin-review -> codex-review (Devin にログインしていない' .review-reports/dvauthrc/status.txt && ! grep -q '^started devin-review' .review-reports/dvauthrc/status.txt && ok "devin auth status が非ゼロで終われば、出力が通っても切り替える" || ng "dvauthrc: $(cat .review-reports/dvauthrc/status.txt)"
 # 準備中（devin auth status の待ち）に止められたら、認証の確認も止めてすぐ終わる
 touch "$T/fake-auth-hang"; rm -f "$T/fake-auth.pid"
 ( XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvfake3 >/dev/null 2>&1 ) & rp=$!
@@ -1980,5 +1983,16 @@ if G init -q --bare -b main --object-format=sha256 "$T/o35.git" 2>/dev/null; the
   st35="$T/r35s/.review-reports/s35/status.txt"
   grep -q '^ok devin-review ' "$st35" 2>/dev/null && ! grep -q '^FALLBACK' "$st35" && ok "SHA-256 のリポジトリでも Devin のコピーを作れる（切り替えない）" || ng "s35: $(cat "$st35" 2>/dev/null)"
 else echo "  SKIP この git は SHA-256 のリポジトリを作れない"; fi
+# ---- 36 周目の指摘: --base のとき、既定の比較元からの追加の判定が失敗したら、escalation.json の本文の理由も伏せる ----
+G clone -q "$T/origin.git" "$T/r36b" >/dev/null 2>&1 && ( cd "$T/r36b" && git checkout -qb feat && printf 'x = 1\nSECRETBODY=eval(1)\n' > p36.py && G add p36.py && G commit -qm p36 \
+  && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone ) >/dev/null 2>&1
+( cd "$T/r36b" && AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real bash "$RR" --out .review-reports/b36 --base "$(git -C "$T/r36b" rev-parse origin/main)" >/dev/null 2>&1 )
+e36="$T/r36b/.review-reports/b36/escalation.json"
+grep -q 'WARN: 既定の比較元からの秘密情報の判定' "$T/r36b/.review-reports/b36/status.txt" 2>/dev/null && [ -s "$e36" ] && ! grep -q SECRETBODY "$e36" && ok "既定の比較元からの追加の判定が失敗したら、escalation.json の本文の理由を伏せる" || ng "b36: $(cat "$e36" 2>/dev/null) $(grep WARN "$T/r36b/.review-reports/b36/status.txt" 2>/dev/null)"
+# ---- 36 周目の指摘: 相対パスの core.attributesFile は、リポジトリの直下を基準に解決する（サブフォルダから起動しても） ----
+G clone -q "$T/origin.git" "$T/r36a" >/dev/null 2>&1 && ( cd "$T/r36a" && git checkout -qb feat && mkdir -p sub && echo a > f36.bin && echo s > sub/s.txt && printf '*.bin filter=lfs\n' > attrs36 \
+  && printf 'attrs36\n' > "$T/ign36" && git config core.excludesFile "$T/ign36" && G add f36.bin sub/s.txt && G commit -qm a36 && git config core.attributesFile attrs36 ) >/dev/null 2>&1
+( cd "$T/r36a/sub" && AI_REVIEW_DRY_RUN=1 bash "$RR" --out "$T/r36a/.review-reports/a36" >/dev/null 2>&1 )
+grep -q '^FALLBACK devin-review -> codex-review (.*filter= がある' "$T/r36a/.review-reports/a36/status.txt" 2>/dev/null && ok "相対パスの core.attributesFile をリポジトリの直下から解決して filter= を見る（サブフォルダから起動しても）" || ng "a36: $(cat "$T/r36a/.review-reports/a36/status.txt" 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
