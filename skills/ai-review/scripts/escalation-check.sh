@@ -60,7 +60,9 @@ _mtmp="$(mktemp "${TMPDIR:-/tmp}/escalation-merges.XXXXXX" 2>/dev/null)" || { rm
 _pairs="$(mktemp "${TMPDIR:-/tmp}/escalation-pairs.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp" "$_mtmp"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
 # 追跡済みの blob と名前の一覧（大きなリポジトリでは引数・環境の上限を超えるので、ファイルで awk に渡す。32 周目の指摘）
 _btmp="$(mktemp "${TMPDIR:-/tmp}/escalation-blobs.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp" "$_mtmp" "$_pairs"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
-trap 'rm -f "$_ztmp" "$_mtmp" "$_pairs" "$_btmp"' EXIT
+# 改行を含む名前の追跡済みのファイルの blob（木の全体を読むときは、その名前を外して blob だけをここに残す。41 周目の指摘）
+_nltmp="$(mktemp "${TMPDIR:-/tmp}/escalation-nl.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp" "$_mtmp" "$_pairs" "$_btmp"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
+trap 'rm -f "$_ztmp" "$_mtmp" "$_pairs" "$_btmp" "$_nltmp"' EXIT
 names_z() {  # <サブコマンド> <引数…>
   local sub="$1"; shift
   git "$sub" -z "$@" > "$_ztmp" 2>/dev/null || return 1
@@ -92,6 +94,28 @@ pairs_z() {
       *) ;;   # コミットの区切り（空の項目）
     esac
   done < "$_ztmp"
+}
+
+# 木の全体（ls-tree -r・ls-files -s）を、複写元の行（S<TAB>blob<TAB>名前）にして出す。<blob の欄の番号（ls-tree は 3、
+# ls-files -s は 2）> <git の引数…>。変更していないファイルに改行を含む名前があっても判定を止めないよう、その名前は外し、
+# blob だけを $_nltmp に残す（その中身を写したファイルがあれば、nl_guard が判定を止める。41 周目の指摘）
+tree_s_lines() {
+  local f="$1"; shift
+  git "$@" -z > "$_ztmp" 2>/dev/null || return 1
+  LC_ALL=C tr '\n\0' '\001\n' < "$_ztmp" | F="$f" NL="$_nltmp" LC_ALL=C awk -F'\t' '
+    { split($1, x, " "); h = x[ENVIRON["F"] + 0]
+      if (ENVIRON["F"] == 3 && x[2] != "blob") next
+      if (index($0, "\001")) { print h >> ENVIRON["NL"]; next }
+      print "S\t" h "\t" substr($0, length($1) + 2) }'
+}
+# 外した改行入りの名前のファイルと同じ中身（空でない）を、足すか書き換えたファイルがあれば失敗（複写元の名前を 1 行に表せず、
+# 秘密情報の写しを見落としうる）。<blob_edges の入力のファイル>
+nl_guard() {
+  [ -s "$_nltmp" ] || return 0
+  EMPTY="$(git hash-object -t blob /dev/null 2>/dev/null)" NL="$_nltmp" LC_ALL=C awk -F'\t' '
+    FILENAME == ENVIRON["NL"] { if ($0 != "" && $0 != ENVIRON["EMPTY"]) b[$0] = 1; next }
+    $1 == "E" && $2 ~ /^[AMT]/ && ($3 in b) { bad = 1 }
+    END { exit bad }' "$_nltmp" "$1"
 }
 
 # 一覧を取る git が失敗したら、判定失敗（error）を返して止める。stdout は呼び出し側が失敗時に捨てるので stderr にも出す
@@ -180,7 +204,7 @@ blob_edges() {
 # 置いた組で取り、最後に見る
 hist_blob_pairs() {
   local hb="$1" range="$2" t="" l="" c
-  if [ -n "$hb" ]; then t="$(names_z ls-tree -r "$hb")" || return 1; fi
+  if [ -n "$hb" ]; then t="$(tree_s_lines 3 ls-tree -r "$hb")" || return 1; fi
   # マージも含めて親から子の順に並べ、マージは hist_names が $_mtmp に置いた組（マージ 親）に置き換える（マージで足した
   # 中身で後のコミットが上書きした形も、その中身を先に複写元に数える。34 周目の指摘）
   c="$(git rev-list --reverse --topo-order "$range" 2>/dev/null)" || return 1
@@ -189,9 +213,10 @@ hist_blob_pairs() {
            NF { if ($0 in mm) printf "%s", mm[$0]; else print }' "$_mtmp" - | names_z diff-tree -r --root --no-renames --raw --no-abbrev --stdin)" || return 1
   fi
   {
-    [ -z "$t" ] || printf '%s\n' "$t" | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "S\t" x[3] "\t" substr($0, length($1) + 2) }'
+    [ -z "$t" ] || printf '%s\n' "$t"
     printf '%s\n' "$l" | raw_lines
   } > "$_btmp" || return 1
+  nl_guard "$_btmp" || return 1
   blob_edges "$_btmp" || return 1
 }
 
@@ -334,11 +359,11 @@ else
     fi
     # 追跡済みの blob と名前（ls-tree は「モード 種類 SHA<TAB>名前」、ls-files -s は「モード SHA 段<TAB>名前」）。
     # index の、ステージした変更のあるファイルの blob も複写先にする（作業ツリーだけ戻した形）
-    ix="$(names_z ls-files -s)" || git_fail "git ls-files -s"
+    ix="$(tree_s_lines 2 ls-files -s)" || git_fail "git ls-files -s"
     # サブシェルで書く（中の exit 1 が外の git_fail に届くように。34 周目の指摘）
     (
-      if [ "$cmp" = HEAD ]; then names_z ls-tree -r HEAD | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "S\t" x[3] "\t" substr($0, length($1) + 2) }' || exit 1; fi
-      printf '%s\n' "$ix" | awk -F'\t' 'NF { split($1, x, " "); print "S\t" x[2] "\t" substr($0, length($1) + 2) }'
+      if [ "$cmp" = HEAD ]; then tree_s_lines 3 ls-tree -r HEAD || exit 1; fi
+      printf '%s\n' "$ix" | awk 'NF'
       echo C
       [ -z "$ulist" ] || paste -d '\t' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | awk 'NF { print "E\tA\t" $0 }'
       [ -z "${uhash_lf:-}" ] || printf '%s\n' "$uhash_lf" | awk 'NF { print "E\tA\t" $0 }'
@@ -346,9 +371,10 @@ else
       if [ -n "$t_ix" ]; then
         printf '%s\n' "$t_ix" > "$_mtmp" || exit 1
         printf '%s\n' "$ix" | MT="$_mtmp" awk -F'\t' 'FILENAME == ENVIRON["MT"] { if ($0 != "") w[$0] = 1; next }
-          NF { p = substr($0, length($1) + 2); if (p in w) { split($1, x, " "); print "E\tA\t" x[2] "\t" p } }' "$_mtmp" - || exit 1
+          NF { p = substr($0, length($1) + length($2) + 3); if (p in w) print "E\tA\t" $2 "\t" p }' "$_mtmp" - || exit 1
       fi
     ) > "$_btmp" || git_fail "git ls-tree / ls-files -s"
+    nl_guard "$_btmp" || git_fail "改行を含む名前のファイルの写しの判定"
     blob_edges "$_btmp" || git_fail "複写の組"
   fi
   # Devin のコピー（と、切り替え先の Codex が読む元のリポジトリ）は HEAD の履歴ごと渡すので、まだ push していないコミット
@@ -563,9 +589,21 @@ fi
 # JSON 文字列のエスケープ。制御文字を必ず潰す。
 # 生のタブ・改行が混じると JSON が壊れ、SKILL.md §3.2 がこれを読めずゲートの
 # 安全側の経路が死ぬ（content ルールはインデント行に当たるため日常的に起きる）。
+# UTF-8 として正しい文字列か（iconv が無ければ、ASCII だけのときに正しいとみなす）
+utf8_ok() {
+  if command -v iconv >/dev/null 2>&1; then
+    printf '%s' "$1" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+  else
+    ! printf '%s' "$1" | LC_ALL=C grep -q '[^ -~[:space:]]'
+  fi
+}
+# JSON の文字列の中身にする。UTF-8 として正しくない文字列（UTF-8 でないファイル名など）は、0x80 以上のバイトを \u00XX に
+# して、正しい JSON のまま 1 バイトも落とさずに書く（41 周目の指摘）
 json_escape() {
-  printf '%s' "$1" | LC_ALL=C awk '
-    BEGIN { RS="\n"; ORS="" }
+  local raw8=0
+  utf8_ok "$1" || raw8=1
+  printf '%s' "$1" | RAW8="$raw8" LC_ALL=C awk '
+    BEGIN { RS="\n"; ORS=""; if (ENVIRON["RAW8"] == "1") for (j = 128; j < 256; j++) hi[sprintf("%c", j)] = j }
     {
       if (NR > 1) printf "\\n"
       n = length($0)
@@ -575,6 +613,7 @@ json_escape() {
         else if (c == "\"") printf "\\\""
         else if (c == "\t") printf "\\t"
         else if (c == "\r") printf "\\r"
+        else if (c in hi) printf "\\u%04x", hi[c]
         else {
           v = 0
           for (j = 0; j < 32; j++) if (c == sprintf("%c", j)) { v = 1; printf "\\u%04x", j; break }

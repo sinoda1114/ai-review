@@ -1709,8 +1709,9 @@ r34b="$T/r34b"; mkdir -p "$r34b" && ( cd "$r34b" && git init -q -b main && echo 
   && cp .env plain.txt && G commit -qam over && G rm -q .env && G commit -qm rm ) >/dev/null 2>&1
 o34b="$(cd "$r34b" && "$ESC" --base origin/main 2>/dev/null)"
 printf '%s' "$o34b" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check: マージで足した秘密情報の中身で上書きしたファイルも秘密情報にする" || ng "escalation-check（34 周目 マージの順）: $o34b"
-# escalation-check --local: 追跡済みのファイルの名前に改行があれば、判定失敗（終了コード 2 と error の JSON）にする
-r34c="$T/r34c"; mkdir -p "$r34c" && ( cd "$r34c" && git init -q -b main && printf 'x\n' > "$(printf 'a\nb')" && echo y > c.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && echo u > u.txt ) >/dev/null 2>&1
+# escalation-check --local: 追跡済みの改行入りの名前のファイルの写しがあれば、判定失敗（終了コード 2 と error の JSON）にする
+# （写しでなければ止めない。41 周目の指摘）
+r34c="$T/r34c"; mkdir -p "$r34c" && ( cd "$r34c" && git init -q -b main && printf 'x\n' > "$(printf 'a\nb')" && echo y > c.txt && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && printf 'x\n' > u.txt ) >/dev/null 2>&1
 o34c="$(cd "$r34c" && "$ESC" --local 2>/dev/null)"; rc34c=$?
 [ $rc34c -eq 2 ] && printf '%s' "$o34c" | grep -q '"error"' && ok "escalation-check --local: 追跡済みの名前に改行があれば終了コード 2 と error を返す" || ng "escalation-check（34 周目 終了コード）: rc=$rc34c $o34c"
 # 門番の git: ファイルのパスは直上の親を実パスにして確かめる（絶対パスの作業コピーの中のファイルは通し、途中のリンクの先が外なら拒む）
@@ -1924,5 +1925,59 @@ for h in ("localhost", "example.com"):
 else
   echo "  SKIP 実機の名前解決（sandbox-exec が無いか、外の名前を引けない）"
 fi
+# ---- 41 周目の指摘 ----
+# gate: 段の語だけの見出し（## High Severity Findings・**High Issues**）は、それ自体を指摘に数えない。見出しの下に中身
+# （「- None.」「No high-severity issues found.」のような無しの行と、段の行とその続きを除く）があれば High に数える。
+# # の無いまとまりの見出しでも、字下げの基準（直前の指摘）を戻す
+out="$(python3 -I - "$here" <<'PY41' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("## High Severity Findings\n- None.\n\n## Low Severity Findings\n[Low] a.py:1 typo\n", "must-address"),
+    ("## High Severity Findings\n\n- None.\n\n[Low] a.py:1 typo\n", "must-address"),
+    ("## High Severity Findings\nNo high-severity issues found.\n\n## Low\n[Low] a.py:1 typo\n", "must-address"),
+    ("## High Severity Findings\n(none)\n\n## Low\n[Low] a.py:1 typo\n", "must-address"),
+    ("**High Issues**\n- None\n\n**Low Issues**\n[Low] a.py:1 typo\n", "must-address"),
+    ("## High Severity Findings (0)\n\n## Low\n[Low] a.py:1 typo\n", "must-address"),
+    ("### High\n[Low] a.py:1 typo\nThe name is misspelled.\n", "must-address"),
+    ("### High\n- [Medium] a.py:1 race\n  - Suggestion: add a lock.\n", "must-address"),
+    ("[Low] a.py:1 typo\n\n## High Severity Findings\nThe admin route lacks an authentication check.\n", "block"),
+    ("[Low] a.py:1 typo\n\n**High Issues**\n  - Missing authentication check on the admin route lets anyone delete users\n", "block"),
+    ("[Low] a.py:1 typo\n\n🔴 High\n  - Missing authentication check on the admin route\n", "block"),
+    ("[Low] a.py:1 typo\n\n## High Severity Findings\n- The admin route lacks an authentication check.\n", "block"),
+    ("No problems found.\n\n```\n[Low] a.py:1 typo\n**High Issues**\n  - Missing auth check\n```\n", "block"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+v, lv = gate.devin_verdict("## High Severity Findings\n- None.\n")
+assert v != "block", ("label-only", v, lv)
+print("ok")
+PY41
+)"
+[ "$out" = "ok" ] && ok "gate: 段の語だけの見出しは、下に中身があるときだけ High に数え、まとまりの見出しでも字下げの基準を戻す" || ng "gate（41 周目）: $out"
+# escalation-check.sh: 比較元の木に改行を含む名前のファイルがあっても、変更していなければ判定できる（branch・--local）。
+# その中身を枝で写したときだけは判定できない（止める側）
+r41="$T/r41"; mkdir -p "$r41"
+( cd "$r41" && git init -q -b main && echo x > a.txt && printf 'nl-body\n' > "$(printf 'n\nl.txt')" && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+o41b="$(cd "$r41" && bash "$ESC" --base main 2>/dev/null)"; rc41b=$?
+( cd "$r41" && echo z > c.txt ) >/dev/null 2>&1
+o41l="$(cd "$r41" && bash "$ESC" --local 2>/dev/null)"; rc41l=$?
+( cd "$r41" && rm -f c.txt && printf 'nl-body\n' > copy.txt && G add copy.txt && G commit -qm copy ) >/dev/null 2>&1
+o41c="$(cd "$r41" && bash "$ESC" --base main 2>/dev/null)"; rc41c=$?
+[ $rc41b -eq 0 ] && [ $rc41l -eq 0 ] && python3 -I -c 'import json,sys; [json.loads(x) for x in sys.argv[1:]]' "$o41b" "$o41l" 2>/dev/null && [ $rc41c -eq 2 ] && printf '%s' "$o41c" | grep -q '"error"' &&
+  ok "escalation-check: 変更していない改行入りの名前は判定を止めない（その中身の写しだけは止める）" || ng "改行入りの名前: b=$rc41b $o41b / l=$rc41l $o41l / c=$rc41c $o41c"
+# escalation-check.sh: UTF-8 でない名前のファイルが昇格・秘密情報のルールに当たっても、出力は正しい JSON（バイトは \u00XX）
+r41u="$T/r41u"; mkdir -p "$r41u"
+( cd "$r41u" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git checkout -qb feat &&
+  b="$(printf 'k=1\n' | git hash-object -w --stdin)" && git update-index --add --cacheinfo "100644,$b,$(printf 'src/auth/\377x.js')" &&
+  git update-index --add --cacheinfo "100644,$b,$(printf 'cfg/\376/.env')" && G commit -qm bad ) >/dev/null 2>&1
+o41u="$(cd "$r41u" && bash "$ESC" --base main 2>/dev/null)"
+printf '%s' "$o41u" | python3 -I -c 'import json,sys
+d = json.loads(sys.stdin.buffer.read())
+assert d["escalate"] is True and any(r.startswith("A:path:src/auth/") and "ÿ" in r for r in d["reasons"]), d
+assert any("þ" in p for p in d["secret_paths"]), d' 2>/dev/null &&
+  ok "escalation-check: UTF-8 でない名前も正しい JSON で出す（昇格・秘密情報の判定は保つ）" || ng "UTF-8 でない名前: $(printf '%s' "$o41u" | od -c | head -5)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

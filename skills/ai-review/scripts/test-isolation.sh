@@ -244,6 +244,10 @@ grep -q '^WARN: 初期化済みの submodule' "$T/o11/status.txt" && ok "WARN �
   AI_REVIEW_DRY_BEFORE_CODEX='git -c user.email=t@t -c user.name=t commit -q --allow-empty -m moved' run --out "$T/o11h"
   grep -q '^UNAVAILABLE codex-review (.*HEAD' "$T/o11h/status.txt" && ! grep -q '^started codex' "$T/o11h/status.txt" && ok "隔離しないとき、レビューを始めた後に HEAD が動いたら Codex を起動しない" || ng "o11h: $(cat "$T/o11h/status.txt")"
   [ "$(git log -1 --format=%s)" = "moved" ] && G reset -q --hard HEAD~1
+  # Codex が動いている間に HEAD が動いたら、その結果を使わない（41 周目の指摘）
+  AI_REVIEW_DRY_DURING_CODEX='git -c user.email=t@t -c user.name=t commit -q --allow-empty -m moved2' run --out "$T/o11m"
+  grep -q '^FAILED codex-review (.*HEAD' "$T/o11m/status.txt" && ! grep -q '^ok codex-review' "$T/o11m/status.txt" && [ ! -s "$T/o11m/codex-review.md" ] && ok "隔離しないとき、Codex が動いている間に HEAD が動いたら結果を使わない" || ng "o11m: $(cat "$T/o11m/status.txt")"
+  [ "$(git log -1 --format=%s)" = "moved2" ] && G reset -q --hard HEAD~1
 G reset -q --hard HEAD~1; rm -rf vendor .gitmodules; git config --remove-section submodule.vendor/sub 2>/dev/null; rm -rf .git/modules
 else
   ng "準備: submodule を追加できない"

@@ -637,6 +637,8 @@ dry_write() {
   local name="$1"; shift
   sleep "${AI_REVIEW_DRY_SLEEP:-1}"
   cd "${bg_cwd:-$run_cwd}" || return 1
+  # テスト用: Codex が動いている間に、元の作業ツリーを変える（HEAD を動かすなど）
+  case "$name" in codex-*) [ -z "${AI_REVIEW_DRY_DURING_CODEX:-}" ] || ( cd "$repo_top" && sh -c "$AI_REVIEW_DRY_DURING_CODEX" ) >/dev/null 2>&1 ;; esac
   {
     echo "# DRY RUN: $name"
     # プロンプト本文は長く、表の行も含む（判定表の検査を惑わす）ので長さだけ出す
@@ -2067,8 +2069,19 @@ for n in $names; do
   fi
 done
 
+# 隔離しない branch のレビューで、Codex が動いている間に HEAD が動いていたら、その結果を使わない（判定していないコミットを
+# 読んだかもしれない。起動の前の確認は branch_head_same。41 周目の指摘）
+head_moved_during=0
+if [ "$mode" != "local" ] && [ -z "$wt" ] && [ -n "$reviewed_sha" ] \
+    && [ "$(git -C "$run_cwd" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" != "$reviewed_sha" ]; then
+  head_moved_during=1
+  echo "WARN: 隔離せずに元の作業ツリーで動いている間に HEAD が動いた（Codex の結果を使わない。記録もレビューした SHA と HEAD の違いで拒まれる）" >> "$status"
+fi
 for n in $names; do
-  if is_timed_out "$n"; then
+  if [ "$head_moved_during" = 1 ] && case "$n" in codex-*) true ;; *) false ;; esac; then
+    [ -s "$out/$n.md" ] && { mv "$out/$n.md" "$out/$n.partial.md" 2>/dev/null || true; : > "$out/$n.md"; }
+    echo "FAILED $n (隔離せずに動いている間に HEAD が動いた。判定していないコミットを読んだかもしれないので、結果を使わない。$n.partial.md は参考のみ)" >> "$status"; rc_all=1
+  elif is_timed_out "$n"; then
     # 再実行がタイムアウトしたときの書きかけも、完成品として突合に使わせない
     [ -s "$out/$n.md" ] && { mv "$out/$n.md" "$out/$n.partial.md" 2>/dev/null || true; : > "$out/$n.md"; }
     echo "TIMEOUT $n (未完成。$n.partial.md に途中出力があれば参考のみ)" >> "$status"; rc_all=1

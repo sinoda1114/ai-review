@@ -518,7 +518,47 @@ def _devin_high_label(l):
 # 次の位置付きの行に段を効かせる（33 周目の指摘）
 _DEVIN_GROUP_LABEL = re.compile(
     r"^\s*(?:>\s*)*(?:[-*+]\s+)?(?:[^\w\s*_`]+\s*)?[*_`]*\s*(high|medium|low|critical|blocker|p0|p1)"
-    r"(?:\s+(?:issues?|findings?|severity|priority|problems?|risks?))?\s*(?:\(\d+\))?\s*[*_`]*\s*[:：—–-]?\s*[*_`]*\s*$", re.I)
+    r"(?:\s+(?:issues?|findings?|severity|priority|problems?|risks?))*\s*(?:\(\d+\))?\s*[*_`]*\s*[:：—–-]?\s*[*_`]*\s*$", re.I)
+# 「無し」だけの行（- None.・(none)・None found・No high-severity issues found.・なし）。段の見出しの下の中身に数えない
+_DEVIN_EMPTY_LINE = re.compile(
+    r"^[\s>*_`(\[-]*(?:(?:[-*+]|\d+[.)])\s+)?[*_`(\[]*\s*"
+    r"(?:none|n/?a|nothing|なし|no(?:\s+[\w-]+){0,3}?\s+(?:issues?|findings?|problems?|vulnerabilities|risks?))"
+    r"(?:\s+(?:were\s+)?(?:found|identified|reported|detected))?\s*[.!]?\s*[*_`)\]]*\s*\.?\s*$", re.I)
+# 区切りだけの行（---・***・| --- |）
+_DEVIN_RULE_LINE = re.compile(r"^[\s\-*_=|:]+$")
+
+
+def _devin_high_section(lines):
+    """段の語だけの High の見出し（## High Severity Findings・**High Issues**。件数 0 は除く）の下に、中身があるか。
+    中身に数えないもの: 空行・区切り・「無し」だけの行・集計の行・段の行（その段で数える）とその続き（字下げの深い子と、
+    空行までの地の文）。見出しそのものは指摘に数えない（41 周目の指摘）"""
+    pending = False
+    finding = None   # 直前の段の行の字下げの幅
+    cont = False     # 段の行の直後の、空行までの続き
+    for raw in lines:
+        l = raw[:_DEVIN_MAX_LINE]
+        if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l):
+            g = _devin_group_label(l) or _devin_heading_sev(l)
+            pending = g == "high" and _devin_label_count(l) != 0
+            finding, cont = None, False
+            continue
+        if not l.strip():
+            cont = False
+            continue
+        if not pending:
+            continue
+        sev, summary, _ = devin_line_info(l)
+        if sev:
+            finding, cont = _devin_indent(l), True
+            continue
+        if summary or _DEVIN_EMPTY_LINE.match(l) or _DEVIN_NONE.match(l) or _DEVIN_RULE_LINE.match(l):
+            continue
+        if finding is not None and _devin_indent(l) > finding:
+            continue
+        if cont and not _DEVIN_TOP_ITEM.match(l):
+            continue
+        return True
+    return False
 
 
 # 見出しの末尾の件数（## High Severity Findings (0)・**High Issues (2)**・### Critical: 0）
@@ -699,6 +739,7 @@ def devin_levels(text):
                 loose = loose_high = True
                 continue
             if not sev and not summary and _devin_group_label(l):
+                fparent = None   # まとまりの見出しでも字下げの基準を戻す（41 周目の指摘）
                 fhead = _devin_group_label(l) if _devin_label_count(l) != 0 else None   # **High Issues** のような # の無い見出し（33・34 周目の指摘）
                 if fhead and _devin_label_count(l):
                     loose = True   # 件数が 1 以上のまとまりの見出し（**High Issues (1)**。36 周目の指摘）
@@ -776,7 +817,8 @@ def devin_levels(text):
             none = True
         elif _devin_group_label(l):
             # **High Issues** のような # の無いまとまりの見出し。High なら次の位置付きの行を High にし、Medium・Low なら
-            # High のまとまりを終える（33 周目の指摘）
+            # High のまとまりを終える（33 周目の指摘）。字下げの基準も戻す（41 周目の指摘）
+            parent = None
             head = "high" if _devin_group_label(l) == "high" and _devin_label_count(l) != 0 else None
             if _devin_group_label(l) in hcount and _devin_label_count(l) and not _DEVIN_ANY_HEADING.match(l):  # # の見出しは上で数えた
                 hcount[_devin_group_label(l)] += _devin_label_count(l)   # **High Issues (1)** の件数（35 周目の指摘）
@@ -814,7 +856,9 @@ def devin_levels(text):
         # 件数 0 の見出し（**High Issues (0)**・## High Issues (0)）も集計で、High の単語に数えない（35 周目の指摘）
         def _counted(l):
             return (devin_line_info(l)[1] or _devin_high_count(l) is not None or _devin_explicit_count(l) is not None
-                    or ((_DEVIN_ANY_HEADING.match(l) or _devin_group_label(l)) and _devin_label_count(l) == 0))
+                    or ((_DEVIN_ANY_HEADING.match(l) or _devin_group_label(l)) and _devin_label_count(l) == 0)
+                    # 段の語だけの見出しは、それ自体を High の語に数えない（中身は _devin_high_section で見る。41 周目の指摘）
+                    or bool(_devin_group_label(l)))
         # 回答全体がフェンスのときは、本体の数え方と同じくフェンスの中の行も見る（33 周目の指摘）
         if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in _devin_lines(text) if not _counted(l[:_DEVIN_MAX_LINE])):
             loose = loose_high = True
@@ -828,12 +872,17 @@ def devin_levels(text):
         # 件数 0 の見出し（## High Severity Findings (0)）は集計で、明示の High にしない（34 周目の指摘）
         if (_DEVIN_ANY_HEADING.match(l) or _devin_group_label(l)) and _devin_label_count(l) == 0:
             return False
+        # 段の語だけの見出し（## High Severity Findings）は、それ自体を指摘にしない。下に中身があるかは _devin_high_section で
+        # 見る（「- None.」だけの High の見出しで BLOCK にしない。41 周目の指摘）
+        if _devin_group_label(l):
+            return False
         # 明示の重大度の集計の行（| Severity: High | 0 findings |）は、件数が 1 以上のときだけ High（32 周目の指摘）
         ec = _devin_explicit_count(l)
         if ec is not None:
             return ec > 0
         return _devin_explicit_high(l)
-    if any(_explicit(l[:_DEVIN_MAX_LINE]) for l in outside + fenced):
+    if any(_explicit(l[:_DEVIN_MAX_LINE]) for l in outside + fenced) \
+            or _devin_high_section(outside) or _devin_high_section(fenced):
         loose = loose_high = True
     c["none"] = none
     c["loose"] = loose
