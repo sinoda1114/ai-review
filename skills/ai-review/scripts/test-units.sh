@@ -2081,5 +2081,43 @@ PY44
 # escalation-check: 一時フォルダの名前にバックスラッシュがあっても、秘密情報のファイルの複写先を秘密情報にする
 mkdir -p "$T/bs\\n44" && o44="$(cd "$r30c" && TMPDIR="$T/bs\\n44" "$ESC" --base origin/main 2>/dev/null)"
 printf '%s' "$o44" | no_secret_body copy.txt 2>/dev/null && ok "escalation-check: 一時フォルダの名前にバックスラッシュがあっても、複写先を秘密情報にする" || ng "escalation-check（44 周目 バックスラッシュ）: $o44"
+# ---- 45 周目の指摘 ----
+# escalation-check: 普通のファイルを改名し、元の名前をフォルダにして秘密情報のファイルを足しても、元の名前の差分から
+# フォルダの中の秘密情報のファイルの本文を拾わない（差分のファイルを名前の完全一致で絞る）
+r45a="$T/r45a"; mkdir -p "$r45a" && ( cd "$r45a" && git init -q -b main && echo plain > conf && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && G mv conf conf2 && mkdir conf && printf 'SECRETBODY=eval(1)\n' > conf/.env && G add -f conf/.env && G commit -qm mv ) >/dev/null 2>&1
+o45a="$(cd "$r45a" && "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o45a" | no_secret_body conf/.env 2>/dev/null && ok "escalation-check: 元の名前がフォルダになっても、その中の秘密情報のファイルの本文を理由に載せない" || ng "escalation-check（45 周目 フォルダ branch）: $o45a"
+r45b="$T/r45b"; mkdir -p "$r45b" && ( cd "$r45b" && git init -q -b main && echo plain > conf && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && G mv conf conf2 && mkdir conf && printf 'SECRETBODY=eval(1)\n' > conf/.env && G add -f conf/.env ) >/dev/null 2>&1
+o45b="$(cd "$r45b" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o45b" | no_secret_body conf/.env 2>/dev/null && ok "escalation-check --local: 元の名前がフォルダになっても、その中の秘密情報のファイルの本文を理由に載せない" || ng "escalation-check（45 周目 フォルダ --local）: $o45b"
+# run-reviews.sh の devin_copy_secrets: 呼び出し元が元のリポジトリを指す GIT_DIR・GIT_WORK_TREE を渡していても、
+# Devin のコピーの再検査はコピーそのものを読む（元のリポジトリには無く、コピーにだけある秘密情報のファイルを数える）
+r45o="$T/r45o"; r45c="$T/r45c"; mkdir -p "$r45o" "$r45c" && ( cd "$r45o" && git init -q -b main && echo x > a.txt && G add . && G commit -qm i ) >/dev/null 2>&1 \
+  && ( cd "$r45c" && git init -q -b main && echo x > a.txt && G add . && G commit -qm i && printf 'TOKEN=x\n' > .env ) >/dev/null 2>&1
+o45c="$( fn="$(sed -n '/^devin_copy_secrets() {$/,/^}$/p' "$here/run-reviews.sh")"; eval "$fn"
+  script_dir="$here"; repo_top="$r45o"; py=python3
+  GIT_DIR="$r45o/.git" GIT_WORK_TREE="$r45o" devin_copy_secrets "$r45c" 2>/dev/null )"
+[ "$o45c" = "1" ] && ok "devin_copy_secrets: 元のリポジトリを指す GIT_DIR・GIT_WORK_TREE があっても、コピーの秘密情報のファイルを数える" || ng "devin_copy_secrets（45 周目 GIT_DIR）: $o45c"
+# gate: Medium の見出しの下の、位置も段も無い文章の指摘は、後ろの節の「No problems found.」で消さない（指摘なしはその節だけ）
+out="$(python3 -I - "$here" <<'PY45' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("## Medium Findings\nThe service leaks memory under load.\n\n## Low Findings\nNo problems found.\n", None),
+    ("**Medium Findings**\nThe service leaks memory under load.\n\n**Low Findings**\nNo problems found.\n", None),
+    ("## High\nNo problems found.\n\n## Medium\nNo problems found.\n\n## Low\nNo problems found.\n", "pass"),
+    ("## Summary\nThe change looks fine.\n\nNo problems found.\n", "pass"),
+    ("## Medium\n[Medium] a.py:1 race\nThe lock is not held.\n\n## Low\nNo problems found.\n", "must-address"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+print("ok")
+PY45
+)"
+[ "$out" = "ok" ] && ok "gate: Medium の見出しの下の文章の指摘を、後ろの節の No problems found. で PASS にしない" || ng "gate（45 周目 節の指摘なし）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

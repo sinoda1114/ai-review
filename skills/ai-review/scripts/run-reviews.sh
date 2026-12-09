@@ -61,7 +61,7 @@ CLAUDE_EFFORT="high"
 CODEX_MODEL="gpt-6.2-sol"
 CODEX_DEEP_MODEL="gpt-6.2-astra"
 CODEX_EFFORT="high"
-CODEX_MIN_VERSION="0.169.0"   # gpt-6.2-* に要る Codex CLI の版（失敗したときの案内に使う）
+CODEX_MIN_VERSION="0.171.0"   # 切り替え先の Codex に付けるフラグ（--ignore-rules・--disable apps など）を確かめた Codex CLI の版（失敗したときの案内に使う。45 周目の指摘）
 # Devin CLI（Cognition の SWE-2.1）。モデル名はここ 1 か所だけで決める（devin-deep は比較の結果で swe-2-1-xhigh に変えうる）
 DEVIN_MODEL="swe-2-1-high"
 DEVIN_DEEP_MODEL="swe-2-1-xhigh"
@@ -1000,14 +1000,14 @@ devin_make_cfg() {
   local dry=(); [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && dry=(--dry)
   "$py" -I "$gate_py" devin-cfg --src "$devin_real_cfg" --dst "$1" --model "$2" --record "$3" ${dry[@]+"${dry[@]}"} 2>>"$4"
 }
-# XDG_DATA_HOME はレビュアーごとの一時フォルダにし、本物の認証のファイルへのリンクだけを置く
-# （ほかのデータを見せない。リンクなので、更新されたトークンは本物に書かれる。Devin は認証にこのファイルを
-# 読むので、読ませないことはできない。限界は DESIGN-v3.md の 2026-12-07 の追記）
+# XDG_DATA_HOME はレビュアーごとの一時フォルダにし、認証のファイルだけを置く（ほかのデータを見せない。Devin は認証に
+# このファイルを読むので、読ませないことはできない。限界は DESIGN-v3.md の 2026-12-07 の追記）。ここでは置き場所を作り、
+# 本物があるかだけを確かめる。中身は devin_snapshot_creds が、事前確認の前に取った写しを置く（本物へのリンクにすると、
+# 個人のプランの事前確認の後にアカウントを切り替えられたとき、本起動が確認していない認証を読む。45 周目の指摘）
 devin_link_creds() {
   local real="$devin_data_real/devin/credentials.toml"
   mkdir -p "$1/data/devin" || return 1
-  if [ -f "$real" ]; then ln -s "$real" "$1/data/devin/credentials.toml" || return 1
-  elif [ "${AI_REVIEW_DRY_RUN:-0}" != "1" ]; then return 1; fi
+  [ -f "$real" ] || [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] || return 1
   return 0
 }
 # 隔離した環境で Devin を動かすときの環境変数（env -i の後ろに置く）。<一時フォルダ>
@@ -1040,10 +1040,14 @@ except Exception as e:
 }
 # devin auth status がトークンを更新しても、更新の前の値を伏せられるよう、認証のファイルの写しを取る（準備の記録の
 # フォルダに 0600 で置き、後片づけで消す）。一時領域の祖先の検査（devin_tmp_shared）と設定の検査が通った後に呼ぶ
-# （共有の一時領域に、本物の認証の写しを置かない）。本物が無ければ何もしない。<変数名> <準備の記録のフォルダ>
+# （共有の一時領域に、本物の認証の写しを置かない）。同じ写しを Devin の一時フォルダの認証のファイルにも置き、事前確認
+# （devin auth status）と本起動の両方にそれを読ませる（45 周目の指摘）。本物が無ければ何もしない。
+# <変数名> <準備の記録のフォルダ> <Devin の一時フォルダ>
 devin_snapshot_creds() {
-  [ -n "$2" ] && [ -f "$devin_data_real/devin/credentials.toml" ] || return 0
-  ( umask 077; cp "$devin_data_real/devin/credentials.toml" "$2/creds-before.toml" ) 2>/dev/null || return 1
+  [ -f "$devin_data_real/devin/credentials.toml" ] || return 0
+  [ -n "$2" ] && [ -n "$3" ] || return 1
+  ( umask 077; cp "$devin_data_real/devin/credentials.toml" "$2/creds-before.toml" \
+      && cp "$2/creds-before.toml" "$3/data/devin/credentials.toml" ) 2>/dev/null || return 1
   eval "dvcb_$1=\$2/creds-before.toml"
 }
 # ログインしているかを確かめる。<一時フォルダ> <記録>
@@ -1241,7 +1245,7 @@ devin_secret_args0() {
   local cb v; v="$(vn "$1")"; eval "cb=\${dvcb_$v:-}"
   printf '%s\0' --secrets-from "$devin_data_real/devin/credentials.toml"
   [ -n "$cb" ] && [ -f "$cb" ] && printf '%s\0' --secrets-from "$cb"
-  # Devin がトークンを更新するときにリンクを普通のファイルに置き換えていたら、その中身の値も伏せる
+  # Devin が一時フォルダの認証のファイル（起動前の写し）を別の中身に置き換えていたら、その中身の値も伏せる
   eval "cb=\${dvd_$v:-}"
   [ -n "$cb" ] && [ -f "$cb/data/devin/credentials.toml" ] && [ ! -L "$cb/data/devin/credentials.toml" ] && printf '%s\0' --secrets-from "$cb/data/devin/credentials.toml"
   return 0
@@ -1408,7 +1412,12 @@ devin_copy_secrets() {
   # 呼び出し元が環境変数で渡した設定（GIT_CONFIG_COUNT の core.excludesFile など）は保ち、その後ろに fsmonitor を足す
   local n="${GIT_CONFIG_COUNT:-0}"
   case "$n" in ''|*[!0-9]*) echo "?"; return ;; esac
-  j="$( cd "$1" && env GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=core.fsmonitor" "GIT_CONFIG_VALUE_$n=false" \
+  # コピーを確かめるときは、git の参照先を変える環境変数を外してコピーに固定する（元のリポジトリを指す GIT_DIR・
+  # GIT_WORK_TREE を引き継ぐと、元の作業ツリーを読んでコピーの秘密情報のファイルを見落とす。45 周目の指摘）
+  local unset_git=()
+  [ "$1" = "$repo_top" ] || unset_git=(-u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_PREFIX)
+  j="$( cd "$1" && env ${unset_git[@]+"${unset_git[@]}"} GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=core.fsmonitor" "GIT_CONFIG_VALUE_$n=false" \
         "$script_dir/escalation-check.sh" --local --no-size --local-rules "$repo_top/.ai-review/escalation-rules.local.txt" \
         ${extra[@]+"${extra[@]}"} 2>/dev/null )" || { echo "?"; return; }
   printf '%s' "$j" | "$py" -I -c 'import json, sys
@@ -1602,7 +1611,7 @@ prep_devin() {
         why="$c"   # devin auth status を動かす場所（一時フォルダの HOME）の上にも、プロジェクトの設定を置かせない
       elif git -C "$d" rev-parse --show-toplevel >/dev/null 2>&1; then
         why="Devin の一時フォルダが git の作業ツリーの中にある（$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)）"
-      elif ! devin_snapshot_creds "$v" "$ld"; then
+      elif ! devin_snapshot_creds "$v" "$ld" "$d"; then
         why="本物の認証のファイルの写しを取れない"
       elif ! devin_logged_in "$d" "$log"; then
         why="Devin にログインしていない（devin auth login）"
@@ -1859,7 +1868,7 @@ devin_settle() {
   eval "dd=\${dvd_$(vn "$n"):-}"
   eval "do_=\${dvo_$(vn "$n"):-}"   # 標準出力・標準エラーの置き場（Devin が書けないフォルダ）
   [ -n "$do_" ] || do_="$out/.devin-no-output.$n"   # 置き場が無ければ（起動していない）、無いファイルとして空の出力にする
-  # Devin が認証のファイルのリンクを、起動前の写しと違う中身の普通のファイルに置き換えていたら、知らせるだけにする（値は出さない）。
+  # Devin が一時フォルダの認証のファイル（起動前の写し）を、違う中身に置き換えていたら、知らせるだけにする（値は出さない）。
   # 本物には書き戻さない（Devin の認証は長く使う API キーで、回るトークンではない。書き戻しは、書きかけのファイルの取り込み・
   # 漏れの照合との形式の食い違い・同時に書く者との競合を招いた。2026-12-08 に決めた）
   if [ -n "$dd" ] && [ -f "$dd/data/devin/credentials.toml" ] && [ ! -L "$dd/data/devin/credentials.toml" ]; then

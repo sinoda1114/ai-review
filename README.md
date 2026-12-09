@@ -39,7 +39,7 @@ git push ─ pre-push フックが記録（git のディレクトリの中の ai
 |---|---|
 | Claude Code CLI（`claude`） | 自前観点のレビュアー。Opus 5.5 を使う |
 | Devin CLI（`devin`） | 二重レビューのもう一方（SWE-2.1。Devin CLI では追加の費用なしで使える）。`devin auth login` でログインしておく。macOS の `sandbox-exec` で包んで動かすので、`sandbox-exec` の無い環境（Linux など）では Codex に切り替わる |
-| Codex CLI（`codex`） | Devin を使えないときの切り替え先（GPT-6.2 Sol。0.169.0 以上）。Devin も Codex も使えないと Claude 側だけになり、毎回「未取得」の項目として記録に残る |
+| Codex CLI（`codex`） | Devin を使えないときの切り替え先（GPT-6.2 Sol。0.171.0 以上）。Devin も Codex も使えないと Claude 側だけになり、毎回「未取得」の項目として記録に残る |
 | python3（3.8 以上、標準ライブラリのみ。Codex の設定のファイルがあるなら 3.11 以上が必要） | 結論の判定と記録。Codex を起動する前に、利用者とプロジェクトの `config.toml` の送り先の設定を tomllib（3.11 以上）で確かめる。設定のファイルがあって tomllib のある python が無いと、Codex を起動しない |
 | git、bash | ― |
 

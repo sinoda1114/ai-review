@@ -566,12 +566,15 @@ if [ -n "$(printf '%s' "$secret_paths" | tr -d '[:space:]')" ]; then
 $secret_paths
 SECEOF
   content_lines=""
+  # ファイルの名前に完全一致する差分だけを取る（文字どおりのパスは、同じ名前のフォルダの中のファイルにも当たり、
+  # 改名した元の名前のフォルダに足した秘密情報のファイルの本文を拾う。45 周目の指摘）
+  diff_exact() { local p="$1"; shift; GIT_LITERAL_PATHSPECS=0 git diff "$@" -- ":(literal)$p" ":(exclude,literal)$p/"; }
   while IFS= read -r sf; do
     [ -n "$sf" ] || continue
     if [ "$mode" = "branch" ]; then
-      chunk="$(git diff "$merge_base" "$head" -- "$sf" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
+      chunk="$(diff_exact "$sf" "$merge_base" "$head" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
     elif git ls-files --error-unmatch -- "$sf" >/dev/null 2>&1; then
-      chunk="$( { git diff --cached "$cmp" -- "$sf" 2>/dev/null; git diff "$cmp" -- "$sf" 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
+      chunk="$( { diff_exact "$sf" --cached "$cmp" 2>/dev/null; diff_exact "$sf" "$cmp" 2>/dev/null; } | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
     elif [ -L "$sf" ]; then
       chunk=""
     elif LC_ALL=C grep -qI . "$sf" 2>/dev/null; then

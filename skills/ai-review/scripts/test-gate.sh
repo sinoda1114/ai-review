@@ -1167,7 +1167,7 @@ grep -q '混み合い' .review-reports/c4/status.txt && ng "Claude 側の失敗�
 # gpt-6.2-* を古い Codex CLI で呼ぶと model_not_found で落ちる。失敗の行に、要る版と更新の仕方を書き添える
 AI_REVIEW_DRY_FAIL="codex-review:model" run --out .review-reports/m1 --no-devin; rc=$?
 [ $rc -eq 1 ] && ok "model_not_found でも、ほかの失敗と同じく終了コード 1 を返す" || ng "m1 の終了コード: $rc"
-grep -q '^FAILED codex-review (非ゼロ終了。codex-review.err 参照。途中出力は codex-review.partial.md。エラー出力にモデルを使えないことを示す語（model_not_found か model is not supported）がある: .*gpt-6.2-\* は Codex CLI 0.169.0 以上が要る' .review-reports/m1/status.txt && ok "model_not_found なら、Codex CLI 0.169.0 以上が要ると書く" || ng "m1: $(grep codex-review .review-reports/m1/status.txt)"
+grep -q '^FAILED codex-review (非ゼロ終了。codex-review.err 参照。途中出力は codex-review.partial.md。エラー出力にモデルを使えないことを示す語（model_not_found か model is not supported）がある: .*gpt-6.2-\* は Codex CLI 0.171.0 以上が要る' .review-reports/m1/status.txt && ok "model_not_found なら、Codex CLI 0.171.0 以上が要ると書く" || ng "m1: $(grep codex-review .review-reports/m1/status.txt)"
 grep -q '混み合い' .review-reports/m1/status.txt && ng "model_not_found で回し直した" || ok "model_not_found では回し直さない"
 AI_REVIEW_DRY_FAIL="codex-review:other" run --out .review-reports/m2 --no-devin
 grep -q '^FAILED codex-review (非ゼロ終了' .review-reports/m2/status.txt && ! grep -q 'モデルを使えないことを示す語' .review-reports/m2/status.txt && ok "ほかの失敗には版の案内を付けない" || ng "m2: $(grep codex-review .review-reports/m2/status.txt)"
@@ -1422,7 +1422,9 @@ printf '{\n  // コメント\n  "version": 1, /* 複数行\n  のコメント */
 XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" run --out .review-reports/dvx
 grep -qx 'cfg_org: org-test-123' .review-reports/dvx/devin-review.md && ok "Devin の本物の設定のコメント（// と /* */）を外して org_id を読む" || ng "dvx の設定: $(grep cfg_org .review-reports/dvx/devin-review.md)"
 python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["devin"]["org_id"]=="(masked)"' .review-reports/dvx/devin-review.config.json 2>/dev/null && ! grep -q 'org-test-123' .review-reports/dvx/devin-review.config.json && ok "出力先に残す設定の控えでは org_id を伏せる" || ng "控え: $(cat .review-reports/dvx/devin-review.config.json)"
-grep -qx "creds_link: $T/xdata/devin/credentials.toml" .review-reports/dvx/devin-review.md && grep -qx "data_entries: devin/credentials.toml" .review-reports/dvx/devin-review.md && ok "XDG_DATA_HOME は一時フォルダにし、本物の認証のファイルへのリンクだけを置く" || ng "dvx の data: $(grep 'creds_link\|data_entries' .review-reports/dvx/devin-review.md)"
+# 認証は、事前確認（devin auth status）の前に取った写しを置く（リンクではない。確認の後にアカウントを切り替えられても、
+# 本起動は確認したものと同じ認証を読む。45 周目の指摘）
+grep -qx "creds_link: " .review-reports/dvx/devin-review.md && grep -qx "data_entries: devin/credentials.toml" .review-reports/dvx/devin-review.md && ok "XDG_DATA_HOME は一時フォルダにし、事前確認の前に取った認証の写しだけを置く" || ng "dvx の data: $(grep 'creds_link\|data_entries' .review-reports/dvx/devin-review.md)"
 # Devin の作業コピーやその親に設定のディレクトリがある、別の作業ツリーの中にある → 起動しない
 mkdir -p "$T/withag/.agents" "$T/withag/tmp"
 TMPDIR="$T/withag/tmp" run --out .review-reports/dvp
@@ -1459,8 +1461,11 @@ if [ "$1" = plugins ]; then pwd > FAKE_DIR/fake-plugins.log; if [ -e FAKE_DIR/fa
 if [ "$1" = auth ] && [ -e FAKE_DIR/fake-auth-rotate ]; then rm -f ../data/devin/credentials.toml; printf 'token = "RotatedAuthToken0123456789"\n' > ../data/devin/credentials.toml; echo "refreshed RotatedAuthToken0123456789" >&2; echo "Not logged in"; exit 0; fi
 # アカウントの種別の欄（devin 3000.16.16 の形）。env -i で起動するので、種別はファイルで渡す（fake-tier に Tier の値、
 # fake-ent に Enterprise の値、fake-nofields があれば欄を出さない）
+# 事前確認の後にアカウントを切り替えたふり（本物の認証のファイルを別のアカウントのものに書き換える）
+if [ "$1" = auth ] && [ -s FAKE_DIR/fake-auth-switch ]; then printf 'token = "SwitchedAccountToken0123456789"\n' > "$(cat FAKE_DIR/fake-auth-switch)"; fi
 if [ "$1" = auth ]; then pwd > FAKE_DIR/fake-auth.log; echo "fake-auth-stderr" >&2; if [ -e FAKE_DIR/fake-notlogged ]; then echo "Not logged in"; else echo "Logged in as t"; if [ ! -e FAKE_DIR/fake-nofields ]; then tier="Devin Pro"; ent=no; [ -s FAKE_DIR/fake-tier ] && tier="$(cat FAKE_DIR/fake-tier)"; [ -s FAKE_DIR/fake-ent ] && ent="$(cat FAKE_DIR/fake-ent)"; printf 'Account:\n  Team ID:           t-1\n  Tier:              %s\n  Enterprise:        %s\n' "$tier" "$ent"; fi; fi; [ -e FAKE_DIR/fake-auth-fail ] && exit 1; exit 0; fi
 echo "$0|$PATH" > FAKE_DIR/fake-run.log
+grep -q SwitchedAccountToken "$XDG_DATA_HOME/devin/credentials.toml" 2>/dev/null && echo switched > FAKE_DIR/fake-cred.log || echo same > FAKE_DIR/fake-cred.log
 echo "proxy=${HTTPS_PROXY:-}|${https_proxy:-}" > FAKE_DIR/fake-proxy.log
 # レビューの途中でトークンを更新し、リンクを普通のファイルに置き換える（rename で差し替える書き方のふり）
 if [ -e FAKE_DIR/fake-run-rotate ]; then rm -f "$XDG_DATA_HOME/devin/credentials.toml"; printf 'token = "RotatedRunToken0123456789"\n' > "$XDG_DATA_HOME/devin/credentials.toml"; fi
@@ -1785,7 +1790,13 @@ touch "$T/fake-run-rotate"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" P
 cmp -s "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml" && grep -q '^WARN devin-review .*devin auth status' .review-reports/dvrr/status.txt && ! grep -rq 'RotatedRunToken0123456789' .review-reports/dvrr && ok "Devin が認証のファイルを別の中身に置き換えたら、本物には書き戻さず WARN だけを残す（値は出さない）" || ng "dvrr: $(cat .review-reports/dvrr/status.txt)"
 cp "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml"
 XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrr2 >/dev/null 2>&1
-! grep -q '^WARN devin-review .*認証のファイル' .review-reports/dvrr2/status.txt && grep -q '^ok devin-review' .review-reports/dvrr2/status.txt && ok "認証のファイルがリンクのままなら WARN を残さない" || ng "dvrr2: $(cat .review-reports/dvrr2/status.txt)"
+# 45 周目の指摘: 事前確認（devin auth status）の後に本物の認証が別のアカウントのものに替わっても、本起動は確認した写しを読む
+printf '%s' "$T/xdata/devin/credentials.toml" > "$T/fake-auth-switch"; rm -f "$T/fake-cred.log"
+XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvsw45 >/dev/null 2>&1
+rm -f "$T/fake-auth-switch"
+grep -q SwitchedAccountToken "$T/xdata/devin/credentials.toml" && [ "$(cat "$T/fake-cred.log" 2>/dev/null)" = same ] && ok "事前確認の後に本物の認証が替わっても、本起動は確認したときの認証の写しを読む" || ng "dvsw45: cred=$(cat "$T/fake-cred.log" 2>/dev/null) $(cat .review-reports/dvsw45/status.txt)"
+cp "$T/creds-orig.toml" "$T/xdata/devin/credentials.toml"
+! grep -q '^WARN devin-review .*認証のファイル' .review-reports/dvrr2/status.txt && grep -q '^ok devin-review' .review-reports/dvrr2/status.txt && ok "認証のファイルが起動前の写しのままなら WARN を残さない" || ng "dvrr2: $(cat .review-reports/dvrr2/status.txt)"
 # --local: 未追跡の一覧を取る git ls-files が失敗したら、欠けたコピーで Devin を起動しない
 mkdir -p "$T/lsfail"; printf '#!/bin/sh\nz=0; o=0; f=0; for a in "$@"; do case "$a" in ls-files) f=1 ;; -o) o=1 ;; core.fsmonitor=false) z=1 ;; esac; done\n[ $f = 1 ] && [ $o = 1 ] && [ $z = 1 ] && { echo "fatal: index file corrupt" >&2; exit 128; }\nexec "%s" "$@"\n' "$(command -v git)" > "$T/lsfail/git"; chmod +x "$T/lsfail/git"
 echo u15 > untracked15.txt

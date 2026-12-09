@@ -568,21 +568,27 @@ def _devin_sub_heading(l, level):
     return bool(level) and d > level and not _devin_heading_sev(l) and not _devin_group_label(l)
 
 
-def _devin_high_section(lines):
-    """段の語だけの High の見出し（## High Severity Findings・**High Issues**。件数 0 は除く）の下に、中身があるか。
+def _devin_high_section(lines, levels=("high",)):
+    """段の語だけの High の見出し（levels で Medium・Low の見出しも見られる）（## High Severity Findings・**High Issues**。件数 0 は除く）の下に、中身があるか。
     中身に数えないもの: 空行・区切り・「無し」だけの行・集計の行・段の行（その段で数える）とその続き（字下げの深い子と、
     空行までの地の文）。見出しそのものは指摘に数えない（41 周目の指摘）"""
     pending = False
     plevel = 0       # High の見出しの深さ
     finding = None   # 直前の段の行の字下げの幅
     cont = False     # 段の行の直後の、空行までの続き
+    # Medium・Low の見出しは、位置も段も無い文章だけを見る（箇条書き・位置の行・小見出しは本体の数え方がその段で数える。
+    # 45 周目の指摘）
+    prose_only = "high" not in levels
     for raw in lines:
         l = raw[:_DEVIN_MAX_LINE]
         if pending and _devin_sub_heading(l, plevel):
+            if prose_only:
+                finding, cont = None, False
+                continue
             return True   # High の見出しの下の小見出し（### 指摘の名前）は、それ自体が High の中身（44 周目の指摘）
         if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l):
             g = _devin_group_label(l) or _devin_heading_sev(l)
-            pending = g == "high" and _devin_label_count(l) != 0
+            pending = g in levels and _devin_label_count(l) != 0
             plevel = _devin_heading_level(l)
             finding, cont = None, False
             continue
@@ -600,6 +606,8 @@ def _devin_high_section(lines):
         if finding is not None and _devin_indent(l) > finding:
             continue
         if cont and not _DEVIN_TOP_ITEM.match(l):
+            continue
+        if prose_only and (_DEVIN_TOP_ITEM.match(l) or _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)):
             continue
         return True
     return False
@@ -973,6 +981,10 @@ def devin_levels(text):
     if any(_explicit(l[:_DEVIN_MAX_LINE]) for l in outside + fenced) \
             or _devin_high_section(outside) or _devin_high_section(fenced):
         loose = loose_high = True
+    # Medium・Low の見出しの下の、位置も段も無い文章の指摘も、読めない形の指摘として数える（後ろの節の「No problems found.」で
+    # 出力全体を指摘なしにしない。指摘なしはその節だけに効く。45 周目の指摘）
+    if _devin_high_section(outside, ("medium", "low")) or _devin_high_section(fenced, ("medium", "low")):
+        loose = True
     c["none"] = none
     c["loose"] = loose
     c["loose_high"] = loose_high
