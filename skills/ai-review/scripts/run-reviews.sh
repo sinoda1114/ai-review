@@ -523,6 +523,9 @@ if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$out/escalation.json
     echo "WARN: 既定の比較元からの秘密情報の判定ができない（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
   fi
 fi
+# 追加の判定の出力は、秘密情報のパスを足したら消す。範囲が違うと秘密情報のファイルを普通のファイルとして本文のルールに当て、
+# その行を理由に書いている（merge-secrets が伏せるのは escalation.json だけ。35 周目の指摘）
+rm -f "$out/escalation-full.json" "$out/escalation-default.json"
 # --local の履歴の判定に使った比較元の merge-base（Devin のコピーの再判定に渡す。コピーには比較元の参照が無いので、渡さないと
 # HEAD の履歴のすべてを見る）。読めなければ空のまま（すべてを見る側に倒す）
 local_hist_base=""
@@ -563,7 +566,10 @@ fi
 if [ "$mode" = "local" ]; then
   target_line="対象: 未コミットの変更（ステージ済み・未ステージ・未追跡）"
 else
-  target_line="比較範囲: ${base:-origin/HEAD}...HEAD の差分"
+  # 比較元は、変更ファイルの一覧・秘密情報の判定・記録と同じく、起動時に解決した SHA で渡す（途中で名前の指す先が変わっても、
+  # 自前観点だけが違う範囲を読まないように。名前は読みやすさのために添える。35 周目の指摘）
+  target_line="比較範囲: ${base_sha:-${base:-origin/HEAD}}...HEAD の差分"
+  [ -n "$base_sha" ] && [ "$base_sha" != "$base" ] && target_line="${target_line}（${base}）"
   [ -n "$since" ] && target_line="比較範囲: ${since}...HEAD の差分（${since:0:7} までの変更はレビュー済み。それ以降に追加されたコミットを見る）"
 fi
 render_prompt() {
@@ -1032,7 +1038,10 @@ devin_make_copy() {
   # 取り込む。worktree は元の .git/config（リポジトリに書いた filter、git-crypt など）を読み、Devin のシェルの git の
   # 書き込み（refs・index・config）も元の .git に届く。--shared の clone は元の .git/objects を alternates で借りるので、
   # レビューしない枝や stash だけにあるオブジェクトまで読める（2026-12-09 の 24 周目の own-security の指摘）
-  "${devin_git[@]}" init -q "$ws" >/dev/null 2>>"$log" || return 1
+  # オブジェクトの形式（sha1・sha256）は元のリポジトリと同じにする（違うと取り込めない。35 周目の指摘）
+  local ofmt
+  ofmt="$("${devin_git[@]}" -C "$repo_top" rev-parse --show-object-format 2>>"$log")" && [ -n "$ofmt" ] || return 1
+  "${devin_git[@]}" init -q --object-format="$ofmt" "$ws" >/dev/null 2>>"$log" || return 1
   devin_wts+=("$ws")
   # 比較元は、比較元そのものではなく merge-base で渡す（merge-base は rev の祖先なので、rev だけを取り込めば足りる）。
   # 比較元が HEAD から分岐していると、比較元の側だけのコミットは秘密情報の判定（merge-base..HEAD）の外にある
@@ -1346,6 +1355,16 @@ devin_attr_filter() {
     c="$("${devin_git[@]}" -C "$repo_top" cat-file blob "$rev:$f" 2>/dev/null)"
     case "$c" in *filter=*) echo "$f"; return 0 ;; esac
   done < <("${devin_git[@]}" -C "$repo_top" ls-tree -r -z --name-only "$rev" 2>/dev/null)
+  # リポジトリの info/attributes と、利用者の属性のファイル（core.attributesFile。無ければ既定の XDG_CONFIG_HOME/git/attributes）も
+  # 見る。自前観点の worktree ではこれらの filter が効き、Devin のコピーでは効かない（35 周目の指摘）。読む git は呼び出し元と
+  # 同じ設定のもの（devin_git ではない）
+  local af
+  for af in "$(git -C "$repo_top" rev-parse --path-format=absolute --git-path info/attributes 2>/dev/null)" \
+            "$(git -C "$repo_top" config --path core.attributesFile 2>/dev/null || printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes")"; do
+    [ -n "$af" ] && [ -f "$af" ] || continue
+    c="$(cat "$af" 2>/dev/null)"
+    case "$c" in *filter=*) echo "$af"; return 0 ;; esac
+  done
   [ "$mode" = "local" ] || return 1
   # index（ステージ済み）の .gitattributes も見る（Devin のコピーには index も写す）
   while IFS= read -r -d '' f; do

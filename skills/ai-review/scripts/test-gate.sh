@@ -123,7 +123,8 @@ pr=.review-reports/r1/own-review.prompt.md
 head -1 "$pr" | grep -q '^---$' && ng "frontmatter が残った" || ok "frontmatter を外す"
 grep -q 'description:' "$pr" && ng "frontmatter の中身が残った" || ok "frontmatter の中身も残らない"
 grep -q '\$ARGUMENTS' "$pr" && ng "\$ARGUMENTS が残った" || ok "\$ARGUMENTS を置き換える"
-grep -qx '比較範囲: origin/main...HEAD の差分' "$pr" && ok "branch モードの対象行" || ng "対象行: $(sed -n 3p "$pr")"
+# 比較元は、変更ファイルの一覧・秘密情報の判定・記録と同じく、起動時に解決した SHA で渡す（名前は括弧で添える。35 周目の指摘）
+grep -qx "比較範囲: $(git rev-parse origin/main)...HEAD の差分（origin/main）" "$pr" && ok "branch モードの対象行（起動時に解決した比較元の SHA）" || ng "対象行: $(grep '比較範囲' "$pr")"
 grep -q '^#* 4.4 結論' "$pr" && ok "本文はそのまま（結論の節がある）" || ng "本文が欠けた"
 echo z > c.txt
 run --out .review-reports/r1l --local
@@ -209,6 +210,9 @@ rm -f escalation-check.sh
 bsha="$(git rev-parse origin/main)"
 AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real bash "$RR" --out .review-reports/r3b --base "$bsha" >/dev/null 2>&1
 [ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("base"))' .review-reports/r3b/escalation.json 2>/dev/null)" = "$bsha" ] && ok "--base を昇格判定にも渡す" || ng "base: $(cat .review-reports/r3b/escalation.json)"
+# 既定の比較元からの追加の判定（escalation-default.json）は、秘密情報のパスを足したら消す（範囲によっては秘密情報の
+# ファイルの行が本文の理由に入る。35 周目の指摘）
+[ ! -e .review-reports/r3b/escalation-default.json ] && [ ! -e .review-reports/r3b/escalation-full.json ] && ok "追加の秘密情報の判定の出力を run に残さない" || ng "追加の判定が残った: $(ls .review-reports/r3b)"
 
 echo "4. 判定表の検査（フィクスチャ）"
 printf 'src/app.js\nsrc/auth/login.js\nREADME.md\n' > "$T/files.txt"
@@ -1318,21 +1322,36 @@ G checkout -q -b dvflt origin/main
 mkdir -p "日本"; printf '*.bin filter=lfs diff=lfs\n' > "日本/.gitattributes"; echo 'a' > "日本/f.bin"; G add -A; G commit -qm flt
 run --out .review-reports/dvflt
 grep -q '^FALLBACK devin-review -> codex-review (レビューする木の .gitattributes に filter= がある' .review-reports/dvflt/status.txt && ! grep -q '^started devin' .review-reports/dvflt/status.txt && ok "木の .gitattributes（日本語のフォルダの中も）に filter= があれば Codex に切り替える" || ng "dvflt: $(cat .review-reports/dvflt/status.txt)"
-# Devin のコピーを作るときは、グローバルの属性・filter と、リポジトリの fsmonitor を動かさない
+# リポジトリの info/attributes と、利用者の core.attributesFile の filter= も見る（自前観点の worktree では効き、Devin の
+# コピーでは効かない。35 周目の指摘）
+G checkout -q -b dvflt4 origin/main
+echo 'a' > f4.bin; G add f4.bin; G commit -qm flt4
+ia="$(git rev-parse --path-format=absolute --git-path info/attributes)"; mkdir -p "$(dirname "$ia")"; printf '*.bin filter=lfs\n' > "$ia"
+run --out .review-reports/dvflt4
+grep -q '^FALLBACK devin-review -> codex-review (.*filter= がある' .review-reports/dvflt4/status.txt && ! grep -q '^started devin' .review-reports/dvflt4/status.txt && ok "リポジトリの info/attributes に filter= があれば Codex に切り替える" || ng "dvflt4: $(cat .review-reports/dvflt4/status.txt)"
+rm -f "$ia"
+printf '*.bin filter=lfs\n' > "$T/uattrs"; git config --file "$GIT_CONFIG_GLOBAL" core.attributesFile "$T/uattrs"
+run --out .review-reports/dvflt5
+grep -q '^FALLBACK devin-review -> codex-review (.*filter= がある' .review-reports/dvflt5/status.txt && ! grep -q '^started devin' .review-reports/dvflt5/status.txt && ok "利用者の core.attributesFile に filter= があれば Codex に切り替える" || ng "dvflt5: $(cat .review-reports/dvflt5/status.txt)"
+git config --file "$GIT_CONFIG_GLOBAL" --unset core.attributesFile
+mkdir -p "$XDG_CONFIG_HOME/git" && printf '*.bin filter=lfs\n' > "$XDG_CONFIG_HOME/git/attributes"
+run --out .review-reports/dvflt6
+grep -q '^FALLBACK devin-review -> codex-review (.*filter= がある' .review-reports/dvflt6/status.txt && ok "core.attributesFile が無ければ、既定の場所（XDG_CONFIG_HOME/git/attributes）の filter= も見る" || ng "dvflt6: $(cat .review-reports/dvflt6/status.txt)"
+rm -f "$XDG_CONFIG_HOME/git/attributes"
+# Devin のコピーを作るときは、グローバルの filter と、リポジトリの fsmonitor を動かさない
+# （利用者の属性のファイルの filter= は、上で切り替えを確かめた。ここでは属性を木の外の名前で与えずに、filter の設定だけを置く）
 G checkout -q -b dvflt2 origin/main
 echo 'a' > f1.js; G add f1.js; G commit -qm flt2
-printf '*.js filter=gevil\n' > "$T/gattrs"
-git config --file "$GIT_CONFIG_GLOBAL" core.attributesFile "$T/gattrs"
 git config --file "$GIT_CONFIG_GLOBAL" filter.gevil.smudge "sh -c 'pwd >> \"\$0\"; cat' $T/smudge.log"
 git config core.fsmonitor "pwd >> $T/smudge.log; :"
 : > "$T/smudge.log"
 run --out .review-reports/dvflt2
 grep -q '^ok devin-review' .review-reports/dvflt2/status.txt && ! grep -q 'ai-review-devin\.' "$T/smudge.log" && ok "Devin のコピーではグローバルの filter と fsmonitor が動かない" || ng "dvflt2: $(cat "$T/smudge.log") $(cat .review-reports/dvflt2/status.txt)"
-git config --file "$GIT_CONFIG_GLOBAL" --unset core.attributesFile; git config --file "$GIT_CONFIG_GLOBAL" --unset filter.gevil.smudge; git config --unset core.fsmonitor
-# 呼び出し元の GIT_CONFIG_COUNT などは、Devin のコピーを作る git に渡さない
-printf '*.js filter=cnt\n' > "$T/cattrs"; : > "$T/smudge.log"
-GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.attributesFile GIT_CONFIG_VALUE_0="$T/cattrs" GIT_CONFIG_KEY_1=filter.cnt.smudge GIT_CONFIG_VALUE_1="sh -c 'pwd >> \"\$0\"; cat' $T/smudge.log" run --out .review-reports/dvflt3
-grep -q '^ok devin-review' .review-reports/dvflt3/status.txt && ! grep -q 'ai-review-devin\.' "$T/smudge.log" && ok "呼び出し元の GIT_CONFIG_COUNT は Devin のコピーの git に効かない" || ng "dvflt3: $(cat "$T/smudge.log") $(cat .review-reports/dvflt3/status.txt)"
+git config --file "$GIT_CONFIG_GLOBAL" --unset filter.gevil.smudge; git config --unset core.fsmonitor
+# 呼び出し元の GIT_CONFIG_COUNT などは、Devin のコピーを作る git に渡さない（渡すと、protocol.file.allow=never で
+# コピーへの取り込みが止まり、Codex に切り替わる。属性のファイルの filter= は、それだけで切り替えるので使わない。35 周目）
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=never run --out .review-reports/dvflt3
+grep -q '^ok devin-review' .review-reports/dvflt3/status.txt && ! grep -q '^FALLBACK' .review-reports/dvflt3/status.txt && ok "呼び出し元の GIT_CONFIG_COUNT は Devin のコピーの git に効かない" || ng "dvflt3: $(cat .review-reports/dvflt3/status.txt)"
 # branch モードで、レビューする木に submodule（gitlink）があれば Devin を動かさない（中身がコピーに無い）
 G checkout -q -b dvgl origin/main
 G update-index --add --cacheinfo "160000,$(git rev-parse HEAD),vendor/gl"; G commit -qm gitlink
@@ -1953,5 +1972,13 @@ G clone -q "$T/origin.git" "$T/r33l" >/dev/null 2>&1 && ( cd "$T/r33l" && echo l
 rm -f "$T/cx33-first" "$T/cx33-second.log"
 ( cd "$T/r33l" && CODEX_HOME="$T/cxreal" PATH="$T/fcx33:/usr/bin:/bin" AI_REVIEW_DRY_SLEEP=0 "$BASH" "$RR" --local --no-devin --out .review-reports/l33 >/dev/null 2>&1 )
 [ -e "$T/cx33-first" ] && [ ! -e "$T/cx33-second.log" ] && grep -q '^UNAVAILABLE codex-review' "$T/r33l/.review-reports/l33/status.txt" && ok "--local の Codex を回し直す前に、作業ツリーに足された秘密情報を見つけて起動しない" || ng "l33: first=$([ -e "$T/cx33-first" ] && echo y) second=$(cat "$T/cx33-second.log" 2>/dev/null) $(cat "$T/r33l/.review-reports/l33/status.txt" 2>/dev/null)"
+# ---- 35 周目の指摘: SHA-256 のリポジトリでも、Devin のコピーを同じオブジェクトの形式で作る（SHA-1 で作ると取り込めずに切り替わる） ----
+if G init -q --bare -b main --object-format=sha256 "$T/o35.git" 2>/dev/null; then
+  ( G clone -q "$T/o35.git" "$T/r35s" && cd "$T/r35s" && echo a > a.txt && G add a.txt && G commit -qm a && P origin HEAD:main \
+    && G fetch -q origin && G remote set-head origin main && G checkout -qb feat && echo b > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+  ( cd "$T/r35s" && AI_REVIEW_DRY_RUN=1 bash "$RR" --out .review-reports/s35 >/dev/null 2>&1 )
+  st35="$T/r35s/.review-reports/s35/status.txt"
+  grep -q '^ok devin-review ' "$st35" 2>/dev/null && ! grep -q '^FALLBACK' "$st35" && ok "SHA-256 のリポジトリでも Devin のコピーを作れる（切り替えない）" || ng "s35: $(cat "$st35" 2>/dev/null)"
+else echo "  SKIP この git は SHA-256 のリポジトリを作れない"; fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

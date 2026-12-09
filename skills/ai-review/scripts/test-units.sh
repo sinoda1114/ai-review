@@ -1752,5 +1752,43 @@ if [ "$(uname)" = Darwin ] && command -v sandbox-exec >/dev/null 2>&1; then
   o34l="$(sandbox-exec -f "$T/sb34l.sb" /bin/bash -c 'echo shell-ok; /bin/echo again' 2>/dev/null)"
   [ "$o34l" = "shell-ok" ] && ok "devin-sandbox: devin 自身を許しても、シェルからは起動し直せない" || ng "devin-sandbox（34 周目 シェル）: [$o34l]"
 else echo "  SKIP sandbox-exec が無いので、起動し直しの実測を飛ばす"; fi
+# ---- 35 周目の指摘 ----
+# gate: 件数付きの High の見出し（**High Issues (1)**・## High Issues (2)）は、下の行に位置が無くても High。
+# 件数 0 の見出しだけの出力は、最後の救いの High の単語にも数えない（読めない出力のまま）
+out="$(python3 -I - "$here" <<'PY35' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n\n**High Issues (1)**\n- The service crashes on startup.\n")
+assert v == "block", ("bold-count-1", v, lv)
+v, lv = gate.devin_verdict("## High Issues (2)\n- crashes\n[Low] a.py:1 x\n")
+assert v == "block", ("heading-count-2", v, lv)
+v, lv = gate.devin_verdict("**High Issues (0)**\n")
+assert v is None, ("bold-count-0-only", v, lv)
+v, lv = gate.devin_verdict("## High Issues (0)\n")
+assert v is None, ("heading-count-0-only", v, lv)
+v, lv = gate.devin_verdict("**Medium Issues (2)**\n\nNo problems found.\n")
+assert v is None, ("medium-count-2-none", v, lv)
+v, lv = gate.devin_verdict("**High Issues (0)**\n\nNo problems found.\n")
+assert v == "pass", ("bold-count-0-none", v, lv)
+# 件数どおりに段の行がある、ふつうの出力は読めないものにしない
+v, lv = gate.devin_verdict("## Medium Issues (1)\n[Medium] a.py:1 x\n")
+assert v == "must-address" and not lv["loose"], ("medium-heading-ok", v, lv)
+v, lv = gate.devin_verdict("**Medium Issues (2)**\n[Medium] a.py:1 x\n[Medium] b.py:2 y\n")
+assert v == "must-address" and not lv["loose"], ("medium-bold-ok", v, lv)
+print("ok")
+PY35
+)"
+[ "$out" = "ok" ] && ok "gate: 件数が 1 以上の High の見出しは位置が無くても High、件数 0 の見出しだけなら High にしない" || ng "gate（35 周目 見出しの件数）: $out"
+# escalation-check --local: 未追跡のファイルの照合で clean フィルターを動かさない（required の失敗で判定全体が止まる・
+# 副作用が起きる。35 周目の指摘）。core.autocrlf の CRLF の複写は、CR を外した中身でも照合して見つける
+r35f="$T/r35f"; mkdir -p "$r35f" && ( cd "$r35f" && git init -q -b main && echo '*.bin filter=x' > .gitattributes && echo y > c.txt && G add . && G commit -qm init \
+  && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && git config filter.x.clean "touch $r35f/SIDE; false" && git config filter.x.required true && echo u > u.bin ) >/dev/null 2>&1
+o35f="$(cd "$r35f" && "$ESC" --local 2>/dev/null)"; rc35f=$?
+[ $rc35f -eq 0 ] && ! printf '%s' "$o35f" | grep -q '"error"' && [ ! -e "$r35f/SIDE" ] && ok "escalation-check --local: 未追跡のファイルの照合で clean フィルターを動かさない（required の失敗で止まらない）" || ng "escalation-check（35 周目 filter）: rc=$rc35f side=$([ -e "$r35f/SIDE" ] && echo y) $o35f"
+r35c="$T/r35c"; mkdir -p "$r35c" && ( cd "$r35c" && git init -q -b main && git config core.autocrlf true && printf 'SECRETBODY=eval(1)\r\nA=1\r\n' > .env && G add -f .env && G commit -qm init \
+  && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && cp .env plain.txt ) >/dev/null 2>&1
+o35c="$(cd "$r35c" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o35c" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check --local: core.autocrlf で LF にした秘密情報のファイルの CRLF の写しも秘密情報にする" || ng "escalation-check（35 周目 CRLF）: $o35c"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

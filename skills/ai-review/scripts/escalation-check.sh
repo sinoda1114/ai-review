@@ -310,11 +310,21 @@ else
   # 変更していない秘密情報のファイルの複写も見る。30・31・33 周目の指摘）
   ulist="$(printf '%s\n%s\n' "$untracked" "$tracked" | awk 'NF && !seen[$0]++' | while IFS= read -r f; do [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$f"; done)"
   if [ -n "$ulist" ] || [ -n "$t_ix" ]; then
-    uhash=""
+    uhash=""; uhash_lf=""
     if [ -n "$ulist" ]; then
       # 名前に ./ を付けて渡す（--stdin-paths は " で始まる行を引用符付きの名前として外す。32 周目の指摘）
-      uhash="$(printf '%s\n' "$ulist" | sed 's|^|./|' | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
+      # 中身はそのまま hash にする（--no-filters。clean フィルターを動かすと、required の失敗で判定全体が止まり、ハングや
+      # 副作用も起きる。35 周目の指摘）
+      uhash="$(printf '%s\n' "$ulist" | sed 's|^|./|' | git hash-object --no-filters --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
       [ "$(printf '%s\n' "$uhash" | wc -l)" = "$(printf '%s\n' "$ulist" | wc -l)" ] || git_fail "git hash-object"
+      # CR を含むファイルは、行末の CR を外した中身の hash も照合する（core.autocrlf などで index には LF で入れたファイルの
+      # CRLF の写しを、フィルターを動かさずに見つける）
+      uhash_lf="$(printf '%s\n' "$ulist" | while IFS= read -r f; do
+          if LC_ALL=C grep -q $'\r' "./$f" 2>/dev/null; then
+            h="$(LC_ALL=C sed $'s/\r$//' "./$f" | git hash-object --no-filters --stdin 2>/dev/null)" && [ -n "$h" ] || exit 1
+            printf '%s\t%s\n' "$h" "$f"
+          fi
+        done)" || git_fail "git hash-object"
     fi
     # 追跡済みの blob と名前（ls-tree は「モード 種類 SHA<TAB>名前」、ls-files -s は「モード SHA 段<TAB>名前」）。
     # index の、ステージした変更のあるファイルの blob も複写先にする（作業ツリーだけ戻した形）
@@ -325,6 +335,7 @@ else
       printf '%s\n' "$ix" | awk -F'\t' 'NF { split($1, x, " "); print "S\t" x[2] "\t" substr($0, length($1) + 2) }'
       echo C
       [ -z "$ulist" ] || paste -d '\t' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | awk 'NF { print "E\tA\t" $0 }'
+      [ -z "${uhash_lf:-}" ] || printf '%s\n' "$uhash_lf" | awk 'NF { print "E\tA\t" $0 }'
       # 名前の一覧は環境変数でなくファイルで渡す（大きな一覧で上限を超えない。32 周目の指摘）。$_mtmp は履歴の判定が後で作り直す
       if [ -n "$t_ix" ]; then
         printf '%s\n' "$t_ix" > "$_mtmp" || exit 1
