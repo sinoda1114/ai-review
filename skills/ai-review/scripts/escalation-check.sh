@@ -58,7 +58,9 @@ _ztmp="$(mktemp "${TMPDIR:-/tmp}/escalation-names.XXXXXX" 2>/dev/null)" || { ech
 _mtmp="$(mktemp "${TMPDIR:-/tmp}/escalation-merges.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
 # 改名・複写の組（元と先を 1 行ずつ交互に）。秘密情報のファイルの改名先・複写先も秘密情報にするのに使う（30 周目の指摘）
 _pairs="$(mktemp "${TMPDIR:-/tmp}/escalation-pairs.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp" "$_mtmp"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
-trap 'rm -f "$_ztmp" "$_mtmp" "$_pairs"' EXIT
+# 追跡済みの blob と名前の一覧（大きなリポジトリでは引数・環境の上限を超えるので、ファイルで awk に渡す。32 周目の指摘）
+_btmp="$(mktemp "${TMPDIR:-/tmp}/escalation-blobs.XXXXXX" 2>/dev/null)" || { rm -f "$_ztmp" "$_mtmp" "$_pairs"; echo '{"error":"一時ファイルを作れない"}'; exit 2; }
+trap 'rm -f "$_ztmp" "$_mtmp" "$_pairs" "$_btmp"' EXIT
 names_z() {  # <サブコマンド> <引数…>
   local sub="$1"; shift
   git "$sub" -z "$@" > "$_ztmp" 2>/dev/null || return 1
@@ -74,12 +76,14 @@ if [ -n "$exclude_file" ] && ! grep -qs '^\.review-reports/\?$' "$exclude_file" 
   mkdir -p "$(dirname "$exclude_file")"; echo '.review-reports/' >> "$exclude_file"
 fi
 
-# 改名・複写の組を $_pairs に足す。<サブコマンド> <引数…>（-z -M -C --find-copies-harder --name-status は足す）。
-# 変更していないファイルからの複写も見る（--find-copies-harder。-C だけでは同じコミットで変えたファイルしか複写元にしない。
-# 31 周目の指摘）。名前に改行があれば失敗を返す
+# 改名・複写の組を $_pairs に足す。<harder|soft> <サブコマンド> <引数…>（-z -M -C --name-status は足す）。
+# harder なら変更していないファイルからの複写も見る（--find-copies-harder。-C だけでは同じコミットで変えたファイルしか
+# 複写元にしない。31 周目の指摘）。履歴（git log・diff-tree）にはかけない（コミットごとに全部のファイルと比べて遅い。
+# 履歴の複写は hist_blob_pairs が中身の同じものだけを照合する。32 周目の指摘）。名前に改行があれば失敗を返す
 pairs_z() {
-  local sub="$1" st a b; shift
-  git "$sub" -z -M -C --find-copies-harder --name-status "$@" > "$_ztmp" 2>/dev/null || return 1
+  local hard="$1" sub="$2" st a b h=(); shift 2
+  [ "$hard" = harder ] && h=(--find-copies-harder)
+  git "$sub" -z -M -C ${h[@]+"${h[@]}"} --name-status "$@" > "$_ztmp" 2>/dev/null || return 1
   [ "$(LC_ALL=C tr -cd '\n' < "$_ztmp" | wc -c | tr -d ' ')" = 0 ] || return 1
   while IFS= read -r -d '' st; do
     case "$st" in
@@ -102,7 +106,7 @@ hist_names() {
   local hb="$1" hh="$2" range line m ps p sel all out="" mlist n
   if [ -n "$hb" ]; then range="$hb..$hh"; else range="$hh"; fi
   out="$(names_z log --root --no-merges --no-show-signature --no-renames --name-only --format= "$range")" || return 1
-  pairs_z log --root --no-merges --no-show-signature --format= "$range" || return 1
+  pairs_z soft log --root --no-merges --no-show-signature --format= "$range" || return 1
   mlist="$(git rev-list --merges --parents "$range" 2>/dev/null)" || return 1
   : > "$_mtmp" || return 1
   while IFS= read -r line; do
@@ -123,9 +127,50 @@ MERGES
     n="$(names_z diff-tree -r --no-renames --name-only --no-commit-id --stdin < "$_mtmp")" || return 1
     out="$out
 $n"
-    pairs_z diff-tree -r --no-commit-id --stdin < "$_mtmp" || return 1
+    pairs_z soft diff-tree -r --no-commit-id --stdin < "$_mtmp" || return 1
   fi
+  hist_blob_pairs "$hb" "$range" || return 1
   printf '%s\n' "$out"
+}
+
+# diff-tree --stdin -z の raw の出力（NUL を改行に直したもの）を、「C」（コミットの区切り）と
+# 「E<TAB>状態<TAB>新しい blob<TAB>名前」の行にする
+raw_lines() {
+  awk 'want { print "E\t" st "\t" sha "\t" $0; want = 0; next }
+       /^:/ { split($0, x, " "); sha = x[4]; st = x[5]; want = 1; next }
+       NF { print "C" }'
+}
+# 履歴で足したファイルのうち、中身（blob）が、それより前（比較元の木か、前のコミット）にあったほかのファイルと完全に同じものを、
+# 複写の組にして $_pairs に足す（変更していない秘密情報のファイルの複写を、--find-copies-harder なしで見つける。
+# 同じコミットで一緒に足した同じ中身のファイルどうしは組にしない。32 周目の指摘）。<比較元 or 空> <範囲>。
+# コミットは古い順に見る。マージの差分は hist_names が $_mtmp に置いた組で取り、最後に見る
+hist_blob_pairs() {
+  local hb="$1" range="$2" t="" l m="" c
+  if [ -n "$hb" ]; then t="$(names_z ls-tree -r "$hb")" || return 1; fi
+  c="$(git rev-list --reverse --no-merges "$range" 2>/dev/null)" || return 1
+  if [ -n "$c" ]; then
+    l="$(printf '%s\n' "$c" | names_z diff-tree -r --root --no-renames --raw --no-abbrev --stdin)" || return 1
+  else l=""; fi
+  if [ -s "$_mtmp" ]; then
+    m="$(names_z diff-tree -r --no-renames --raw --no-abbrev --stdin < "$_mtmp")" || return 1
+  fi
+  {
+    [ -z "$t" ] || printf '%s\n' "$t" | awk -F'\t' '{ split($1, x, " "); if (x[2] == "blob") print "B\t" x[3] "\t" substr($0, length($1) + 2) }'
+    printf '%s\n%s\n' "$l" "$m" | raw_lines
+  } > "$_btmp" || return 1
+  EMPTY="$(git hash-object -t blob /dev/null 2>/dev/null)" awk '
+    function add(h, p) { if (h != ENVIRON["EMPTY"] && h !~ /^0+$/ && !((h, p) in seen)) { seen[h, p] = 1; n[h]++; src[h, n[h]] = p } }
+    function flush(   a, q, h) {
+      for (a = 1; a <= ne; a++) { h = eh[a]
+        if (es[a] ~ /^A/ && h != ENVIRON["EMPTY"]) for (q = 1; q <= n[h]; q++) if (src[h, q] != ep[a]) printf "%s\n%s\n", src[h, q], ep[a] }
+      for (a = 1; a <= ne; a++) if (es[a] ~ /^[AMT]/) add(eh[a], ep[a])
+      ne = 0 }
+    { i = index($0, "\t"); k = i ? substr($0, 1, i - 1) : $0; r = substr($0, i + 1) }
+    k == "C" { flush(); next }
+    k == "B" { j = index(r, "\t"); add(substr(r, 1, j - 1), substr(r, j + 1)); next }
+    k == "E" { j = index(r, "\t"); s = substr(r, 1, j - 1); r = substr(r, j + 1); j = index(r, "\t")
+               ne++; es[ne] = s; eh[ne] = substr(r, 1, j - 1); ep[ne] = substr(r, j + 1) }
+    END { flush() }' "$_btmp" >> "$_pairs" || return 1
 }
 
 git_fail() {
@@ -188,7 +233,7 @@ if [ "$mode" = "branch" ]; then
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
   # 改名は元の名前も数える（--no-renames。改名の検出で改名先しか出ないと、改名した秘密情報のファイルを見落とす。29 周目の指摘）
   files="$(names_z diff --no-renames --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
-  pairs_z diff "$merge_base" "$head" || git_fail "git diff --name-status"
+  pairs_z harder diff "$merge_base" "$head" || git_fail "git diff --name-status"
   # 秘密情報のルールは、枝の途中のコミットで足して消したファイルの名前にも当てる（Devin のコピーと隔離 worktree は
   # 履歴ごと渡すので、最終の差分に無くても git log -p で読める。2026-12-09 の 26 周目の指摘）
   # マージのコミットも数える（既定の git log はマージの差分を出さず、マージで足して別のマージで消したファイルを見落とす。
@@ -228,8 +273,8 @@ else
   t_wt="$(names_z diff --no-renames --name-only "$cmp")" || git_fail "git diff --name-only HEAD"
   t_ix="$(names_z diff --cached --no-renames --name-only "$cmp")" || git_fail "git diff --cached --name-only HEAD"
   tracked="$(printf '%s\n%s\n' "$t_wt" "$t_ix" | awk 'NF && !seen[$0]++')"
-  pairs_z diff "$cmp" || git_fail "git diff --name-status HEAD"
-  pairs_z diff --cached "$cmp" || git_fail "git diff --cached --name-status HEAD"
+  pairs_z harder diff "$cmp" || git_fail "git diff --name-status HEAD"
+  pairs_z harder diff --cached "$cmp" || git_fail "git diff --cached --name-status HEAD"
   untracked="$(names_z ls-files --others --exclude-standard)" || git_fail "git ls-files --others"
   if [ -n "$extra_files" ]; then
     # 足す名前も NUL 区切りで読む。読めないか、改行を含む名前があれば（1 行に表せない）判定失敗にする
@@ -242,20 +287,20 @@ else
   # （複写元が秘密情報なら、下で複写先も秘密情報にする。変更していない秘密情報のファイルの複写も見る。30・31 周目の指摘）
   ulist="$(printf '%s\n' "$untracked" | while IFS= read -r f; do [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$f"; done)"
   if [ -n "$ulist" ]; then
-    uhash="$(printf '%s\n' "$ulist" | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
+    # 名前に ./ を付けて渡す（--stdin-paths は " で始まる行を引用符付きの名前として外す。32 周目の指摘）
+    uhash="$(printf '%s\n' "$ulist" | sed 's|^|./|' | git hash-object --stdin-paths 2>/dev/null)" || git_fail "git hash-object"
     [ "$(printf '%s\n' "$uhash" | wc -l)" = "$(printf '%s\n' "$ulist" | wc -l)" ] || git_fail "git hash-object"
     # 追跡済みの blob と名前（ls-tree は「モード 種類 SHA<TAB>名前」、ls-files -s は「モード SHA 段<TAB>名前」）
-    tblobs="$(
+    {
       if [ "$cmp" = HEAD ]; then names_z ls-tree -r HEAD | awk -F'\t' '{ split($1, x, " "); print x[3] "\t" substr($0, length($1) + 2) }' || exit 1; fi
       names_z ls-files -s | awk -F'\t' '{ split($1, x, " "); print x[2] "\t" substr($0, length($1) + 2) }' || exit 1
-    )" || git_fail "git ls-tree / ls-files -s"
+    } > "$_btmp" || git_fail "git ls-tree / ls-files -s"
     # 空のファイル（どの空のファイルとも同じ中身）は組にしない
     empty_blob="$(git hash-object -t blob /dev/null 2>/dev/null)"
-    paste -d '\n' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | TBLOBS="$tblobs" EMPTY="$empty_blob" awk '
-      BEGIN { m = split(ENVIRON["TBLOBS"], x, "\n")
-              for (i = 1; i <= m; i++) { t = index(x[i], "\t"); if (t) { h = substr(x[i], 1, t - 1); p = substr(x[i], t + 1); if (!((h, p) in seen)) { seen[h, p] = 1; n[h]++; src[h, n[h]] = p } } } }
-      NR % 2 == 1 { h = $0; next }
-      h != ENVIRON["EMPTY"] && (h in n) { for (k = 1; k <= n[h]; k++) printf "%s\n%s\n", src[h, k], $0 }' >> "$_pairs" || git_fail "複写の組"
+    paste -d '\n' <(printf '%s\n' "$uhash") <(printf '%s\n' "$ulist") | EMPTY="$empty_blob" BTMP="$_btmp" awk '
+      FILENAME == ENVIRON["BTMP"] { t = index($0, "\t"); if (t) { h = substr($0, 1, t - 1); p = substr($0, t + 1); if (!((h, p) in seen)) { seen[h, p] = 1; n[h]++; src[h, n[h]] = p } } next }
+      FNR % 2 == 1 { h = $0; next }
+      h != ENVIRON["EMPTY"] && (h in n) { for (k = 1; k <= n[h]; k++) printf "%s\n%s\n", src[h, k], $0 }' "$_btmp" - >> "$_pairs" || git_fail "複写の組"
   fi
   # Devin のコピー（と、切り替え先の Codex が読む元のリポジトリ）は HEAD の履歴ごと渡すので、まだ push していないコミット
   # （比較元の merge-base から HEAD まで）で足して消したファイルの名前にも、秘密情報のルールを当てる。比較元が見つからなければ

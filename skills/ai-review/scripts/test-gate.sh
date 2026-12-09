@@ -1440,6 +1440,8 @@ st=.review-reports/dvfake/status.txt
 dvreal="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/fbd/devin")"
 sb_rev="$(grep -l 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"; sb_only="$(grep -L 'bin/git"' "$T"/fake-sbx-*.sb 2>/dev/null | head -1)"
 [ -n "$sb_rev" ] && grep -qx '(deny process-exec)' "$sb_rev" && grep -qF "(literal \"$dvreal\")" "$sb_rev" && grep -qF '(literal "/bin/bash")' "$sb_rev" && ! grep -qF '/bin/zsh' "$sb_rev" && grep -qx '(deny file-write\*)' "$sb_rev" && grep -qx '(deny network-outbound)' "$sb_rev" && grep -qx '(deny file-write\*)' "$sb_only" && grep -qF "(deny file-read* (subpath \"$HOME\")" "$sb_rev" && grep -qF "(deny file-read* (subpath \"$HOME\")" "$sb_only" && grep -q '(allow file-read\* .*ai-review-devin\.' "$sb_rev" && ok "Devin のプロファイルは、プログラムの起動を断り（devin の実体・bash・門番の git だけを許す）、書き込みを一時フォルダに、通信を 443 と DNS に絞る" || ng "レビューのプロファイル: $(cat "$sb_rev" 2>/dev/null)"
+# レビューの devin 本体は、sandbox-exec からの最初の起動だけに許す（許したシェルから、別の設定で起動し直させない。32 周目の指摘）
+[ -n "$sb_rev" ] && grep -qF "(allow process-exec (require-all (literal \"$dvreal\") (signing-identifier \"com.apple.sandbox-exec\")))" "$sb_rev" && ! grep -E '^\(allow process-exec ' "$sb_rev" | grep -v 'sandbox-exec' | grep -qF "(literal \"$dvreal\")" && ok "レビューの devin 本体は、sandbox-exec からの起動だけに許す（シェルから起動し直させない）" || ng "devin の起動し直し: $(grep 'process-exec' "$sb_rev" 2>/dev/null | cut -c1-400)"
 # HOME の外のリポジトリでも、元の作業ツリーと出力先の読み取りを断る（ignore 済みの秘密情報・未コミットの変更・並列の出力）
 rtop="$(pwd -P)"; rout="$(cd .review-reports/dvfake && pwd -P)"
 [ -n "$sb_rev" ] && grep -qF "(subpath \"$rtop\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtop\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rout\")" "$sb_rev" && grep -q "^(deny file-read\*.*(subpath \"$rtop\")" "$sb_only" && ok "HOME の外のリポジトリでも、Devin のプロファイルは元の作業ツリーと出力先の読み取りを断る" || ng "作業ツリーの読み取り: $(grep 'file-read' "$sb_rev" 2>/dev/null | cut -c1-300)"
@@ -1925,5 +1927,16 @@ r31n="$T/r31n"; mkdir -p "$r31n" && ( cd "$r31n" && git init -q -b main && echo 
   && git checkout -qb feat && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
 ( cd "$r31n" && AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real bash "$RR" --out .review-reports/r31n >/dev/null 2>&1 )
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert ".env" in d["secret_paths"], d' "$r31n/.review-reports/r31n/escalation.json" 2>/dev/null && ! grep -q '^started codex\|^started devin' "$r31n/.review-reports/r31n/status.txt" && ok "比較元を自動で手元の main に決めても、main の push 前の履歴の秘密情報を判定して外部モデルを止める" || ng "r31n: $(cat "$r31n/.review-reports/r31n/escalation.json" 2>/dev/null) $(cat "$r31n/.review-reports/r31n/status.txt" 2>/dev/null)"
+# ---- 32 周目の指摘: 差分レビューの周でも、自動で選んだ比較元がリモート追跡の参照なら --base-auto を付けない ----
+# （比較元が前回の SHA に置き換わっても、手元の枝かどうかは元の比較元で決める。誤って付くと、push 済みの履歴まで判定する）
+G init -q --bare -b main "$T/o32.git" >/dev/null 2>&1; G clone -q "$T/o32.git" "$T/r32n" >/dev/null 2>&1
+( cd "$T/r32n" && echo x > a.txt && G add . && G commit -qm init && printf 'K=1\n' > .env && G add -f .env && G commit -qm env && G rm -q .env && G commit -qm rm && P origin main \
+  && git remote set-head origin -a && git checkout -qb feat && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+( cd "$T/r32n" && AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real bash "$RR" --out .review-reports/n1 >/dev/null 2>&1 \
+  && bash "$RG" --escalate false --escalation-done false --report .review-reports/n1/report.md --verdict pass >/dev/null 2>&1 \
+  && echo z > c.txt && G add c.txt && G commit -qm c && AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real bash "$RR" --incremental --out .review-reports/n2 >/dev/null 2>&1 )
+n2="$T/r32n/.review-reports/n2"
+[ "$(sget "$n2/scope.json" scope 2>/dev/null)" = "incremental" ] && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert "error" not in d and ".env" not in d["secret_paths"], d' "$n2/escalation.json" 2>/dev/null \
+  && ok "差分レビューの周でも、元の比較元がリモート追跡の参照なら、push 済みの履歴を判定しない（--base-auto を付けない）" || ng "r32n: $(cat "$n2/scope.json" 2>/dev/null) $(cat "$n2/escalation.json" 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

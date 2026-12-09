@@ -483,8 +483,9 @@ if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
     esc_args=(); [ "$mode" = "local" ] && esc_args+=(--local); [ "$mode" != "local" ] && [ -n "$base" ] && esc_args+=(--base "${base_sha:-$base}")
     # 比較元を自動で選び、それが手元の枝（main・master。リモート追跡でない）なら、そのことを渡す（SHA を渡すと、
     # escalation-check.sh は明示の比較元として扱い、push 前の履歴を上流から見る判定を通らない。31 周目の指摘）
+    # 差分レビューの周は base が前回の SHA に置き換わるので、手元の枝かどうかは元の比較元（full_base）で決める（32 周目の指摘）
     if [ "$mode" != "local" ] && [ -n "$base" ] && [ "$base_given" != 1 ]; then
-      case "$(git -C "$repo_top" rev-parse -q --symbolic-full-name "$base" 2>/dev/null)" in refs/remotes/*) ;; *) esc_args+=(--base-auto) ;; esac
+      case "$(git -C "$repo_top" rev-parse -q --symbolic-full-name "${full_base:-$base}" 2>/dev/null)" in refs/remotes/*) ;; *) esc_args+=(--base-auto) ;; esac
     fi
     # 判定するコミットはレビューする SHA（元の作業ツリーの HEAD が途中で変わっても、判定とレビューの対象をそろえる）
     [ "$mode" != "local" ] && [ -n "$reviewed_sha" ] && esc_args+=(--head "$reviewed_sha")
@@ -1561,6 +1562,8 @@ seal_devin() {
   # 専用は同じユーザーなら戻せる。2026-12-09 の 27 周目の指摘）
   # レビューの Devin を包むプロファイル。許すのは Devin 本体と、シェルから門番の git を通って本物の git に至るまでの
   # プログラム（シェル・門番・門番のパスの検査の python・env・本物の git。どれもリンクとその実体）だけ
+  # devin 本体は sandbox-exec からの最初の起動だけに許す（--launch-exe。許したシェルから、書ける場所に置いた設定
+  # （XDG_CONFIG_HOME・--config）で起動し直させない。32 周目の指摘）
   local sid
   if ! sid="$(devin_sign_id)"; then
     devin_fallback_line "$name" "devin 本体の署名の ID を読めない（codesign）"; eval "dvst_$v=fallback"; return 0
@@ -1578,7 +1581,7 @@ seal_devin() {
     devin_fallback_line "$name" "通信を絞る手元のプロキシを起動できない"; eval "dvst_$v=fallback"; return 0
   fi
   eval "dvpx_$v=\$pxp"
-  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --deny-write "$ws" --deny-write "$d/bin" --deny-write "$d/dvbin" --deny-write "$d/cfg" --exe "$d/dvbin/devin" --exe "$devin_bin" \
+  if ! "$py" -I "$gate_py" devin-sandbox --dst "$d/devin.sb" --write-dir "$d" "${rra[@]}" --proxy-port "$pxp" --signed-id "$sid" --deny-write "$ws" --deny-write "$d/bin" --deny-write "$d/dvbin" --deny-write "$d/cfg" --launch-exe "$d/dvbin/devin" --launch-exe "$devin_bin" \
       $(printf -- '--exe %s ' $DEVIN_SBX_SHELLS) --exe "$d/bin/git" --exe /usr/bin/env --exe "$rg" 2>/dev/null; then
     devin_fallback_line "$name" "sandbox-exec のプロファイルを作れない"; eval "dvst_$v=fallback"; return 0
   fi

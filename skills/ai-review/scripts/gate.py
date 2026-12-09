@@ -447,8 +447,12 @@ _DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.
 # （- High: 0 issues、- Medium: None found、- Low: 0 findings。「no input validation …」のような指摘は集計にしない）
 _DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|zero|no)"
                             r"(?:\s+(?:issues?|problems?|findings?|items?|found|identified|reported|detected))*\.?", re.I)
-# High に寄せる段の語の集計の行（Critical: 1 finding、| P1 | 2 |）
-_DEVIN_HIGH_COUNT = re.compile(r"^[\s*_`|#>-]*(critical|blocker|p0|p1)\b[*_`\])]*\s*[:：|]\s*[*_`]*(\d+)", re.I)
+# High に寄せる段の語の集計の行（Critical: 1 finding、| P1 | 2 |）の頭。後ろが件数だけのときだけ集計の行にする
+# （Critical: 0-length buffer … は指摘の行。32 周目の指摘）
+_DEVIN_HIGH_COUNT_HEAD = re.compile(r"^[\s*_`|#>-]*(critical|blocker|p0|p1)\b[*_`\])]*\s*[:：|]", re.I)
+# 明示の重大度の集計の行（| Severity: High | 0 findings |・- Severity: High: 0 issues）の頭（32 周目の指摘）
+_DEVIN_EXPLICIT_ROW = re.compile(r"^[\s*_`|#>-]*(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
+                                 r"[*_`\])]*\s*[:：|—–-]", re.I)
 _DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
 # 1 行の長さの上限（位置の正規表現が長い行で詰まらないように。指摘の行はこれより十分短い）
 _DEVIN_MAX_LINE = 2000
@@ -459,6 +463,31 @@ _DEVIN_LOC_BARE = re.compile(r"(?<![\w./@+-])([A-Za-z_][\w@+-]*):(\d+)\b")
 
 def _devin_is_summary(tail):
     return bool(_DEVIN_SUMMARY.fullmatch(tail.strip(_DEVIN_SUMMARY_STRIP)))
+
+
+def _devin_row_count(head, l, digits_only):
+    """head（集計の行の頭の正規表現）に当たり、後ろが件数だけの行なら件数。そうでなければ None。
+    digits_only なら、件数が数字のときだけ集計の行にする（none・no は 0 として数えない）"""
+    m = head.match(l)
+    if not m:
+        return None
+    tail = l[m.end():]
+    if not _devin_is_summary(tail):
+        return None
+    d = re.match(r"\d+", tail.strip(_DEVIN_SUMMARY_STRIP))
+    if d:
+        return int(d.group())
+    return None if digits_only else 0
+
+
+def _devin_high_count(l):
+    """Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding・| P1 | 2 |）なら件数、そうでなければ None"""
+    return _devin_row_count(_DEVIN_HIGH_COUNT_HEAD, l, True)
+
+
+def _devin_explicit_count(l):
+    """明示の重大度の集計の行（| Severity: High | 0 findings |）なら件数、そうでなければ None"""
+    return _devin_row_count(_DEVIN_EXPLICIT_ROW, l, False)
 
 
 def devin_line_info(l):
@@ -597,8 +626,8 @@ def devin_levels(text):
             sev, summary, tail = devin_line_info(l)
             if _DEVIN_ANY_HEADING.match(l):
                 fhead = _devin_heading_sev(l)
-            hc = _DEVIN_HIGH_COUNT.match(l)
-            if hc and int(hc.group(2)) > 0:
+            hc = _devin_high_count(l)
+            if hc:
                 # Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding）。フェンスの外では _DEVIN_LOOSE が High にする
                 loose = loose_high = True
                 continue
@@ -629,11 +658,11 @@ def devin_levels(text):
         sev, summary, tail = devin_line_info(l)
         if _DEVIN_ANY_HEADING.match(l):
             head = _devin_heading_sev(l)
-        hc = _DEVIN_HIGH_COUNT.match(l)
-        if hc:
+        hc = _devin_high_count(l)
+        if hc is not None:
             # Critical・Blocker・P0・P1 の集計の行（| P1 | 2 |・Critical: 1 finding）。フェンスの中と同じく、件数が 1 以上なら
             # High、0 なら集計の行として数えない（31 周目の指摘）
-            if int(hc.group(2)) > 0:
+            if hc > 0:
                 loose = loose_high = True
             continue
         if summary:
@@ -670,7 +699,7 @@ def devin_levels(text):
     if not (c["High"] or c["Medium"] or c["Low"] or loose or (none and not unlabeled)):
         # 集計の行（High: 0 issues・| P1 | 0 |）の段の語は数えない（31 周目の指摘）
         def _counted(l):
-            return devin_line_info(l)[1] or _DEVIN_HIGH_COUNT.match(l)
+            return devin_line_info(l)[1] or _devin_high_count(l) is not None or _devin_explicit_count(l) is not None
         if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in outside if not _counted(l[:_DEVIN_MAX_LINE])):
             loose = loose_high = True
     # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
@@ -678,7 +707,13 @@ def devin_levels(text):
     # 段の行も、段の後ろ（1 行にまとめた別の指摘の Risk: High など）を見る（28 周目の指摘）。段の後ろはラベルの形だけ（30 周目）
     def _explicit(l):
         sev, _, tail = devin_line_info(l)
-        return _devin_explicit_high(tail, label_only=True) if sev else _devin_explicit_high(l)
+        if sev:
+            return _devin_explicit_high(tail, label_only=True)
+        # 明示の重大度の集計の行（| Severity: High | 0 findings |）は、件数が 1 以上のときだけ High（32 周目の指摘）
+        ec = _devin_explicit_count(l)
+        if ec is not None:
+            return ec > 0
+        return _devin_explicit_high(l)
     if any(_explicit(l[:_DEVIN_MAX_LINE]) for l in outside + fenced):
         loose = loose_high = True
     c["none"] = none
@@ -1026,10 +1061,16 @@ def _sbx_under(p, top):
 
 
 def cmd_devin_sandbox(a):
-    progs = list(a.exe)
+    progs = list(a.exe) + list(a.launch_exe)
+    if not progs:
+        sys.stderr.write("devin-sandbox: --exe か --launch-exe が要る\n")
+        sys.exit(2)
     if a.with_python:
         progs.append(sys.executable)
-    names = _sbx_paths(progs)
+    # --launch-exe（devin 本体）は、sandbox-exec からの最初の起動だけに許す。許したシェルから、別の設定（XDG_CONFIG_HOME・
+    # --config）で起動し直させない（process-exec の signing-identifier は、起動する側のプロセスの署名を見る。32 周目の指摘）
+    launch = _sbx_paths(a.launch_exe)
+    names = [x for x in _sbx_paths(progs) if x not in launch]
     deny_read = _sbx_paths(a.deny_read)
     allow_read = list(a.allow_read)
     if a.with_python:
@@ -1053,7 +1094,7 @@ def cmd_devin_sandbox(a):
     if a.signed_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", a.signed_id):
         sys.stderr.write("devin-sandbox: 署名の ID に書けない文字がある\n")
         sys.exit(2)
-    for p in names + deny_read + allow_read + allow_file + signed_file + list(a.write_dir) + _sbx_paths(a.write_dir) + \
+    for p in names + launch + deny_read + allow_read + allow_file + signed_file + list(a.write_dir) + _sbx_paths(a.write_dir) + \
             _sbx_paths(a.deny_write):
         if not _sbx_ok(p):
             sys.stderr.write("devin-sandbox: プロファイルに書けない文字を含むパス\n")
@@ -1067,7 +1108,11 @@ def cmd_devin_sandbox(a):
         sys.exit(2)
     lit = " ".join("(literal %s)" % json.dumps(x) for x in names)
     with open(a.dst, "x", encoding="utf-8") as f:
-        f.write("(version 1)\n(allow default)\n(deny process-exec)\n(allow process-exec %s)\n" % lit)
+        f.write("(version 1)\n(allow default)\n(deny process-exec)\n")
+        if names:
+            f.write("(allow process-exec %s)\n" % lit)
+        for x in launch:
+            f.write('(allow process-exec (require-all (literal %s) (signing-identifier "com.apple.sandbox-exec")))\n' % json.dumps(x))
         # LaunchServices・Apple Events でほかのプログラムに起動を頼ませない（launchd が起動するプロセスには process-exec の
         # 拒否が効かず、サンドボックスの外で動く。許した python から ctypes で LSOpen を呼ぶ経路。2026-12-09 の 28 周目の指摘）
         f.write('(deny lsopen)\n(deny appleevent-send)\n'
@@ -2390,7 +2435,8 @@ def main():
     pdc.set_defaults(fn=cmd_devin_cfg)
     psb = sp.add_parser("devin-sandbox")
     psb.add_argument("--dst", required=True)
-    psb.add_argument("--exe", action="append", required=True)
+    psb.add_argument("--exe", action="append", default=[])
+    psb.add_argument("--launch-exe", action="append", default=[])
     psb.add_argument("--with-python", action="store_true")
     psb.add_argument("--write-dir", action="append", default=[])
     psb.add_argument("--deny-read", action="append", default=[])

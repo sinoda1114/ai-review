@@ -1589,5 +1589,61 @@ e31="$( cd "$T/gwr" && "$gw2" diff lnk31 a 2>&1 >/dev/null )"; rc31=$?
 rm -f "$T/gwr/lnk31"
 mkdir -p "$T/gwr/sub31"
 ( cd "$T/gwr/sub31" && "$gw2" log -1 --oneline -- ../a >/dev/null 2>&1 ) && ok "門番の git はサブディレクトリからの作業コピーの中の相対パスを通す" || ng "門番の git が ../a を通さない"
+# ---- 32 周目の指摘 ----
+# escalation-check --local: 追跡済みのファイルが多くても（一覧が環境変数の上限を超えても）、未追跡の複写の判定が失敗しない
+r32a="$T/r32a"; mkdir -p "$r32a" && ( cd "$r32a" && git init -q -b main && printf 'SECRETBODY=eval(1)\n' > .env && G add -f .env \
+  && ld="d/$(printf 'L%.0s' $(seq 1 110))" && mkdir -p "$ld" && for i in $(seq 1 4500); do echo x > "$ld/f$i"; done \
+  && G add . && G commit -qm init && git update-ref refs/remotes/origin/main HEAD && git checkout -qb feat && cp .env plain.txt ) >/dev/null 2>&1
+o32a="$(cd "$r32a" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o32a" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check --local: 追跡済みのファイルが多くても、未追跡の複写の判定が失敗しない" || ng "escalation-check（32 周目 大きなリポジトリ）: $(printf '%s' "$o32a" | head -c 300)"
+# escalation-check: 履歴の git log には --find-copies-harder をかけない（コミットごとに全部のファイルと比べて遅い）。
+# それでも、枝の途中で足して消した、変更していない秘密情報のファイルの複写（中身が同じ）は秘密情報にする
+mkdir -p "$T/fgit32"; printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexec "%s" "$@"\n' "$T/fgit32.log" "$(command -v git)" > "$T/fgit32/git"; chmod +x "$T/fgit32/git"
+r32c="$T/r32c"; mkdir -p "$r32c" && ( cd "$r32c" && git init -q -b main && printf 'SECRETBODY=eval(1)\nA=1\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && cp .env plain.txt && G add plain.txt && G commit -qm cp && G rm -q plain.txt && G commit -qm rm && echo y > b.txt && G add b.txt && G commit -qm b ) >/dev/null 2>&1
+rm -f "$T/fgit32.log"
+o32c="$(cd "$r32c" && PATH="$T/fgit32:$PATH" "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o32c" | no_secret_body plain.txt 2>/dev/null && ok "escalation-check: 枝の途中で足して消した、変更していない秘密情報のファイルの複写も秘密情報にする" || ng "escalation-check（32 周目 履歴の複写）: $o32c"
+! grep -E '^log .*--find-copies-harder|^diff-tree .*--find-copies-harder' "$T/fgit32.log" >/dev/null 2>&1 && [ -s "$T/fgit32.log" ] && ok "escalation-check: 履歴の git log・diff-tree に --find-copies-harder をかけない" || ng "escalation-check（32 周目 履歴の harder）: $(grep -E 'find-copies-harder' "$T/fgit32.log" | head -2)"
+o32d="$(cd "$r32c" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o32d" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "error" not in d and "plain.txt" in d["secret_paths"], d' 2>/dev/null && ok "escalation-check --local: push 前の履歴の、変更していない秘密情報のファイルの複写も秘密情報にする" || ng "escalation-check（32 周目 --local 履歴の複写）: $o32d"
+# escalation-check --local: " で始まる名前の未追跡のファイルも、その名前のまま中身を比べる（hash-object が引用符を外さない）
+r32f="$T/r32f"; mkdir -p "$r32f" && ( cd "$r32f" && git init -q -b main && printf 'SECRETBODY=eval(1)\n' > .env && G add -f .env && G commit -qm init && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && cp .env '"plain"' && echo other > plain ) >/dev/null 2>&1
+o32f="$(cd "$r32f" && "$ESC" --local 2>/dev/null)"
+printf '%s' "$o32f" | no_secret_body '"plain"' 2>/dev/null && ok "escalation-check --local: \" で始まる名前の未追跡の複写も秘密情報にする" || ng "escalation-check（32 周目 引用符の名前）: $o32f"
+# gate: 0 件の集計の行の「Severity: High」は明示の High にしない。件数が 1 以上なら High
+# gate: Critical: の後ろが件数だけでない行（Critical: 0-length …）は集計の行にしない
+out="$(python3 -I - "$here" <<'PY32' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("| Severity: High | 0 findings |\nNo problems found.\n")
+assert v != "block", ("zero-sev-row", v, lv)
+v, lv = gate.devin_verdict("- Severity: High: 0 issues\n- Severity: Medium: 0 issues\nNo problems found.\n")
+assert v != "block", ("zero-sev-list", v, lv)
+v, lv = gate.devin_verdict("| Severity: High | 2 findings |\nNo problems found.\n")
+assert v == "block", ("two-sev-row", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x\nCritical: 0-length buffer at b.c:3 allows overflow\n")
+assert v == "block", ("critical-0-length", v, lv)
+v, lv = gate.devin_verdict("```\nCritical: 0-length buffer at b.c:3 allows overflow\n```\n[Low] a.py:1 x\n")
+assert v == "block", ("critical-0-length-fenced", v, lv)
+v, lv = gate.devin_verdict("| P1 | 0 |\nNo problems found.\n")
+assert v == "pass", ("zero-p1", v, lv)
+v, lv = gate.devin_verdict("Critical: 1 finding\nNo problems found.\n")
+assert v == "block", ("critical-count", v, lv)
+print("ok")
+PY32
+)"
+[ "$out" = "ok" ] && ok "gate: 0 件の集計の行の Severity: High を High にせず、Critical: 0-length … の指摘を集計にしない" || ng "gate（32 周目）: $out"
+# devin-sandbox: --launch-exe のプログラムは、sandbox-exec からの最初の起動だけに許す（シェルから起動し直させない）
+python3 -I "$here/gate.py" devin-sandbox --dst "$T/sb32.sb" --exe /bin/bash --launch-exe /bin/echo >/dev/null 2>&1
+grep -qF '(allow process-exec (require-all (literal "/bin/echo") (signing-identifier "com.apple.sandbox-exec")))' "$T/sb32.sb" 2>/dev/null \
+  && ! grep -E '^\(allow process-exec .*\(literal "/bin/echo"\)' "$T/sb32.sb" | grep -qv 'sandbox-exec' && ok "devin-sandbox: --launch-exe は sandbox-exec からの起動だけに許す" || ng "devin-sandbox（32 周目）: $(cat "$T/sb32.sb" 2>/dev/null | head -5)"
+if [ "$(uname)" = Darwin ] && command -v sandbox-exec >/dev/null 2>&1; then
+  sandbox-exec -f "$T/sb32.sb" /bin/echo direct >/dev/null 2>&1 && ok "devin-sandbox: sandbox-exec からは --launch-exe のプログラムを起動できる" || ng "devin-sandbox: sandbox-exec から起動できない"
+  o32s="$(sandbox-exec -f "$T/sb32.sb" /bin/bash -c 'echo shell-ok; /bin/echo again' 2>/dev/null)"
+  [ "$o32s" = "shell-ok" ] && ok "devin-sandbox: シェルは動くが、シェルから --launch-exe のプログラムを起動し直せない" || ng "devin-sandbox: 起動し直しの実測: [$o32s]"
+else echo "  SKIP sandbox-exec が無いので、起動し直しの実測を飛ばす"; fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
