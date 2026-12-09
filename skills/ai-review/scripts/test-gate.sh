@@ -210,9 +210,9 @@ rm -f escalation-check.sh
 bsha="$(git rev-parse origin/main)"
 AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real bash "$RR" --out .review-reports/r3b --base "$bsha" >/dev/null 2>&1
 [ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("base"))' .review-reports/r3b/escalation.json 2>/dev/null)" = "$bsha" ] && ok "--base を昇格判定にも渡す" || ng "base: $(cat .review-reports/r3b/escalation.json)"
-# 既定の比較元からの追加の判定（escalation-default.json）は、秘密情報のパスを足したら消す（範囲によっては秘密情報の
-# ファイルの行が本文の理由に入る。35 周目の指摘）
-[ ! -e .review-reports/r3b/escalation-default.json ] && [ ! -e .review-reports/r3b/escalation-full.json ] && ok "追加の秘密情報の判定の出力を run に残さない" || ng "追加の判定が残った: $(ls .review-reports/r3b)"
+# 既定の比較元からの追加の判定（escalation-default.json）は、秘密情報のパスだけを書く（範囲によっては秘密情報の
+# ファイルの行が本文の理由に入るので、途中で止まっても run に本文を残さない。35・37 周目の指摘）
+[ ! -e .review-reports/r3b/escalation-full.json ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert set(d) == {"secret_paths"}, d' .review-reports/r3b/escalation-default.json 2>/dev/null && ok "追加の秘密情報の判定は、秘密情報のパスだけを run に書く（本文の理由を書かない）" || ng "追加の判定: $(ls .review-reports/r3b) $(cat .review-reports/r3b/escalation-default.json 2>/dev/null)"
 
 echo "4. 判定表の検査（フィクスチャ）"
 printf 'src/app.js\nsrc/auth/login.js\nREADME.md\n' > "$T/files.txt"
@@ -1994,5 +1994,10 @@ G clone -q "$T/origin.git" "$T/r36a" >/dev/null 2>&1 && ( cd "$T/r36a" && git ch
   && printf 'attrs36\n' > "$T/ign36" && git config core.excludesFile "$T/ign36" && G add f36.bin sub/s.txt && G commit -qm a36 && git config core.attributesFile attrs36 ) >/dev/null 2>&1
 ( cd "$T/r36a/sub" && AI_REVIEW_DRY_RUN=1 bash "$RR" --out "$T/r36a/.review-reports/a36" >/dev/null 2>&1 )
 grep -q '^FALLBACK devin-review -> codex-review (.*filter= がある' "$T/r36a/.review-reports/a36/status.txt" 2>/dev/null && ok "相対パスの core.attributesFile をリポジトリの直下から解決して filter= を見る（サブフォルダから起動しても）" || ng "a36: $(cat "$T/r36a/.review-reports/a36/status.txt" 2>/dev/null)"
+# ---- 37 周目の指摘: --local で未解決の競合があれば、Devin のコピーを作らずに切り替える（git apply は競合の差分を飛ばす） ----
+G clone -q "$T/origin.git" "$T/r37u" >/dev/null 2>&1 && ( cd "$T/r37u" && git checkout -qb side && echo s > a.txt && G commit -qam side && git checkout -qb feat origin/main \
+  && echo f > a.txt && echo t > t37.txt && G add t37.txt && G commit -qam feat && { G merge -q side || true; } && echo m >> t37.txt && echo n > n37.txt && G add n37.txt ) >/dev/null 2>&1
+( cd "$T/r37u" && AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/u37 >/dev/null 2>&1 )
+[ -n "$(git -C "$T/r37u" ls-files -u)" ] && grep -q '^FALLBACK devin-review -> codex-review (.*未解決の競合' "$T/r37u/.review-reports/u37/status.txt" 2>/dev/null && ! grep -q '^started devin' "$T/r37u/.review-reports/u37/status.txt" && ok "--local で未解決の競合があれば Devin を使わずに切り替える" || ng "u37: unmerged=$(git -C "$T/r37u" ls-files -u | wc -l) $(cat "$T/r37u/.review-reports/u37/status.txt" 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

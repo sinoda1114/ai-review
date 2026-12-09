@@ -500,10 +500,20 @@ if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
     fi
   fi
 fi
+# 追加の秘密情報の判定（範囲の違う判定）の出力から、秘密情報のパスだけを残す。範囲が違うと秘密情報のファイルを普通の
+# ファイルとして本文のルールに当て、その行を理由に書くので、本文の理由はディスクに書かない（途中で止まっても run に残さない。
+# 35・37 周目の指摘）。読めない・形が違えば失敗にする（呼び出し側が外部モデルを止める）
+secret_paths_only() {
+  "$py" -I -c 'import json, sys
+d = json.load(sys.stdin)
+if not isinstance(d, dict) or "error" in d or not isinstance(d.get("secret_paths"), list):
+    sys.exit(1)
+json.dump({"secret_paths": d["secret_paths"]}, sys.stdout, ensure_ascii=False)'
+}
 # 差分レビューでも、秘密情報の判定はブランチ全体（merge-base から）で行う。差分の外（前の周）で入った .env などを
 # 見落とすと、そのファイルがある作業場所で Codex を起動してしまう（Codex は差分の外のファイルも読める）
 if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
-  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "${full_base_sha:-$full_base}" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) > "$out/escalation-full.json" 2>> "$status"; then
+  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "${full_base_sha:-$full_base}" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) 2>> "$status" | secret_paths_only > "$out/escalation-full.json"; then
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-full.json" 2>> "$status" ||
       { echo "WARN: ブランチ全体の秘密情報の判定を足せなかった（Codex を起動しない）" >> "$status"; secret_full_failed=1
         "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"; }
@@ -516,7 +526,7 @@ fi
 # 隔離 worktree は HEAD の履歴ごと渡すので、HEAD に近い比較元を渡すと、その手前の push 前のコミットを判定しないまま送る。
 # 2026-12-09 の 29 周目の指摘）。既定の比較元が無いか、判定できなければ外部モデルを止める
 if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
-  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) > "$out/escalation-default.json" 2>> "$status"; then
+  if ( cd "$repo_top" && "$script_dir/escalation-check.sh" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) 2>> "$status" | secret_paths_only > "$out/escalation-default.json"; then
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-default.json" 2>> "$status" ||
       { echo "WARN: 既定の比較元からの秘密情報の判定を足せなかった（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
         "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"; }
@@ -526,9 +536,6 @@ if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$out/escalation.json
     "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"
   fi
 fi
-# 追加の判定の出力は、秘密情報のパスを足したら消す。範囲が違うと秘密情報のファイルを普通のファイルとして本文のルールに当て、
-# その行を理由に書いている（merge-secrets が伏せるのは escalation.json だけ。35 周目の指摘）
-rm -f "$out/escalation-full.json" "$out/escalation-default.json"
 # --local の履歴の判定に使った比較元の merge-base（Devin のコピーの再判定に渡す。コピーには比較元の参照が無いので、渡さないと
 # HEAD の履歴のすべてを見る）。読めなければ空のまま（すべてを見る側に倒す）
 local_hist_base=""
@@ -1416,6 +1423,13 @@ devin_unavailable() {
   [ "$mode" = "local" ] || [ -n "$base" ] || { echo "比較元が見つからない"; return; }
   # 呼び出し元が別の index（GIT_INDEX_FILE）を使っていると、Devin のコピーにステージ済みの変更を同じ形で写せない
   if [ "$mode" = "local" ] && [ -n "${GIT_INDEX_FILE:-}" ]; then echo "GIT_INDEX_FILE が指定されている（Devin のコピーに同じ index を写せない）"; return; fi
+  # --local で未解決の競合があれば使わない（git apply は競合の差分を飛ばして成功し、Devin が競合のファイルの作業内容を
+  # 見ないままレビューを終える。37 周目の指摘）。確かめられなければ使わない
+  if [ "$mode" = "local" ]; then
+    local um
+    um="$("${devin_git[@]}" -C "$repo_top" ls-files -u 2>/dev/null)" || { echo "未解決の競合を確かめられない（git ls-files -u が失敗した）"; return; }
+    [ -z "$um" ] || { echo "未解決の競合がある（Devin のコピーに競合の作業内容を写せない）"; return; }
+  fi
   # 隔離しない（submodule などで元の作業ツリーで動く）ときは、Devin のシェルを利用者の木に近づけない
   [ "$mode" = "local" ] || [ -n "$wt" ] || { echo "隔離した worktree が無い（元の作業ツリーでは Devin を動かさない）"; return; }
   [ -n "$(devin_head)" ] || { echo "レビューする SHA を決められない"; return; }
