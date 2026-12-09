@@ -526,16 +526,29 @@ if not isinstance(d, dict) or "error" in d or not isinstance(d.get("secret_paths
     sys.exit(1)
 json.dump({"secret_paths": d["secret_paths"]}, sys.stdout, ensure_ascii=False)'
 }
+# 秘密情報の判定を足し、本文の理由を伏せる（gate.py merge-secrets）。テストでは失敗させられる
+merge_secrets() {
+  if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ "${AI_REVIEW_DRY_FAIL_MERGE:-0}" = "1" ]; then return 1; fi
+  "$py" -I "$script_dir/gate.py" merge-secrets "$@" 2>> "$status"
+}
+# 本文の理由を伏せるだけ（追加の判定ができなかったとき）。伏せられなければ redact_failed を立てる（伏せる前の判定を
+# escalation.json として置かない。40 周目の指摘）
+redact_failed=0
+redact_only() {
+  merge_secrets --esc "$esc_cur" && return 0
+  redact_failed=1
+  echo "WARN: 本文の理由を伏せられなかった（伏せる前の判定を escalation.json として置かない。外部モデルを起動しない）" >> "$status"
+}
 # 差分レビューでも、秘密情報の判定はブランチ全体（merge-base から）で行う。差分の外（前の周）で入った .env などを
 # 見落とすと、そのファイルがある作業場所で Codex を起動してしまう（Codex は差分の外のファイルも読める）
 if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$esc_cur" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
   if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "${full_base_sha:-$full_base}" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) 2>> "$status" | secret_paths_only > "$out/escalation-full.json"; then
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" --full "$out/escalation-full.json" 2>> "$status" ||
+    merge_secrets --esc "$esc_cur" --full "$out/escalation-full.json" ||
       { echo "WARN: ブランチ全体の秘密情報の判定を足せなかった（Codex を起動しない）" >> "$status"; secret_full_failed=1
-        "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"; }
+        redact_only; }
   else
     echo "WARN: ブランチ全体の秘密情報の判定が失敗した（Codex を起動しない）" >> "$status"; secret_full_failed=1
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"
+    redact_only
   fi
 fi
 # --base を明示したときも、既定の比較元（origin/HEAD など）からの枝の履歴で秘密情報を判定して足す（Devin のコピーと
@@ -543,16 +556,19 @@ fi
 # 2026-12-09 の 29 周目の指摘）。既定の比較元が無いか、判定できなければ外部モデルを止める
 if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$esc_cur" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
   if ( cd "$repo_top" && "$script_dir/escalation-check.sh" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) 2>> "$status" | secret_paths_only > "$out/escalation-default.json"; then
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" --full "$out/escalation-default.json" 2>> "$status" ||
+    merge_secrets --esc "$esc_cur" --full "$out/escalation-default.json" ||
       { echo "WARN: 既定の比較元からの秘密情報の判定を足せなかった（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
-        "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"; }
+        redact_only; }
   else
     # 判定できなければ、狭い範囲の判定が普通のファイルとして書いた本文の理由も伏せる（差分レビューの周と同じ。36 周目の指摘）
     echo "WARN: 既定の比較元からの秘密情報の判定ができない（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"
+    redact_only
   fi
 fi
-if [ "$esc_cur" != "$out/escalation.json" ]; then
+if [ "$esc_cur" != "$out/escalation.json" ] && [ "$redact_failed" = 1 ]; then
+  # 伏せられなかった判定は消す（record は escalation.json が無いと拒み、下の検査は外部モデルを止める）
+  rm -f "$esc_cur"; esc_cur="$out/escalation.json"; secret_full_failed=1
+elif [ "$esc_cur" != "$out/escalation.json" ]; then
   mv "$esc_cur" "$out/escalation.json" 2>> "$status" || { rm -f "$esc_cur"; echo "WARN: escalation.json を置けなかった（record は escalation.json を読めないと拒む）" >> "$status"; }
   esc_cur="$out/escalation.json"
 fi
@@ -881,6 +897,19 @@ codex_guard() {
   sk="$("$gp" -I "$gate_py" codex-skills --config "$codex_real_cfg" 2>/dev/null)" || { printf '%s\n' "${sk:-Codex の設定の skills.config を読めない}"; return 1; }
   printf '%s\n%s\n' "$st" "$sk"
 }
+# 隔離しない branch のレビューで、元の作業ツリーの HEAD がレビューする SHA のままかを確かめる。動いていれば（または読めなければ）
+# UNAVAILABLE の行を書いて 1 を返す。隔離したときと --local は 0。<名前>
+branch_head_same() {
+  [ "$mode" != "local" ] && [ -z "$wt" ] && [ -n "$reviewed_sha" ] || return 0
+  if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ] && [ -n "${AI_REVIEW_DRY_BEFORE_CODEX:-}" ]; then
+    ( cd "$repo_top" && sh -c "$AI_REVIEW_DRY_BEFORE_CODEX" ) >/dev/null 2>&1   # テスト用: Codex の起動の直前に HEAD を動かす
+  fi
+  local now
+  now="$(git -C "$run_cwd" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"
+  [ "$now" = "$reviewed_sha" ] && return 0
+  echo "UNAVAILABLE $1 (codex disabled: 隔離せずに元の作業ツリーで動くが、レビューを始めた後に HEAD が動いた（秘密情報を判定していないコミットを送らない）)" >> "$status"
+  return 1
+}
 start_codex() {
   local name="$1" model="$2"
   # 止めたときは理由に関係なく UNAVAILABLE（gate が未取得の項目にする。1 人だけで PASS にしない）
@@ -916,6 +945,9 @@ start_codex() {
         -c 'shell_environment_policy.inherit="core"' -c 'web_search="disabled"' --ignore-rules --ephemeral --disable apps \
         ${auth[@]+"${auth[@]}"} -o "$out/$name.last"
   else
+    # 隔離しない（元の作業ツリーで動く）とき、Codex はその時点の HEAD を読む。秘密情報の判定はレビューを始めたときの
+    # HEAD（reviewed_sha）なので、HEAD が動いていたら（判定していないコミットを送らないよう）起動しない（40 周目の指摘）
+    if ! branch_head_same "$name"; then return; fi
     [ -n "$base" ] || { echo "base ref not found for codex --base" >> "$status"; }
     # 比較元は、秘密情報の判定に使ったのと同じ SHA を渡す（名前を渡すと、その間の fetch で範囲がずれる）
     run_bg "$name" "$codex_bin" exec review --ignore-user-config --base "${base_sha:-$base}" --skip-git-repo-check \
@@ -1935,6 +1967,8 @@ rerun_one() {
     if [ "$mode" = "local" ]; then
       case "$n" in codex-*) local_codex_recheck "$n" "回し直しの Codex を起動しない" || { fb_fail=1; return 1; } ;; esac
     fi
+    # 隔離しない branch のレビューの回し直しも、HEAD が動いていたら Codex を起動しない（40 周目の指摘）
+    case "$n" in codex-*) branch_head_same "$n" || { fb_fail=1; return 1; } ;; esac
     local retry_cmd=() v
     v="$(vn "$n")"
     eval "retry_cmd=(\"\${cmd_$v[@]}\")"

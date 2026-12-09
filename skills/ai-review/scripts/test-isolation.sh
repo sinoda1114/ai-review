@@ -238,6 +238,12 @@ if G -c protocol.file.allow=always submodule add -q "$T/sub.git" vendor/sub >/de
 run --out "$T/o11"
 [ "$(field "$T/o11" own-review cwd)" = "$(pwd -P)" ] && ok "元の作業ツリーで動く" || ng "隔離してしまった"
 grep -q '^WARN: 初期化済みの submodule' "$T/o11/status.txt" && ok "WARN で残す" || ng "WARN なし"
+  grep -q '^started codex-review' "$T/o11d/status.txt" && ok "隔離しないときも、HEAD が動いていなければ Codex を起動する" || ng "o11d（Codex）: $(cat "$T/o11d/status.txt")"
+  # 隔離しないとき、Codex は元の作業ツリーの HEAD を読む。起動の前に HEAD が動いていたら（判定していないコミットを送らないよう）
+  # 起動しない（40 周目の指摘）
+  AI_REVIEW_DRY_BEFORE_CODEX='git -c user.email=t@t -c user.name=t commit -q --allow-empty -m moved' run --out "$T/o11h"
+  grep -q '^UNAVAILABLE codex-review (.*HEAD' "$T/o11h/status.txt" && ! grep -q '^started codex' "$T/o11h/status.txt" && ok "隔離しないとき、レビューを始めた後に HEAD が動いたら Codex を起動しない" || ng "o11h: $(cat "$T/o11h/status.txt")"
+  [ "$(git log -1 --format=%s)" = "moved" ] && G reset -q --hard HEAD~1
 G reset -q --hard HEAD~1; rm -rf vendor .gitmodules; git config --remove-section submodule.vendor/sub 2>/dev/null; rm -rf .git/modules
 else
   ng "準備: submodule を追加できない"

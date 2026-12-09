@@ -458,11 +458,30 @@ _DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
 _DEVIN_MAX_LINE = 2000
 _DEVIN_LOC = re.compile(r"([\w./@+-]+\.[\w]+|[\w./@+-]+/[\w.@+-]+):(\d+)")
 # 拡張子もスラッシュも無いファイル名（Dockerfile:12、Makefile:3）。上で見つからないときだけ使う
-# 行頭の箇条書き（字下げなし）。段の見出しの下の、位置も段も無い指摘に使う（39 周目の指摘）
-_DEVIN_TOP_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+\S")
+# 箇条書き（字下げを含む）。段の見出しの下の、位置も段も無い指摘に使う（39 周目の指摘）。段の行の子（字下げの深い
+# Suggestion など）は、呼び出し側が _devin_item_indent で外す（40 周目の指摘）
+_DEVIN_TOP_ITEM = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])\s+\S")
 # 「無し」だけの箇条書き（- None・- N/A・- No issues found.・- なし）。見出しの下でも指摘に数えない
-_DEVIN_EMPTY_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+[*_`]*\s*(?:none|n/?a|nothing|no (?:issues|findings|problems)(?: found)?|なし)\.?\s*[*_`]*\s*$", re.I)
+_DEVIN_EMPTY_ITEM = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])\s+[*_`]*\s*(?:none|n/?a|nothing|no (?:issues|findings|problems)(?: found)?|なし)\.?\s*[*_`]*\s*$", re.I)
 _DEVIN_LOC_BARE = re.compile(r"(?<![\w./@+-])([A-Za-z_][\w@+-]*):(\d+)\b")
+
+
+def _devin_indent(l):
+    """行頭の字下げの幅（タブは 4 文字に数える）"""
+    w = 0
+    for ch in l:
+        if ch == " ":
+            w += 1
+        elif ch == "\t":
+            w += 4
+        else:
+            break
+    return w
+
+
+def _devin_child_item(l, parent):
+    """段の見出しの下の箇条書きが、直前の指摘（段の行か、数えた箇条書き。字下げの幅が parent）の子か"""
+    return parent is not None and _devin_indent(l) > parent
 
 
 def _devin_is_summary(tail):
@@ -660,9 +679,11 @@ def devin_levels(text):
     fenced = _devin_fenced(text)
     if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] or _DEVIN_NONE.match(l) for l in outside):
         fhead = None
+        fparent = None   # 直前の指摘の字下げの幅（その子の箇条書きは数えない。40 周目の指摘）
         for l in fenced:
             sev, summary, tail = devin_line_info(l)
             if _DEVIN_ANY_HEADING.match(l):
+                fparent = None
                 fhead = _devin_heading_sev(l)
                 if fhead and _devin_label_count(l) == 0:
                     fhead = None
@@ -691,6 +712,7 @@ def devin_levels(text):
                     loose_high = loose_high or bool(_DEVIN_HIGH_WORD.search(l))  # Critical・Blocker・P0・P1 も High（フェンスの内外で同じ）
                 continue
             if sev:
+                fparent = _devin_indent(l)
                 # 段の行は、位置が無くても数える（フェンスの外では位置の無い [High] も BLOCK なので、フェンスの有無で
                 # 重さを変えない。38 周目の指摘）
                 loose = True
@@ -707,15 +729,19 @@ def devin_levels(text):
                 loose, loose_high = loose or f, loose_high or h
                 if not f:
                     unlabeled = True  # 段の無い path:line の行（外と同じく、段を付け忘れた指摘かもしれない）
-            elif not sev and fhead and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l):
-                # 外と同じく、段の見出しの下の位置の無い箇条書きも数える（39 周目の指摘）
+            elif not sev and fhead and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l) \
+                    and not _devin_child_item(l, fparent):
+                # 外と同じく、段の見出しの下の位置の無い箇条書きも数える（39・40 周目の指摘）
+                fparent = _devin_indent(l)
                 loose = True
                 loose_high = loose_high or fhead == "high"
     head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
+    parent = None  # 直前の指摘（段の行か、数えた箇条書き）の字下げの幅。その子の箇条書きは数えない（40 周目の指摘）
     hcount = {"high": 0, "medium": 0, "low": 0}  # 件数付きの見出しが示す、段ごとの件数の和
     for l in _devin_lines(text):
         sev, summary, tail = devin_line_info(l)
         if _DEVIN_ANY_HEADING.match(l):
+            parent = None
             head = _devin_heading_sev(l)
             if head and _devin_label_count(l) == 0:
                 head = None   # 件数 0 の見出し（## High Severity Findings (0)）は集計で、段に数えない（34 周目の指摘）
@@ -743,6 +769,7 @@ def devin_levels(text):
             continue
         if sev:
             c[sev] += 1
+            parent = _devin_indent(l)
             f, h = _devin_loose_tag(tail)  # 行頭の段の後ろに、別の段の語がある（1 行に複数の指摘をまとめた）
             loose, loose_high = loose or f, loose_high or h
         elif _DEVIN_NONE.match(l):
@@ -766,8 +793,10 @@ def devin_levels(text):
                 # 見出し（### Critical など）の下の位置付きの行は、見出しの段で数える
                 if head:
                     f, h = True, h or head == "high"
-            elif head and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l):
-                # 段の見出しの下の、位置も段も無い行頭の箇条書きも、見出しの段の指摘として数える（読めない形。39 周目の指摘）
+            elif head and _DEVIN_TOP_ITEM.match(l) and not _DEVIN_EMPTY_ITEM.match(l) and not _devin_child_item(l, parent):
+                # 段の見出しの下の、位置も段も無い箇条書き（字下げを含む）も、見出しの段の指摘として数える（読めない形。
+                # 39・40 周目の指摘）。段の行の子（字下げの深い Suggestion など）は数えない
+                parent = _devin_indent(l)
                 f, h = True, h or head == "high"
             loose, loose_high = loose or f, loose_high or h
     # 件数付きの見出しの件数が、その段の行の数より多ければ、残りは読めない形で書かれている（**High Issues (1)** の下の
@@ -1249,6 +1278,11 @@ def cmd_devin_sandbox(a):
                 if a.signed_id:
                     tgt = '(require-all %s (signing-identifier %s))' % (tgt, json.dumps(a.signed_id))
                 f.write('(deny network-outbound)\n(allow network-outbound %s)\n' % tgt)
+                # 名前解決（mDNSResponder）は、上の network-outbound の拒否で UNIX ソケットを断っている（getaddrinfo は
+                # 引けなくなることを sandbox-exec で確かめた）。DNS-SD の mach サービスにも頼ませない（名前に載せて外へ送る
+                # 経路を、ソケット以外の入口でも断つ。40 周目の own-security の指摘）
+                f.write('(deny mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.mDNSResponder")'
+                        ' (global-name "com.apple.mDNSResponderHelper"))\n')
             else:
                 f.write('(deny network-outbound)\n(allow network-outbound (remote tcp "*:443") '
                         '(remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n')
@@ -1684,6 +1718,15 @@ def summarize(run):
             auto_items.append({
                 "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
                 "summary": "捨てた %s の実行（%s）の出力に、段の無い path:line の行がある。生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
+            })
+        elif not found and devin_verdict(text)[0] is None:
+            # 段も位置も「No problems found.」も無い、読めない出力（文章で書いた指摘かもしれない）。DISCARDED の
+            # unreadable と同じく、黙って消さずに原文を確かめさせる（40 周目の指摘）
+            raise_to("must-address")
+            auto_items.append({
+                "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                "summary": "捨てた %s の実行（%s）の出力は、段も位置も「No problems found.」も無く読めなかった。"
+                           "生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
             })
     for name, w in why.items():
         if read(os.path.join(run, name + ".md")).strip():

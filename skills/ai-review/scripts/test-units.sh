@@ -1027,7 +1027,7 @@ python3 -I - "$T/sbx/px.sb" <<'PY' && ok "devin-sandbox: --proxy-port では、�
 import sys
 t = open(sys.argv[1]).read()
 assert "(deny network-outbound)" in t and '(allow network-outbound (remote tcp "localhost:4321"))' in t, t
-assert "*:443" not in t and "mDNSResponder" not in t, t
+assert "*:443" not in t and "/var/run/mDNSResponder" not in t, t
 PY
 rm -f "$T/sbx/px2.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/px2.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" --proxy-port 0 >/dev/null 2>&1 && ng "devin-sandbox: 不正なポートを通した" || ok "devin-sandbox: 不正なプロキシのポートなら作らない"
 # gate devin-sandbox --signed-id（25 回目）: 認証のファイルの読み取りとプロキシへの通信は、その署名の ID のプロセス（devin）だけに許す
@@ -1851,5 +1851,78 @@ print("ok")
 PY39
 )"
 [ "$out" = "ok" ] && ok "gate: High の見出しの下の位置の無い箇条書きを High にし、捨てた読めない出力を MUST-ADDRESS にする" || ng "gate（39 周目）: $out"
+# ---- 40 周目の指摘 ----
+# gate: 段の見出しの下の、字下げした（空白 2 文字・タブ）位置の無い箇条書きも、見出しの段の指摘として数える。
+# 段の行（[Medium] …）の子の箇条書き（Suggestion など）は数えない。フェンスの中も同じ。
+# 捨てた Devin の出力（.failed.md）が読めない形（段も位置も「No problems found.」も無い文章）なら MUST-ADDRESS の項目を付ける
+out="$(python3 -I - "$here" "$T" <<'PY40' 2>&1
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("[Low] a.py:1 typo\n\n### High\n  - Crashes on empty input.\n", "block"),
+    ("[Low] a.py:1 typo\n\n### High\n\t- Crashes on empty input.\n", "block"),
+    ("[Low] a.py:1 typo\n\n### High\n   1. Crashes on empty input.\n", "block"),
+    ("### High\n  - None\n\n### Low\n[Low] a.py:1 typo\n", "must-address"),
+    ("### Medium\n[Medium] a.py:1 race\n  - Suggestion: add a lock.\n", "must-address"),
+    ("### High\n- [Medium] a.py:1 race\n  - Suggestion: add a lock.\n", "must-address"),
+    ("### Medium\n- [Medium] a.py:1 race\n    - Suggestion: add a lock.\n\n### Low\n[Low] b.py:2 naming\n", "must-address"),
+    ("No problems found.\n\n```\n### High\n  - Crashes on empty input.\n```\n", "block"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+for body, want_item in (("The new admin endpoint lacks an authentication check and anyone can call it.\n", True),
+                        ("No problems found.\n", False)):
+    d = os.path.join(sys.argv[2], "d40-%d" % want_item); os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "own-review.md"), "w").write("## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n")
+    open(os.path.join(d, "codex-review.md"), "w").write("No findings.\n")
+    open(os.path.join(d, "status.txt"), "w").write("FALLBACK devin-review -> codex-review (テスト)\nstarted codex-review pid=1\nok codex-review 1 lines\n")
+    open(os.path.join(d, "devin-review.failed.md"), "w").write(body)
+    s = gate.summarize(d)
+    has = any(i["source"] == "discarded:devin-review" for i in s["auto_items"])
+    assert has == want_item, (body, s)
+    if want_item:
+        assert s["floor"] == "must-address", s
+print("ok")
+PY40
+)"
+[ "$out" = "ok" ] && ok "gate: 見出しの下の字下げした箇条書きを数え（段の行の子は数えない）、捨てた読めない出力（.failed.md）に項目を付ける" || ng "gate（40 周目）: $out"
+# escalation-check.sh: 改名は、秘密情報の判定には元の名前も数えるが、規模（max_files）では 1 件と数える（branch・--local）
+r40="$T/r40"; mkdir -p "$r40"
+( cd "$r40" && git init -q -b main && echo x > a.txt && echo y > keep.txt && G add . && G commit -qm init && git checkout -qb feat && G mv a.txt b.txt && G commit -qm mv ) >/dev/null 2>&1
+rules40="$T/rules40.txt"; { grep -v '^max_files' "$here/../escalation-rules.txt"; printf 'max_files 1\n'; } > "$rules40"
+o40b="$(cd "$r40" && bash "$ESC" --base main --rules "$rules40" 2>/dev/null)"
+( cd "$r40" && G mv keep.txt kept.txt ) >/dev/null 2>&1
+o40l="$(cd "$r40" && bash "$ESC" --local --rules "$rules40" 2>/dev/null)"
+python3 -I -c 'import json,sys
+for s in sys.argv[1:]:
+    d = json.loads(s)
+    assert d["files"] == 1 and not any(r.startswith("C:size:files") for r in d["reasons"]), d' "$o40b" "$o40l" 2>/dev/null &&
+  ok "escalation-check: 改名は規模の判定で 1 件と数える（branch・--local）" || ng "改名の件数: $o40b / $o40l"
+# gate devin-sandbox --proxy-port: 名前解決の経路（mDNSResponder の UNIX ソケットと DNS の mach サービス）を断る
+rm -f "$T/sbx/dns.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/dns.sb" --exe "$T/sbx/link" --write-dir "$T/sbx" --proxy-port 9 2>/dev/null
+python3 -I - "$T/sbx/dns.sb" <<'PY' && ok "devin-sandbox --proxy-port: DNS の mach サービス（dnssd・mDNSResponder）を断り、mDNSResponder のソケットを許さない" || ng "devin-sandbox（DNS）: $(cat "$T/sbx/dns.sb" 2>/dev/null)"
+import sys
+s = open(sys.argv[1]).read()
+assert "/var/run/mDNSResponder" not in s, s
+for n in ('"com.apple.dnssd.service"', '"com.apple.mDNSResponder"', '"com.apple.mDNSResponderHelper"'):
+    assert n in s and "(deny mach-lookup" in s, (n, s)
+PY
+# 実機（macOS の sandbox-exec）で、プロキシのポートだけを許したプロファイルの中から外の名前を引けないことを確かめる
+# （外で引けないとき、sandbox-exec が無いときは飛ばす）
+if command -v sandbox-exec >/dev/null 2>&1 && python3 -I -c 'import socket; socket.getaddrinfo("example.com", 443)' >/dev/null 2>&1; then
+  pyx="$(python3 -I -c 'import os,sys; print(os.path.realpath(sys.executable))')"
+  rm -f "$T/sbx/dnsr.sb"; python3 -I "$GP" devin-sandbox --dst "$T/sbx/dnsr.sb" --exe "$pyx" --write-dir "$T/sbx" --proxy-port 9 2>/dev/null
+  r40d="$(sandbox-exec -f "$T/sbx/dnsr.sb" "$pyx" -I -c 'import socket
+for h in ("localhost", "example.com"):
+    try:
+        socket.getaddrinfo(h, 443); print(h, "resolved")
+    except OSError:
+        print(h, "blocked")' 2>&1)"
+  [ "$r40d" = "$(printf 'localhost resolved\nexample.com blocked')" ] && ok "devin-sandbox --proxy-port: 実機で、中から外の名前を引けない（localhost は引ける）" || ng "実機の名前解決: $r40d"
+else
+  echo "  SKIP 実機の名前解決（sandbox-exec が無いか、外の名前を引けない）"
+fi
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

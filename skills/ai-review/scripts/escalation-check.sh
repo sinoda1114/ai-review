@@ -255,6 +255,8 @@ if [ "$mode" = "branch" ]; then
   [ -n "$merge_base" ] || { echo "{\"error\":\"no merge-base with $base\"}"; exit 2; }
   # 改名は元の名前も数える（--no-renames。改名の検出で改名先しか出ないと、改名した秘密情報のファイルを見落とす。29 周目の指摘）
   files="$(names_z diff --no-renames --name-only "$merge_base" "$head")" || git_fail "git diff --name-only"
+  # 規模（max_files）は、改名を 1 件と数える（改名の検出あり。40 周目の指摘）
+  size_files="$(names_z diff -M --name-only "$merge_base" "$head")" || git_fail "git diff -M --name-only"
   pairs_z harder diff "$merge_base" "$head" || git_fail "git diff --name-status"
   # 秘密情報のルールは、枝の途中のコミットで足して消したファイルの名前にも当てる（Devin のコピーと隔離 worktree は
   # 履歴ごと渡すので、最終の差分に無くても git log -p で読める。2026-12-09 の 26 周目の指摘）
@@ -305,6 +307,10 @@ else
     untracked="$(printf '%s\n%s\n' "$untracked" "$(LC_ALL=C tr '\0' '\n' < "$extra_files")" | awk 'NF && !seen[$0]++')"
   fi
   files="$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d')"
+  # 規模（max_files）は、改名を 1 件と数える（改名の検出あり。40 周目の指摘）
+  s_wt="$(names_z diff -M --name-only "$cmp")" || git_fail "git diff -M --name-only HEAD"
+  s_ix="$(names_z diff --cached -M --name-only "$cmp")" || git_fail "git diff --cached -M --name-only HEAD"
+  size_files="$(printf '%s\n%s\n%s\n' "$s_wt" "$s_ix" "$untracked" | awk 'NF && !seen[$0]++')"
   # 未追跡のファイルと、変更した追跡済みのファイル（作業ツリーと index）で、中身が追跡済みのファイル（HEAD か index）と
   # 同じもの（git を通さない mv・cp・上書き）を複写の組にする（複写元が秘密情報なら、下で複写先も秘密情報にする。
   # 変更していない秘密情報のファイルの複写も見る。30・31・33 周目の指摘）
@@ -388,7 +394,7 @@ EOF
   added_count="$(( $( printf '%s\n%s\n' "$ns_ix" "$ns_wt" | awk -F'\t' '$1 ~ /^[0-9]+$/ { if ($1 > m[$3]) m[$3] = $1 } END { s = 0; for (k in m) s += m[k]; print s }') + untracked_count ))"
 fi
 
-file_count="$(printf '%s\n' "$files" | sed '/^$/d' | wc -l | tr -d ' ')"
+file_count="$(printf '%s\n' "$size_files" | sed '/^$/d' | wc -l | tr -d ' ')"
 
 reasons=""
 secret_paths=""
