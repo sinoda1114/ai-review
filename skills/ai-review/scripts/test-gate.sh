@@ -1378,7 +1378,8 @@ mkdv(){ d="$T/dv-$1"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT:
 [ "$(mkdv e 'The change looks fine to me.')" = "must-address parse:devin-review" ] && ok "Devin の出力を読めなければ must-address（parse の自動項目）" || ng "unreadable: $(mkdv e 'x')"
 [ "$(mkdv e2 'I need your permission to run `git status --short && git branch`. Please approve it to continue.')" = "must-address parse:devin-review" ] && ok "シェルを断られて「許可が要る」とだけ返した短い出力も PASS にしない（must-address の parse）" || ng "許可待ちの返答: $(mkdv e2 'I need your permission to run x.')"
 [ "$(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')" = "block parse:devin-review" ] && ok "外が No problems found. でも、フェンスの中の位置付きの [High] は矛盾として重い側に倒す" || ng "fence: $(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')"
-[ "$(mkdv f2 $'```\n[High] example\n```\nNo problems found.')" = "pass " ] && ok "フェンスの中の位置の無い [High]（例のコード）は数えない" || ng "fence2"
+# 38 周目に改めた: フェンスの中の位置の無い [High] も、例に見えても数える（フェンスの有無で重さを変えない）
+[ "$(mkdv f2 $'```\n[High] example\n```\nNo problems found.')" = "block parse:devin-review" ] && ok "フェンスの中の位置の無い [High] も、外の No problems found. と矛盾として重い側に倒す" || ng "fence2: $(mkdv f2 $'```\n[High] example\n```\nNo problems found.')"
 [ "$(mkdv g 'See the [High] item above: dv.js:1')" = "block parse:devin-review" ] && ok "行の途中の [High] は読めない出力として parse の自動項目にし、段は BLOCK にする" || ng "inline: $(mkdv g 'See the [High] item above: dv.js:1')"
 [ "$(mkdv g2 $'[Medium] dv.js:2 x\nThis relates to the [High] issue at dv.js:1.')" = "block parse:devin-review" ] && ok "読める行があっても、段の語が行の途中にあれば parse の自動項目を付ける（High なら BLOCK）" || ng "混在: $(mkdv g2 $'[Medium] dv.js:2 x\nthe [High] issue')"
 [ "$(mkdv g3 $'No problems found.\n- High: 0\n- Medium: 0\n- Low: 0')" = "pass " ] && ok "集計の行（- High: 0）は指摘として数えない" || ng "集計: $(mkdv g3 $'No problems found.\n- High: 0')"
@@ -1999,5 +2000,20 @@ G clone -q "$T/origin.git" "$T/r37u" >/dev/null 2>&1 && ( cd "$T/r37u" && git ch
   && echo f > a.txt && echo t > t37.txt && G add t37.txt && G commit -qam feat && { G merge -q side || true; } && echo m >> t37.txt && echo n > n37.txt && G add n37.txt ) >/dev/null 2>&1
 ( cd "$T/r37u" && AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/u37 >/dev/null 2>&1 )
 [ -n "$(git -C "$T/r37u" ls-files -u)" ] && grep -q '^FALLBACK devin-review -> codex-review (.*未解決の競合' "$T/r37u/.review-reports/u37/status.txt" 2>/dev/null && ! grep -q '^started devin' "$T/r37u/.review-reports/u37/status.txt" && ok "--local で未解決の競合があれば Devin を使わずに切り替える" || ng "u37: unmerged=$(git -C "$T/r37u" ls-files -u | wc -l) $(cat "$T/r37u/.review-reports/u37/status.txt" 2>/dev/null)"
+# ---- 38 周目の指摘: --local の intent-to-add（git add -N -f）の無視されたファイルも、Devin のコピーの git diff に出す ----
+G clone -q "$T/origin.git" "$T/r38i" >/dev/null 2>&1 && ( cd "$T/r38i" && git checkout -qb feat && printf 'ign38.txt\n' > .gitignore && G add .gitignore && G commit -qm ign \
+  && echo secretless > ign38.txt && G add -N -f ign38.txt ) >/dev/null 2>&1
+( cd "$T/r38i" && AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/i38 >/dev/null 2>&1 )
+grep -q '^ok devin-review' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null && grep -q '^diff_names:.* ign38.txt' "$T/r38i/.review-reports/i38/devin-review.md" 2>/dev/null && ok "--local の intent-to-add のファイルも、Devin のコピーの git diff に出る" || ng "i38: $(grep -E 'devin|FALLBACK' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null) $(grep diff_names "$T/r38i/.review-reports/i38/devin-review.md" 2>/dev/null)"
+# ---- 38 周目の指摘: 追加の秘密情報の判定の途中で止められても、本文の理由を伏せる前の昇格判定を escalation.json として残さない ----
+mkdir -p "$T/fpy38"; realpy38="$(command -v python3)"
+printf '#!/bin/sh\ncase "$*" in *secret_paths*) : > "%s/py38-wait"; sleep 6 ;; esac\nexec "%s" "$@"\n' "$T" "$realpy38" > "$T/fpy38/python3"; chmod +x "$T/fpy38/python3"
+G clone -q "$T/origin.git" "$T/r38s" >/dev/null 2>&1 && ( cd "$T/r38s" && git checkout -qb feat && printf 'x = 1\nSECRETBODY=eval(1)\n' > p38.py && G add p38.py && G commit -qm p38 ) >/dev/null 2>&1
+rm -f "$T/py38-wait"
+( cd "$T/r38s" && PATH="$T/fpy38:$PATH" AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_ESCALATION=real exec bash "$RR" --out .review-reports/s38 --base "$(git -C "$T/r38s" rev-parse origin/main)" >/dev/null 2>&1 ) & rp38=$!
+for _ in $(seq 1 100); do [ -e "$T/py38-wait" ] && break; sleep 0.1; done
+kill -TERM "$rp38" 2>/dev/null; wait "$rp38" 2>/dev/null
+o38="$T/r38s/.review-reports/s38"
+[ -e "$T/py38-wait" ] && ! grep -qs SECRETBODY "$o38/escalation.json" && [ -z "$(ls "$o38" 2>/dev/null | grep '^escalation.json.tmp')" ] && ok "追加の判定の途中で止められても、伏せる前の昇格判定（本文の理由）を run に残さない" || ng "s38: waited=$([ -e "$T/py38-wait" ] && echo y) $(ls "$o38" 2>/dev/null | tr '\n' ' ') $(cat "$o38/escalation.json" 2>/dev/null)"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

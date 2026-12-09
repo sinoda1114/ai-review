@@ -647,8 +647,9 @@ if gate.devin_verdict(fenced)[0] != "block":
     bad.append(("fenced verdict", gate.devin_verdict(fenced)[0]))
 if not gate.devin_findings(fenced):
     bad.append("fenced findings")
-# フェンスの外に読める行があれば、フェンスの中（例のコード）は読まない
-if gate.devin_verdict("No problems found.\n```\n[High] example\n```")[0] != "pass":
+# フェンスの外に読める行があっても、フェンスの中の段の行は位置が無くても数える（例に見えても、フェンスの有無で
+# 重さを変えない。38 周目の指摘で、以前の「例のコードとして読まない」を改めた）
+if gate.devin_verdict("No problems found.\n```\n[High] example\n```")[0] != "block":
     bad.append("fence example")
 # Devin のコピーの絶対パスはリポジトリからの相対パスにする
 p = gate._repo_path("/var/x/ai-review-devin.123.AbC/ai-review-copy.123.devin-review/.github/workflows/b.yml")
@@ -952,7 +953,7 @@ bad = []
 for t, w in [("No problems found.\n```\n[High] app.py:3 SQL injection\n```", "block"),
              ("[Low] a.py:1 typo\n```\n### Critical\n- b.py:2 SQL injection\n```", "block"),
              ("[Medium] a.py:1 race\n```text\n~~~\n[High] b.py:2 SQL injection\n```", "block"),
-             ("No problems found.\n```\n[High] example\n```", "pass")]:
+             ("No problems found.\n```\n[High] example\n```", "block")]:   # 38 周目に pass から改めた
     v = gate.devin_verdict(t)[0]
     if v != w:
         bad.append((t, v, w))
@@ -1806,5 +1807,21 @@ print("ok")
 PY36
 )"
 [ "$out" = "ok" ] && ok "gate: フェンスの中の件数付きの High の見出しも High にする（件数 0 は数えない）" || ng "gate（36 周目 フェンスの見出し）: $out"
+# ---- 38 周目の指摘 ----
+# gate: フェンスの外に「No problems found.」か段の行があり、フェンスの中に位置の無い [High] があれば High
+out="$(python3 -I - "$here" <<'PY38' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+v, lv = gate.devin_verdict("No problems found.\n\n```\n[High] SQL injection in the login handler.\n```\n")
+assert v == "block", ("fenced-high-none", v, lv)
+v, lv = gate.devin_verdict("[Low] a.py:1 x\n\n```\n[High] SQL injection in the login handler.\n```\n")
+assert v == "block", ("fenced-high-low", v, lv)
+v, lv = gate.devin_verdict("No problems found.\n\n```\n[Medium] missing check.\n```\n")
+assert v is None, ("fenced-medium-none", v, lv)
+print("ok")
+PY38
+)"
+[ "$out" = "ok" ] && ok "gate: フェンスの中の位置の無い段の行も数える（[High] は High）" || ng "gate（38 周目 フェンスの位置の無い段）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

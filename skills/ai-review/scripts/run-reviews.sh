@@ -295,6 +295,8 @@ on_signal() {
     kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (中断。SIGTERM から 2 秒たっても残っていた)" >> "$status"
   done
   [ -n "${retry_pid:-}" ] && kill -KILL "$retry_pid" 2>/dev/null
+  # 本文の理由を伏せる前の昇格判定の一時ファイルを残さない（38 周目の指摘）
+  [ -n "${out:-}" ] && rm -f "$out"/escalation.json.tmp.* 2>/dev/null
   cleanup_all; exit "$rc"
 }
 # Devin の一時フォルダ（HOME・設定・認証へのリンク・TMPDIR。レビュアーごと）と、Devin 専用の使い捨てのコピー（取り込んだ専用のリポジトリ）。
@@ -473,6 +475,7 @@ if [ -n "$local_hp" ]; then
   echo "WARN: このリポジトリには core.hooksPath=${local_hp} が設定されていて、グローバルの pre-push ゲートが動かない（レビューの結果を記録しても push は止まらない）。消すか、そこに pre-push を置く" >> "$status"
 fi
 # 昇格判定（escalation.json）を作る。record は branch の記録にこれを必須にし、下限として使う。
+esc_cur="$out/escalation.json"   # 追加の判定を当てる昇格判定のファイル（狭い範囲の判定は、伏せるまで一時ファイルに置く）
 # 通常の実行（--deep を含む）は毎回作り直す（--out を使い回したとき、前の差分の判定を使わない）。
 # --security は同じ run に足すものなので、あればそのまま使う。比較元はレビューと同じものを渡す。
 if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
@@ -494,7 +497,13 @@ if [ $security -eq 0 ] || [ ! -s "$out/escalation.json" ]; then
     rm -f "$out"/escalation.json.tmp.* 2>/dev/null   # 前に中断した実行の残り
     et="$(mktemp "$out/escalation.json.tmp.XXXXXX" 2>/dev/null)" || { et=""; echo "WARN: $out に一時ファイルを作れない（escalation-check.sh を動かしていない）" >> "$status"; }   # 名前を予測できない一時ファイル
     if [ -n "$et" ] && ( cd "$repo_top" && "$script_dir/escalation-check.sh" ${esc_args[@]+"${esc_args[@]}"} ) > "$et" 2>> "$status"; then
-      mv "$et" "$out/escalation.json" 2>> "$status" || { rm -f "$et"; echo "WARN: escalation.json を置けなかった（record は escalation.json を読めないと拒む）" >> "$status"; }
+      if { [ -n "${since:-}" ] && [ -n "${full_base:-}" ]; } || { [ "$mode" != "local" ] && [ "$base_given" = 1 ]; }; then
+        # 範囲を狭めた判定は、下の追加の判定で本文の理由を伏せてから escalation.json として置く（伏せる前の中身を
+        # その名前で残さない。途中で止まれば一時ファイルは中断の処理が消す。38 周目の指摘）
+        esc_cur="$et"
+      else
+        mv "$et" "$out/escalation.json" 2>> "$status" || { rm -f "$et"; echo "WARN: escalation.json を置けなかった（record は escalation.json を読めないと拒む）" >> "$status"; }
+      fi
     else
       [ -z "$et" ] || { rm -f "$et"; echo "WARN: escalation-check.sh が失敗した（record は escalation.json を読めないと拒む）" >> "$status"; }
     fi
@@ -512,29 +521,33 @@ json.dump({"secret_paths": d["secret_paths"]}, sys.stdout, ensure_ascii=False)'
 }
 # 差分レビューでも、秘密情報の判定はブランチ全体（merge-base から）で行う。差分の外（前の周）で入った .env などを
 # 見落とすと、そのファイルがある作業場所で Codex を起動してしまう（Codex は差分の外のファイルも読める）
-if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
+if [ -n "${since:-}" ] && [ -n "${full_base:-}" ] && [ -s "$esc_cur" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
   if ( cd "$repo_top" && "$script_dir/escalation-check.sh" --base "${full_base_sha:-$full_base}" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) 2>> "$status" | secret_paths_only > "$out/escalation-full.json"; then
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-full.json" 2>> "$status" ||
+    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" --full "$out/escalation-full.json" 2>> "$status" ||
       { echo "WARN: ブランチ全体の秘密情報の判定を足せなかった（Codex を起動しない）" >> "$status"; secret_full_failed=1
-        "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"; }
+        "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"; }
   else
     echo "WARN: ブランチ全体の秘密情報の判定が失敗した（Codex を起動しない）" >> "$status"; secret_full_failed=1
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"
+    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"
   fi
 fi
 # --base を明示したときも、既定の比較元（origin/HEAD など）からの枝の履歴で秘密情報を判定して足す（Devin のコピーと
 # 隔離 worktree は HEAD の履歴ごと渡すので、HEAD に近い比較元を渡すと、その手前の push 前のコミットを判定しないまま送る。
 # 2026-12-09 の 29 周目の指摘）。既定の比較元が無いか、判定できなければ外部モデルを止める
-if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$out/escalation.json" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
+if [ "$mode" != "local" ] && [ "$base_given" = 1 ] && [ -s "$esc_cur" ] && [ "${AI_REVIEW_DRY_RUN:-0}" != "1" -o "${AI_REVIEW_DRY_ESCALATION:-}" = "real" ]; then
   if ( cd "$repo_top" && "$script_dir/escalation-check.sh" ${reviewed_sha:+--head "$reviewed_sha"} --no-size ) 2>> "$status" | secret_paths_only > "$out/escalation-default.json"; then
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" --full "$out/escalation-default.json" 2>> "$status" ||
+    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" --full "$out/escalation-default.json" 2>> "$status" ||
       { echo "WARN: 既定の比較元からの秘密情報の判定を足せなかった（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
-        "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"; }
+        "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"; }
   else
     # 判定できなければ、狭い範囲の判定が普通のファイルとして書いた本文の理由も伏せる（差分レビューの周と同じ。36 周目の指摘）
     echo "WARN: 既定の比較元からの秘密情報の判定ができない（外部モデルを起動しない）" >> "$status"; secret_full_failed=1
-    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$out/escalation.json" 2>> "$status"
+    "$py" -I "$script_dir/gate.py" merge-secrets --esc "$esc_cur" 2>> "$status"
   fi
+fi
+if [ "$esc_cur" != "$out/escalation.json" ]; then
+  mv "$esc_cur" "$out/escalation.json" 2>> "$status" || { rm -f "$esc_cur"; echo "WARN: escalation.json を置けなかった（record は escalation.json を読めないと拒む）" >> "$status"; }
+  esc_cur="$out/escalation.json"
 fi
 # --local の履歴の判定に使った比較元の merge-base（Devin のコピーの再判定に渡す。コピーには比較元の参照が無いので、渡さないと
 # HEAD の履歴のすべてを見る）。読めなければ空のまま（すべてを見る側に倒す）
@@ -641,6 +654,7 @@ dry_write() {
       # テスト用: コピーが元のオブジェクトを借りていないか（alternates）と、レビューしない ref だけにあるコミットを持たないか
       echo "alternates: $([ -e "$(git rev-parse --git-dir 2>/dev/null)/objects/info/alternates" ] && echo yes || echo no)"
       echo "fetch_head: $([ -e "$(git rev-parse --git-dir 2>/dev/null)/FETCH_HEAD" ] && echo yes || echo no)"
+      echo "diff_names: $(git -c core.quotePath=false diff --name-only HEAD 2>/dev/null | tr '\n' ' ')"
       [ -n "${AI_REVIEW_DRY_PROBE_SHA:-}" ] && echo "probe: $(git cat-file -e "${AI_REVIEW_DRY_PROBE_SHA}^{commit}" 2>/dev/null && echo present || echo absent)" ;;
     esac
     case "$name" in
@@ -1090,6 +1104,12 @@ devin_make_copy() {
     fi
     if [ -s "$d/worktree.patch" ]; then
       "${devin_git[@]}" -C "$ws" apply --whitespace=nowarn "$d/worktree.patch" >/dev/null 2>>"$log" || return 1
+    fi
+    # intent-to-add（git add -N）のファイルも、コピーの index に同じく入れる（作業ツリーの差分の新規のファイルがそれに当たる。
+    # 入れないと、無視の規則に当たるファイルはコピーで無視された未追跡になり、git status にも git diff にも出ない。38 周目の指摘）
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --name-only --no-renames --diff-filter=A -z > "$d/ita.lst" 2>>"$log" || return 1
+    if [ -s "$d/ita.lst" ]; then
+      "${devin_git[@]}" --literal-pathspecs -C "$ws" add -N -f --pathspec-from-file="$d/ita.lst" --pathspec-file-nul >/dev/null 2>>"$log" || return 1
     fi
     # 未追跡（ignore されていないもの）を写す。リンク・出力置き場（.review-reports と、解決した --out）は写さない
     top_p="$(cd "$repo_top" && pwd -P)"

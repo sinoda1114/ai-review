@@ -686,7 +686,9 @@ def devin_levels(text):
                     loose = True
                     loose_high = loose_high or bool(_DEVIN_HIGH_WORD.search(l))  # Critical・Blocker・P0・P1 も High（フェンスの内外で同じ）
                 continue
-            if sev and devin_loc(l, tail)[1] is not None:
+            if sev:
+                # 段の行は、位置が無くても数える（フェンスの外では位置の無い [High] も BLOCK なので、フェンスの有無で
+                # 重さを変えない。38 周目の指摘）
                 loose = True
                 loose_high = loose_high or sev == "High"
                 f, h = _devin_loose_tag(tail)   # 段の行の後半の別の段も、外と同じく数える
