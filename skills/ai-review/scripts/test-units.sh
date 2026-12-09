@@ -2024,5 +2024,34 @@ done
 c1="$(printf '[High] a.py:1 leaks the session token\n' > "$T/dc42a.md"; python3 "$GP" devin-count --file "$T/dc42a.md")"
 c0="$(printf '[Low] a.py:1 typo in the message\n' > "$T/dc42b.md"; python3 "$GP" devin-count --file "$T/dc42b.md")"
 case "$c1|$c0" in *" security=1|"*" security=0") ok "devin-count: 本文のセキュリティの語の有無を security= で出す（本文は出さない）" ;; *) ng "devin-count: $c1 / $c0" ;; esac
+# ---- 43 周目の指摘 ----
+# gate: 段の語だけの見出し（## High:・**High**・High:）は具体的な指摘にしない（下の中身で数える）。Medium・Low の
+# まとまりの見出しの下の、位置も段も無い箇条書きも、読めない形の指摘として数える（「No problems found.」で PASS にしない）
+out="$(python3 -I - "$here" <<'PY43' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("## High:\n- None.\n\nNo problems found.\n", "pass", 0),
+    ("**High**\n- None.\n\nNo problems found.\n", "pass", 0),
+    ("High:\n- None.\nNo problems found.\n", "pass", 0),
+    ("**High:**\n- None.\n\n[Low] a.py:1 typo\n", "must-address", 1),
+    ("**Medium Findings**\n- The cache is never invalidated\n\nNo problems found.\n", None, 0),
+    ("**Low Issues**\n- Typo in the log message\n\nNo problems found.\n", None, 0),
+    ("## Medium\n- The cache is never invalidated\n\nNo problems found.\n", None, 0),
+    ("**Medium Findings**\n- None.\n\nNo problems found.\n", "pass", 0),
+    ("**High**\n- Missing authentication on the admin route\n", "block", 0),
+    ("**High**\nThe admin route lacks an authentication check.\n", "block", 0),
+    ("[High]\nThe admin route lacks an authentication check.\n", "block", 1),
+    ("**High:** a.py:3 missing auth\n", "block", 1),
+]
+for text, want, nf in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+    assert len(gate.devin_findings(text)) == nf, (text, gate.devin_findings(text))
+print("ok")
+PY43
+)"
+[ "$out" = "ok" ] && ok "gate: 段の語だけの見出しは指摘にせず、Medium・Low の見出しの下の位置の無い箇条書きも数える" || ng "gate（43 周目 見出し）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -1485,6 +1485,18 @@ devin_unavailable() {
   [ "$mode" = "local" ] || [ -n "$base" ] || { echo "比較元が見つからない"; return; }
   # 呼び出し元が別の index（GIT_INDEX_FILE）を使っていると、Devin のコピーにステージ済みの変更を同じ形で写せない
   if [ "$mode" = "local" ] && [ -n "${GIT_INDEX_FILE:-}" ]; then echo "GIT_INDEX_FILE が指定されている（Devin のコピーに同じ index を写せない）"; return; fi
+  # 呼び出し元が環境変数で別の git のディレクトリ・オブジェクトを指していると、Devin のコピーを作る git（env -i）は
+  # 作業ツリーの側の HEAD・index・オブジェクトを読み、判定した差分と違うものを Devin に渡しうる（43 周目の指摘）。
+  # オブジェクトの置き場の指定があるか、git のディレクトリが食い違えば使わない
+  if [ -n "${GIT_OBJECT_DIRECTORY:-}" ] || [ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]; then
+    echo "GIT_OBJECT_DIRECTORY か GIT_ALTERNATE_OBJECT_DIRECTORIES が指定されている（Devin のコピーに同じオブジェクトを写せない）"; return
+  fi
+  local gd_caller gd_devin
+  gd_caller="$(git rev-parse --absolute-git-dir 2>/dev/null)"
+  gd_devin="$("${devin_git[@]}" -C "$repo_top" rev-parse --absolute-git-dir 2>/dev/null)"
+  if [ -z "$gd_caller" ] || [ "$gd_caller" != "$gd_devin" ]; then
+    echo "呼び出し元の git のディレクトリ（GIT_DIR など）が、作業ツリーの git のディレクトリと違う（Devin のコピーに同じ HEAD・index を写せない）"; return
+  fi
   # --local で未解決の競合があれば使わない（git apply は競合の差分を飛ばして成功し、Devin が競合のファイルの作業内容を
   # 見ないままレビューを終える。37 周目の指摘）。確かめられなければ使わない
   if [ "$mode" = "local" ]; then
@@ -1903,7 +1915,7 @@ run_t0="$(date +%s)"; elapsed=0; rc_all=0; timed_out=""; failed=""
 is_timed_out() { case " $timed_out " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 is_failed() { case " $failed " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 wait_group() {
-  local gp="$1" gn="$2" alive p n i lim t0 ta v now sd
+  local gp="$1" gn="$2" alive p n i lim t0 ta v now sd do_
   while :; do
     alive=0; now="$(date +%s)"; set -- $gp; i=1
     for n in $gn; do
@@ -1914,13 +1926,20 @@ wait_group() {
             reap_devin_pg "$p"
             # 終わった Devin は、ほかのレビュアーを待たずにその場で確かめ、使えなければ切り替え先をすぐ起動して
             # この組で続けて待つ（42 周目の指摘）
-            eval "sd=\${settled_$v:-}"
+            # その場で確かめるのは、失敗・タイムアウト・空の出力のときだけ（軽い確かめで切り替えが決まる）。結果を使えそうな
+            # ときの作業コピーのハッシュの比較は、組の全員が終わった後に回す（その間、ほかのレビュアーの上限の時間を
+            # 見張れなくなるため。43 周目の指摘）
+            eval "sd=\${waited_$v:-}"
             if [ -z "$sd" ]; then
-              eval "settled_$v=1"
+              eval "waited_$v=1"
               wait "$p" 2>/dev/null || failed="$failed $n"
-              devin_settle "$n" "$p"
-              if [ -n "$(printf '%s' "$settle_new_n" | tr -d '[:space:]')" ]; then
-                gp="$gp $settle_new_p"; gn="$gn $settle_new_n"; alive=1
+              eval "do_=\${dvo_$v:-}"
+              if is_failed "$n" || is_timed_out "$n" || ! grep -q '[^[:space:]]' "${do_:-/nonexistent}/$n.md" 2>/dev/null; then
+                eval "settled_$v=1"
+                devin_settle "$n" "$p"
+                if [ -n "$(printf '%s' "$settle_new_n" | tr -d '[:space:]')" ]; then
+                  gp="$gp $settle_new_p"; gn="$gn $settle_new_n"; alive=1
+                fi
               fi
             fi ;;
         esac
@@ -1953,7 +1972,9 @@ wait_group() {
     eval "p=\${$i}"; i=$((i + 1))
     eval "sd=\${settled_$(vn "$n"):-}"
     [ -n "$sd" ] && continue   # 確かめた Devin は、終わったときに待ち終えている
-    if wait "$p" 2>/dev/null; then :; else failed="$failed $n"; fi
+    eval "sd=\${waited_$(vn "$n"):-}"
+    if [ -n "$sd" ]; then :   # 終わりを見た Devin は待ち終えている（確かめは下で行う）
+    elif wait "$p" 2>/dev/null; then :; else failed="$failed $n"; fi
     case "$n" in
       devin-*)
         # 上の見回りで終わりを見なかった Devin（SIGKILL で止めた直後に組の全員が終わったなど）も、ここで確かめる

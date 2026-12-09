@@ -615,7 +615,11 @@ def _devin_explicit_count(l):
 
 
 def devin_line_info(l):
-    """行頭の段を読む。(段 or None, 集計の行か, 段の後ろの残り) を返す"""
+    """行頭の段を読む。(段 or None, 集計の行か, 段の後ろの残り) を返す。
+    段の語だけの見出し（## High:・**High**・High:）は指摘ではなく、まとまりの見出しとして扱う（下の中身で数える。
+    「- None.」だけの High の見出しを、具体的な High の指摘にしない。43 周目の指摘）"""
+    if _devin_group_label(l):
+        return None, False, l
     m = _DEVIN_CELL.match(l)
     if m:
         tail = l[m.end():]
@@ -818,6 +822,7 @@ def devin_levels(text):
                 loose = True
                 loose_high = loose_high or fhead == "high"
     head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
+    ghead = None  # 直前のまとまりの見出し（# の無い **Medium Findings** など）の段。位置の無い箇条書きにだけ使う
     parent = None  # 直前の指摘（段の行か、数えた箇条書き）の字下げの幅。その子の箇条書きは数えない（40 周目の指摘）
     hcount = {"high": 0, "medium": 0, "low": 0}  # 件数付きの見出しが示す、段ごとの件数の和
     for l in _devin_lines(text):
@@ -825,6 +830,7 @@ def devin_levels(text):
         if _DEVIN_ANY_HEADING.match(l):
             parent = None
             head = _devin_heading_sev(l)
+            ghead = None
             if head and _devin_label_count(l) == 0:
                 head = None   # 件数 0 の見出し（## High Severity Findings (0)）は集計で、段に数えない（34 周目の指摘）
                 continue
@@ -858,9 +864,11 @@ def devin_levels(text):
             none = True
         elif _devin_group_label(l):
             # **High Issues** のような # の無いまとまりの見出し。High なら次の位置付きの行を High にし、Medium・Low なら
-            # High のまとまりを終える（33 周目の指摘）。字下げの基準も戻す（41 周目の指摘）
+            # High のまとまりを終える（33 周目の指摘）。字下げの基準も戻す（41 周目の指摘）。Medium・Low の下の、位置も段も
+            # 無い箇条書きは、その段の読めない形の指摘として数える（ghead。43 周目の指摘）
             parent = None
             head = "high" if _devin_group_label(l) == "high" and _devin_label_count(l) != 0 else None
+            ghead = _devin_group_label(l) if _devin_label_count(l) != 0 else None
             if _devin_group_label(l) in hcount and _devin_label_count(l) and not _DEVIN_ANY_HEADING.match(l):  # # の見出しは上で数えた
                 hcount[_devin_group_label(l)] += _devin_label_count(l)   # **High Issues (1)** の件数（35 周目の指摘）
         else:
@@ -876,7 +884,7 @@ def devin_levels(text):
                 # 見出し（### Critical など）の下の位置付きの行は、見出しの段で数える
                 if head:
                     f, h = True, h or head == "high"
-            elif head and _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) and not _devin_child_item(l, parent):
+            elif (head or ghead) and _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) and not _devin_child_item(l, parent):
                 # 段の見出しの下の、位置も段も無い箇条書き（字下げを含む）も、見出しの段の指摘として数える（読めない形。
                 # 39・40 周目の指摘）。段の行の子（字下げの深い Suggestion など）は数えない
                 parent = _devin_indent(l)
