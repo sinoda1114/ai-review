@@ -248,11 +248,15 @@ cleanup_wt() {
   wt=""
 }
 in_devin_pgs() { case " ${devin_pgs:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-kill_rev() {  # <signal> <pid> <name>。Devin はプロセスグループごと（まだ止めていないグループだけ）
+# 早めに待ち終えた（回収した）Devin か。回収した PID は空いていて、別のプロセスに使い回されうる（51 周目の指摘）。<name>
+reaped_rev() { case "$1" in devin-*) eval "[ -n \"\${waited_$(vn "$1"):-}\" ]" ;; *) return 1 ;; esac; }
+kill_rev() {  # <signal> <pid> <name>。Devin はプロセスグループごと（まだ止めていないグループだけ）。回収した Devin には送らない
+  reaped_rev "$3" && return 0
   case "$3" in devin-*) in_devin_pgs "$2" && kill -s "$1" -- "-$2" 2>/dev/null ;; esac
   kill -s "$1" "$2" 2>/dev/null
 }
-alive_rev() {  # <pid> <name>
+alive_rev() {  # <pid> <name>。回収した Devin は生きているとみなさない
+  reaped_rev "$2" && return 1
   case "$2" in devin-*) in_devin_pgs "$1" && kill -0 -- "-$1" 2>/dev/null && return 0 ;; esac
   kill -0 "$1" 2>/dev/null
 }
@@ -1954,7 +1958,9 @@ wait_group() {
     alive=0; now="$(date +%s)"; set -- $gp; i=1
     for n in $gn; do
       eval "p=\${$i}"; i=$((i + 1)); v="$(vn "$n")"
-      if ! kill -0 "$p" 2>/dev/null; then
+      # 回収した Devin は終わったものとして扱う（空いた PID を kill -0 で尋ねない）
+      eval "sd=\${waited_$v:-}"
+      if [ -n "$sd" ] || ! kill -0 "$p" 2>/dev/null; then
         case "$n" in
           devin-*)
             reap_devin_pg "$p"

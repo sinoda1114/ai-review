@@ -1447,5 +1447,44 @@ if [ "$(uname)" = Darwin ] && command -v sandbox-exec >/dev/null 2>&1 && command
     else [ ! -e "$T/sb50/w/m1" ] && [ -n "$v50" ] && ok "sandbox-exec: 書ける場所の dylib は、許した git に差し込めない（git そのものは動く）" || ng "sandbox-exec（50 周目）: m1=$([ -e "$T/sb50/w/m1" ] && echo yes) v=$v50"; fi
   else echo "  SKIP clang で dylib を作れない"; fi
 else echo "  SKIP sandbox-exec か clang が無い"; fi
+# ---- 51 周目の指摘 ----
+# escalation-check: 補助の C の照合が失敗しても、元のロケールで当たった秘密情報の名前を捨てない（rule_grep は出た行を出す）
+o51a="$( fn="$(sed -n '/^rule_grep() {$/,/^}$/p' "$ESC")"; eval "$fn"; _user_lc_set=1; _user_lc=en_US.UTF-8; export LC_ALL=C
+  mkdir -p "$T/u51bin"; printf '#!/bin/bash\n[ "${LC_ALL:-}" = C ] && exit 2\nexec /usr/bin/grep "$@"\n' > "$T/u51bin/grep"; chmod +x "$T/u51bin/grep"
+  printf 'clé.txt\nkeep.txt\n' | PATH="$T/u51bin:$PATH" rule_grep -iE -- 'CLÉ\.txt$'; echo "rc=$?" )"
+[ "$o51a" = "$(printf 'clé.txt\nrc=2')" ] && ok "rule_grep: C の照合が失敗しても、元のロケールの一致を出す（終了コードは 2）" || ng "rule_grep（51 周目）: $o51a"
+# escalation-check: secret_exempt は、元のロケールか C のどちらかで当たれば外す（UTF-8 として正しい名前は元のロケールで、
+# 不正なバイトの名前は C で当てる。和集合で残すと、CLÉ の除外が clé に効かない。51 周目の指摘）
+r51="$T/r51"; mkdir -p "$r51" && ( cd "$r51" && git init -q -b main && echo x > a && G add . && G commit -qm i && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && b="$(printf 'K=v\n' | git hash-object -w --stdin)" \
+  && git update-index --add --cacheinfo "100644,$b,clé.secret" && git update-index --add --cacheinfo "100644,$b,other.secret" && G commit -qm s ) >/dev/null 2>&1
+{ grep -v '^secret' "$here/../escalation-rules.txt"; printf 'secret \\.secret$\nsecret_exempt ^CLÉ\\.secret$\n'; } > "$T/r51-rules.txt"
+o51="$(cd "$r51" && PATH="/usr/bin:/bin" LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /bin/bash "$ESC" --base origin/main --rules "$T/r51-rules.txt" 2>/dev/null)"
+printf '%s' "$o51" | python3 -I -c 'import json, sys; sp = json.load(sys.stdin).get("secret_paths"); sys.exit(0 if sp == ["other.secret"] else 1)' \
+  && ok "escalation-check: UTF-8 のロケールでは、非 ASCII の secret_exempt も大文字小文字を問わずに外す" || ng "escalation-check（51 周目 exempt）: $o51"
+# gate: Devin の指摘のパスは、行番号を外す整形をかけない（docs/release:2026:12 は docs/release:2026 の 12 行目）
+out="$(python3 -I - "$here" <<'PY51' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+f = gate.devin_findings("[High] docs/release:2026:12 x\nFINDINGS: 1")
+print("ok" if [(x[2], x[3]) for x in f] == [("docs/release:2026", 12)] else f)
+PY51
+)"
+[ "$out" = "ok" ] && ok "gate: Devin の指摘のパスから :数字 を削らない" || ng "gate（51 周目 パス）: $out"
+# run-reviews.sh: 早めに待ち終えた（回収した）Devin の PID には、生きているかを尋ねず、シグナルも送らない（番号の使い回し。51 周目の指摘）
+sleep 30 & p51=$!
+o51k="$( fn="$(sed -n '/^in_devin_pgs() {/p; /^reaped_rev() {/p; /^kill_rev() {/,/^}$/p; /^alive_rev() {/,/^}$/p; /^vn() {/p' "$RR")"; eval "$fn"; devin_pgs=""
+  waited_devin_review=1; alive_rev "$p51" devin-review && echo alive || echo dead; kill_rev TERM "$p51" devin-review; sleep 0.2
+  kill -0 "$p51" 2>/dev/null && echo kept || echo killed )"
+kill "$p51" 2>/dev/null; wait "$p51" 2>/dev/null
+[ "$o51k" = "$(printf 'dead\nkept')" ] && ok "回収した Devin の PID は、生きているとみなさず、シグナルも送らない" || ng "kill_rev/alive_rev（51 周目）: $o51k"
+python3 -I - "$RR" <<'PY' && ok "wait_group: 回収した Devin は kill -0 より前に終わったものとして扱う" || ng "wait_group（51 周目）: 回収済みの Devin に kill -0 を使う"
+import re, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+w = s[s.index("wait_group() {"):]
+i = w.index('kill -0 "$p"')
+assert "waited_" in w[w.rfind("\n", 0, i - 200):i], w[i - 300:i + 50]
+PY
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

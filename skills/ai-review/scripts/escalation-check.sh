@@ -29,17 +29,17 @@ set -uo pipefail
 _user_lc_set="${LC_ALL+1}"; _user_lc="${LC_ALL-}"
 export LC_ALL=C
 
-# rule_grep <grep の引数…>: ルールの照合。元のロケール（UTF-8 なら CLÉ と clé を大文字小文字の違いとして扱う）と C（不正な
-# UTF-8 のバイトを含む行も落とさない）の両方で照合し、出た行を合わせる（-v なら、どちらかで残った行を残す）。
-# 終了コードは grep と同じ（どちらかが 2 以上なら 2、行が出れば 0、出なければ 1）
+# rule_grep <grep の引数…>: ルールの照合（-v は使わない）。元のロケール（UTF-8 なら CLÉ と clé を大文字小文字の違いとして扱う）と
+# C（不正な UTF-8 のバイトを含む行も落とさない）の両方で照合し、どちらかで当たった行を出す。片方が失敗しても、もう片方で
+# 当たった行は出す（51 周目の指摘）。終了コードは grep と同じ（どちらかが 2 以上なら 2、行が出れば 0、出なければ 1）
 rule_grep() {
   local in o1 o2 r1 r2
   in="$(cat; printf x)"; in="${in%x}"
   o1="$(printf '%s' "$in" | if [ -n "$_user_lc_set" ]; then LC_ALL="$_user_lc" grep "$@"; else ( unset LC_ALL; exec grep "$@" ); fi)"; r1=$?
   o2="$(printf '%s' "$in" | grep "$@")"; r2=$?
+  printf '%s\n%s\n' "$o1" "$o2" | awk 'NF && !seen[$0]++'
   { [ $r1 -gt 1 ] || [ $r2 -gt 1 ]; } && return 2
   [ $r1 -eq 0 ] || [ $r2 -eq 0 ] || return 1
-  printf '%s\n%s\n' "$o1" "$o2" | awk 'NF && !seen[$0]++'
 }
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -531,7 +531,9 @@ secret_only=0
 # 秘密情報が全部外れて外部モデルへ送られる。その場合は判定せずに止める（run-reviews.sh は記録させない）
 while IFS= read -r ex; do
   [ -n "$ex" ] || continue
-  filtered="$(printf '%s\n' "$secret_paths" | rule_grep -viE -- "$ex")"; rc=$?
+  # どちらかのロケールで除外に当たった名前を外す（UTF-8 として正しい名前は元のロケールで、不正なバイトの名前は C で当たる）
+  exempted="$(printf '%s\n' "$secret_paths" | rule_grep -iE -- "$ex")"; rc=$?
+  filtered="$(printf '%s\n' "$secret_paths" | EX="$exempted" awk 'BEGIN { n = split(ENVIRON["EX"], a, "\n"); for (i = 1; i <= n; i++) x[a[i]] = 1 } !($0 in x)')"
   if [ $rc -gt 1 ]; then
     # stdout は呼び出し側が失敗時に捨てるので、status.txt に残る stderr にも出す
     echo "ERROR: secret_exempt のパターンが不正です: ${ex}" >&2

@@ -367,7 +367,8 @@ def devin_parse(text):
     for l in lines:
         m = _DEVIN_FINDING.fullmatch(l)
         if m:
-            found.append((m.group(1), l, _repo_path(m.group(2)), int(m.group(3))))
+            # パスには行番号を外す整形（_clean_cell）をかけない（docs/release:2026 の :2026 を削らない。51 周目の指摘）
+            found.append((m.group(1), l, _strip_root(m.group(2)), int(m.group(3))))
         else:
             bad.append("決めた形ではない行がある")
     if end and (not found or int(end.group(1)) != len(found)):
