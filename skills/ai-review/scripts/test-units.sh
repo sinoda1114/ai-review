@@ -1474,7 +1474,7 @@ PY51
 [ "$out" = "ok" ] && ok "gate: Devin の指摘のパスから :数字 を削らない" || ng "gate（51 周目 パス）: $out"
 # run-reviews.sh: 早めに待ち終えた（回収した）Devin の PID には、生きているかを尋ねず、シグナルも送らない（番号の使い回し。51 周目の指摘）
 sleep 30 & p51=$!
-o51k="$( fn="$(sed -n '/^in_devin_pgs() {/p; /^reaped_rev() {/p; /^kill_rev() {/,/^}$/p; /^alive_rev() {/,/^}$/p; /^vn() {/p' "$RR")"; eval "$fn"; devin_pgs=""
+o51k="$( fn="$(sed -n '/^in_devin_pgs() {/p; /^reaped_rev() {/,/^}$/p; /^kill_rev() {/,/^}$/p; /^alive_rev() {/,/^}$/p; /^vn() {/p' "$RR")"; eval "$fn"; devin_pgs=""
   waited_devin_review=1; alive_rev "$p51" devin-review && echo alive || echo dead; kill_rev TERM "$p51" devin-review; sleep 0.2
   kill -0 "$p51" 2>/dev/null && echo kept || echo killed )"
 kill "$p51" 2>/dev/null; wait "$p51" 2>/dev/null
@@ -1520,5 +1520,50 @@ print("ok" if not bad else bad)
 PY52
 )"
 [ "$out" = "ok" ] && ok "gate: 捨てた指摘の位置の比較は :数字 を削らず、形の崩れた出力の parse の項目にセキュリティの種別を付ける" || ng "gate（52 周目）: $out"
+# ---- 53 周目の指摘 ----
+# run-reviews.sh: 待ち終えた（回収した）レビュアーの PID には、Devin に限らずシグナルを送らない（中断のときに使い回された PID へ送らない）
+sleep 30 & p53=$!
+o53="$( fn="$(sed -n '/^in_devin_pgs() {/p; /^reaped_rev() {/,/^}$/p; /^kill_rev() {/,/^}$/p; /^alive_rev() {/,/^}$/p; /^vn() {/p' "$RR")"; eval "$fn"; devin_pgs=""
+  reaped_pids=" $p53 "; alive_rev "$p53" own-review && echo alive || echo dead; kill_rev TERM "$p53" codex-review; sleep 0.2
+  kill -0 "$p53" 2>/dev/null && echo kept || echo killed; reaped_pids=""; alive_rev "$p53" own-review && echo alive2 || echo dead2 )"
+kill "$p53" 2>/dev/null; wait "$p53" 2>/dev/null
+[ "$o53" = "$(printf 'dead\nkept\nalive2')" ] && ok "回収したレビュアー（Devin 以外も）の PID は、生きているとみなさず、シグナルも送らない" || ng "reaped_rev（53 周目）: $o53"
+python3 -I - "$RR" <<'PY' && ok "run-reviews.sh: wait で待ち終えた PID を回収済みに記録し、起動した PID は外す" || ng "run-reviews.sh（53 周目）: 回収済みの記録が無い"
+import re, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+w = s[s.index("wait_group() {"):]
+w = w[:w.index("\n}\n")]
+assert w.count("mark_reaped") >= 2, "wait_group"
+r = s[s.index("run_bg() {"):]
+r = r[:r.index("\n}\n")]
+assert "unmark_reaped" in r, "run_bg"
+PY
+# gate: 捨てた Devin の指摘の高リスクのパスの照合は、パスの末尾の :数字 を削らない（docs/release:2026 の規則が効く）
+out="$(python3 -I - "$here" "$T" <<'PY53' 2>&1
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import gate
+import re; pats = [re.compile(r"^docs/release:2026$", re.I)]
+hr, why = gate.high_risk_of({"source": "discarded:devin-review", "file": "docs/release:2026", "line": 12, "summary": "x", "category": ""}, pats)
+print("ok" if hr else (hr, why))
+PY53
+)"
+[ "$out" = "ok" ] && ok "gate: 捨てた Devin の指摘の高リスクのパスは :数字 を削らずに照合する" || ng "gate（53 周目）: $out"
+# gate: 捨てた Devin の指摘は、元の行のパスの候補（「:数字 空白」で切れるすべての位置）にも path ルールを当てる
+# （app/v:2 x/billing/plan.ts を app/v と読んでも、高リスクを外さない。53 周目の R4 の検証の指摘）
+out="$(python3 -I - "$here" <<'PY53B' 2>&1
+import re, sys
+sys.path.insert(0, sys.argv[1])
+import gate
+pats = [re.compile(r"(^|/)billing/", re.I)]
+it = {"source": "discarded:devin-review", "file": "app/v", "line": 2, "category": "",
+      "summary": "捨てた devin-review の実行（x）の指摘: [Medium] app/v:2 x/billing/plan.ts:7 rounding differs。切り替え先の結果と突き合わせ、コードで確かめる"}
+hr, why = gate.high_risk_of(it, pats)
+it2 = dict(it, source="codex-review")
+hr2, _ = gate.high_risk_of(it2, pats)
+print("ok" if hr and not hr2 else (hr, why, hr2))
+PY53B
+)"
+[ "$out" = "ok" ] && ok "gate: 捨てた Devin の指摘は、元の行のパスの候補にも path ルールを当てる" || ng "gate（53 周目 R4）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

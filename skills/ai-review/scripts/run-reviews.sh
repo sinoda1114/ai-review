@@ -248,15 +248,23 @@ cleanup_wt() {
   wt=""
 }
 in_devin_pgs() { case " ${devin_pgs:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-# 早めに待ち終えた（回収した）Devin か。回収した PID は空いていて、別のプロセスに使い回されうる（51 周目の指摘）。<name>
-reaped_rev() { case "$1" in devin-*) eval "[ -n \"\${waited_$(vn "$1"):-}\" ]" ;; *) return 1 ;; esac; }
-kill_rev() {  # <signal> <pid> <name>。Devin はプロセスグループごと（まだ止めていないグループだけ）。回収した Devin には送らない
-  reaped_rev "$3" && return 0
+# 待ち終えた（回収した）レビュアーの PID か。回収した PID は空いていて、別のプロセスに使い回されうる（51・53 周目の指摘）。
+# wait で待ち終えた PID は reaped_pids に入れ（mark_reaped）、起動した PID は外す（unmark_reaped）。早めに回収した Devin は
+# waited_<名前> でも見分ける。<pid> <name>
+reaped_pids=""
+mark_reaped() { reaped_pids="$reaped_pids $1 "; }
+unmark_reaped() { reaped_pids="$(printf ' %s ' "$reaped_pids" | sed "s/ $1 / /g")"; }
+reaped_rev() {
+  case " ${reaped_pids:-} " in *" $1 "*) return 0 ;; esac
+  case "$2" in devin-*) eval "[ -n \"\${waited_$(vn "$2"):-}\" ]" ;; *) return 1 ;; esac
+}
+kill_rev() {  # <signal> <pid> <name>。Devin はプロセスグループごと（まだ止めていないグループだけ）。回収したものには送らない
+  reaped_rev "$2" "$3" && return 0
   case "$3" in devin-*) in_devin_pgs "$2" && kill -s "$1" -- "-$2" 2>/dev/null ;; esac
   kill -s "$1" "$2" 2>/dev/null
 }
-alive_rev() {  # <pid> <name>。回収した Devin は生きているとみなさない
-  reaped_rev "$2" && return 1
+alive_rev() {  # <pid> <name>。回収したものは生きているとみなさない
+  reaped_rev "$1" "$2" && return 1
   case "$2" in devin-*) in_devin_pgs "$1" && kill -0 -- "-$1" 2>/dev/null && return 0 ;; esac
   kill -0 "$1" 2>/dev/null
 }
@@ -813,7 +821,7 @@ run_bg() {
     # （書きかけの出力を完成品として ok 判定してしまう）。
     ( cd "${bg_cwd:-$run_cwd}" && exec "$@" < /dev/null > "$rout/$name.md" 2> "$rout/$name.err" ) &
   fi
-  pids="$pids $!"; names="$names $name"
+  unmark_reaped "$!"; pids="$pids $!"; names="$names $name"
   case "$name" in devin-*) devin_pgs="$devin_pgs $!" ;; esac
   eval "t0_$(vn "$name")=$(date +%s)"   # 上限の時間は、それぞれが起動した時刻から測る
   echo "started $name pid=$! $(date +%H:%M:%S)" >> "$status"
@@ -1972,7 +1980,7 @@ wait_group() {
             eval "sd=\${waited_$v:-}"
             if [ -z "$sd" ]; then
               eval "waited_$v=1"
-              wait "$p" 2>/dev/null || failed="$failed $n"
+              wait "$p" 2>/dev/null || failed="$failed $n"; mark_reaped "$p"
               eval "do_=\${dvo_$v:-}"
               if is_failed "$n" || is_timed_out "$n" || ! grep -q '[^[:space:]]' "${do_:-/nonexistent}/$n.md" 2>/dev/null; then
                 eval "settled_$v=1"
@@ -2014,7 +2022,7 @@ wait_group() {
     [ -n "$sd" ] && continue   # 確かめた Devin は、終わったときに待ち終えている
     eval "sd=\${waited_$(vn "$n"):-}"
     if [ -n "$sd" ]; then :   # 終わりを見た Devin は待ち終えている（確かめは下で行う）
-    elif wait "$p" 2>/dev/null; then :; else failed="$failed $n"; fi
+    elif wait "$p" 2>/dev/null; then mark_reaped "$p"; else failed="$failed $n"; mark_reaped "$p"; fi
     case "$n" in
       devin-*)
         # 上の見回りで終わりを見なかった Devin（SIGKILL で止めた直後に組の全員が終わったなど）も、ここで確かめる

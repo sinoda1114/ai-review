@@ -1334,8 +1334,16 @@ def path_rules(rule_files):
 
 
 def high_risk_of(item, pats):
-    f = _repo_path(item.get("file"))
-    if f and any(p.search(f) for p in pats):
+    fs = [_repo_path(item.get("file"))]
+    if str(item.get("source", "")).startswith("discarded:"):
+        # 捨てた Devin の指摘のパスは行番号を分けてあるので、末尾の :数字 を削らない形でも照合する（53 周目の指摘）
+        fs.append(_strip_root(str(item.get("file") or "")))
+        # 決めた形ではパスは最初の「:数字 空白」までなので、その並びを含む名前は前で切れる。要約に残る元の行の、
+        # 「:数字 空白」で切れるすべての位置の前をパスの候補にして照合する（高リスクを外さない側だけに倒す。53 周目の R4）
+        m = re.search(r"\[(?:High|Medium|Low)\] (\S.*)", str(item.get("summary") or ""))
+        if m:
+            fs += [_strip_root(m.group(1)[:c.start()]) for c in re.finditer(r":[0-9]+ ", m.group(1))]
+    if any(f and any(p.search(f) for p in pats) for f in fs):
         return True, "path-A"
     # セキュリティの指摘は語の照合に頼らず高リスクにする（「os.system に渡す」のような書き方で外れないように）
     if CATEGORY_ALIASES.get(str(item.get("category") or "").strip().lower()) == "security":
