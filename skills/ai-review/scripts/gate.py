@@ -406,12 +406,12 @@ _DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
 # 明示の重大度の書き方（Severity: High・Risk: High.・**Priority**: Critical・high-severity など）。段の行の形でなくても、
 # 他の段の行や「No problems found.」と混ざっていても High として数える
 _DEVIN_EXPLICIT_HIGH = re.compile(
-    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
+    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"
     r"|\b(?:high|critical)[\s-]+(?:severity|risk|priority)\b", re.I)
 # 段の行の後ろ（理由の文）では、ラベルの形（Risk: High・Severity: Critical）だけを明示の High にする。理由の文の
 # 「this is a high-risk operation」を数えると、[Low] 1 件で BLOCK になる（30 周目の指摘）
 _DEVIN_EXPLICIT_HIGH_LABEL = re.compile(
-    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b", re.I)
+    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b", re.I)   # Priority: P1 も（48 周目の指摘）
 # 打ち消しの言い方（no high-severity issues・not any high-risk changes）。否定の語が直前の数語にあれば明示の High にしない。
 # 範囲の言い方は、High の直前に続けて書いたもの（focused on the high-risk areas）だけを打ち消しにする。any・on the のような
 # 否定でない語は打ち消しにしない（any unauthenticated user, high severity を数える。2026-12-09 の 27 周目の指摘）
@@ -470,7 +470,7 @@ _DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|zero|no)"
 # （Critical: 0-length buffer … は指摘の行。32 周目の指摘）
 _DEVIN_HIGH_COUNT_HEAD = re.compile(r"^[\s*_`|#>-]*(?:\d+[.)]\s+)?[\s*_`]*(critical|blocker|p0|p1)\b[*_`\])]*\s*[:：|]", re.I)
 # 明示の重大度の集計の行（| Severity: High | 0 findings |・- Severity: High: 0 issues）の頭（32 周目の指摘）
-_DEVIN_EXPLICIT_ROW = re.compile(r"^[\s*_`|#>-]*(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b"
+_DEVIN_EXPLICIT_ROW = re.compile(r"^[\s*_`|#>-]*(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"
                                  r"[*_`\])]*\s*[:：|—–-]", re.I)
 _DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
 # 1 行の長さの上限（位置の正規表現が長い行で詰まらないように。指摘の行はこれより十分短い）
@@ -570,6 +570,11 @@ def _devin_sub_heading(l, level):
         and not _devin_empty_item(re.sub(r"^\s*#{1,6}\s*", "", l))
 
 
+# 段の語の無い、指摘の一覧の見出し（## Findings・## Issues Found）。Medium・Low と同じく、下の文章を指摘に数える（48 周目の指摘）
+_DEVIN_FINDINGS_HEAD = re.compile(r"^\s*#{1,6}\s+[*_`]*\s*(?:findings?|issues?|problems?|bugs?)(?:\s+(?:found|identified))?"
+                                  r"\s*[*_`]*\s*[:：]?\s*$", re.I)
+
+
 def _devin_high_section(lines, levels=("high",)):
     """段の語だけの High の見出し（levels で Medium・Low の見出しも見られる）（## High Severity Findings・**High Issues**。件数 0 は除く）の下に、中身があるか。
     中身に数えないもの: 空行・区切り・「無し」だけの行・集計の行・段の行（その段で数える）とその続き（字下げの深い子と、
@@ -597,7 +602,7 @@ def _devin_high_section(lines, levels=("high",)):
         if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l):
             if sub:
                 return True
-            g = _devin_group_label(l) or _devin_heading_sev(l)
+            g = _devin_group_label(l) or _devin_heading_sev(l) or ("findings" if _DEVIN_FINDINGS_HEAD.match(l) else None)
             pending = g in levels and _devin_label_count(l) != 0
             plevel = _devin_heading_level(l)
             finding, cont = None, False
@@ -680,7 +685,8 @@ def devin_line_severity(l):
 
 
 # パスには括弧を含みうる（src/auth/[id]/page.tsx、app/(group)/page.tsx）。先頭の ( と [ は、位置を括った書き方として外す
-_DEVIN_LOC_AT = re.compile(r"([^\s`*:|]+?):(\d+)\b")
+# 行番号の後ろが「.js」や語の文字に続くなら、ファイル名の途中（foo:1.js:10）として、パスを先へ延ばす（48 周目の指摘）
+_DEVIN_LOC_AT = re.compile(r"([^\s`*|]+?):(\d+)(?!\.?\w)")
 # 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
 # （「SQL injection in app.py:11」のような理由の文をパスにしない）
 _DEVIN_LOC_AT_SP = re.compile(r"([^`*:|\n]{1,300}?):(\d+)\b")
@@ -1000,7 +1006,7 @@ def devin_levels(text):
         loose = loose_high = True
     # Medium・Low の見出しの下の、位置も段も無い文章の指摘も、読めない形の指摘として数える（後ろの節の「No problems found.」で
     # 出力全体を指摘なしにしない。指摘なしはその節だけに効く。45 周目の指摘）
-    if _devin_high_section(outside, ("medium", "low")) or _devin_high_section(fenced, ("medium", "low")):
+    if _devin_high_section(outside, ("medium", "low", "findings")) or _devin_high_section(fenced, ("medium", "low", "findings")):
         loose = True
     c["none"] = none
     c["loose"] = loose

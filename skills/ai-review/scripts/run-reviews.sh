@@ -1353,7 +1353,12 @@ devin_read_args() {
   # 写しの規則は本物の有無に関係なく出す（写しを取った後に本物が消えても、写しは残る）。本物は、拒否の場所の外
   # （HOME の外の XDG_DATA_HOME）にあっても明示して断る（47 周目の指摘）
   [ -n "$sid" ] && printf '%s\0' --signed-id "$sid" --signed-read-file "$d/data/devin/credentials.toml"
-  printf '%s\0' --deny-read-file "$devin_data_real/devin/credentials.toml"
+  # HOME の下（実体で見る）なら HOME の拒否で足りるので出さない（プロファイルに書けない文字を含む XDG_DATA_HOME で、毎回
+  # 切り替わらないように。48 周目の指摘）
+  "$py" -I -c 'import os, sys
+h, p = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
+sys.exit(0 if p == h or p.startswith(h.rstrip("/") + "/") else 1)' "$HOME" "$devin_data_real/devin/credentials.toml" \
+    || printf '%s\0' --deny-read-file "$devin_data_real/devin/credentials.toml"
   "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" <<'PYEOF'
 import os, sys
 home = os.path.realpath(sys.argv[1])

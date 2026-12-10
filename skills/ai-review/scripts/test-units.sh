@@ -2213,5 +2213,42 @@ mkdir -p "$T/r47l"; ln -s $'dv.js\n' "$T/r47l/nl"; ln -s 'a b' "$T/r47l/sp"
 o47l="$( fn="$(sed -n '/^link_target() {$/,/^}$/p' "$here/run-reviews.sh")"; eval "$fn"
   link_target "$T/r47l/nl" && [ "$lt" = $'dv.js\n' ] && link_target "$T/r47l/sp" && [ "$lt" = 'a b' ] && ! link_target "$T/r47l/none" 2>/dev/null && echo ok )"
 [ "$o47l" = ok ] && ok "link_target: リンクの先を末尾の改行も含めてそのまま取り、読めなければ偽を返す" || ng "link_target（47 周目）: $o47l"
+# gate（48 周目の指摘）: 独立した行の「Priority: P1」は High。「No problems found.」があっても、Findings の見出しの下の
+# 文章の指摘は PASS にしない。位置の行番号の後ろが「.js」のように続けば、ファイル名の途中として読まない
+out="$(python3 -I - "$here" <<'PY48' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("[Low] a.py:1 typo\nPriority: P1\n", "block"),
+    ("[Low] a.py:1 typo\nSeverity: P0\n", "block"),
+    ("[Low] a.py:1 typo in the priority list\n", "must-address"),
+    ("No problems found.\n\n## Findings\nThe app crashes at startup.\n", None),
+    ("## Findings\nThe app crashes at startup.\n\nNo problems found.\n", None),
+    ("## Findings\nNo problems found.\n", "pass"),
+    ("## Summary\nThe change looks fine.\n\nNo problems found.\n", "pass"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+for l, want in [("[Medium] foo:1.js:10 bad", ("foo:1.js", 10)), ("[Medium] a.py:10. bad", ("a.py", 10)),
+                ("[Medium] a.py:10:5 bad", ("a.py", 10)), ("[Medium] (a.py:10) bad", ("a.py", 10))]:
+    s, _, t = gate.devin_line_info(l)
+    assert gate.devin_loc(l, t) == want, (l, want, gate.devin_loc(l, t))
+print("ok")
+PY48
+)"
+[ "$out" = "ok" ] && ok "gate: Priority: P1 の行は High、Findings の下の文章は PASS にせず、foo:1.js:10 を foo の 1 行目にしない" || ng "gate（48 周目）: $out"
+# run-reviews.sh の devin_read_args: 本物の認証のファイルが HOME の下（実体で見る）なら、HOME の拒否で足りるので
+# --deny-read-file を出さない（日本語を含む XDG_DATA_HOME で、プロファイルを作れずに毎回切り替わらないように。48 周目の指摘）
+r48h="$T/r48h"; r48d="$T/r48d"; r48r="$T/r48r"; mkdir -p "$r48h/データ/devin" "$r48d/data/devin" "$r48r" \
+  && printf 'token = "x"\n' > "$r48h/データ/devin/credentials.toml" \
+  && ( cd "$r48r" && git init -q -b main && echo x > a && G add . && G commit -qm i ) >/dev/null 2>&1
+o48b="$( fn="$(sed -n '/^devin_read_args() {$/,/^}$/p' "$here/run-reviews.sh")"; eval "$fn"
+  HOME="$r48h"; devin_data_real="$r48h/データ"; repo_top="$r48r"; tmp_root="$T/r48tmp"; out=""; wt=""; py=python3; devin_bin=/usr/bin/true
+  devin_git=(git)
+  devin_read_args "$r48d" "" devin 2>/dev/null | tr '\0' '\n' )"
+! printf '%s\n' "$o48b" | grep -qxF -- "--deny-read-file" && printf '%s\n' "$o48b" | grep -qxF -- "--signed-read-file" \
+  && ok "devin_read_args: HOME の下の本物の認証には --deny-read-file を出さない（HOME の拒否で断る）" || ng "devin_read_args（48 周目 HOME の下）: $o48b"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
