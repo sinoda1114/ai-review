@@ -1593,5 +1593,15 @@ o54="$( fn="$(sed -n '/^in_devin_pgs() {/p; /^vn() {/p; /^is_timed_out() {/p; /^
   wait_group "$pa $pb" "own-review codex-review"
   echo "timed_out=[${timed_out# }] sent=$(grep -c '^SENT' "$status")" )"
 [ "$o54" = "timed_out=[] sent=0" ] && ok "Devin 以外のレビュアーも、終わったら空いた PID を尋ね続けず、使い回された PID にシグナルを送らない" || ng "wait_group（54 周目 R4）: $o54"
+# ---- 55 周目の指摘 ----
+# run-reviews.sh: 手元のプロキシは、まだ動いている job にだけ止める合図を送る（終わったプロキシの空いた PID に送らない）。
+# 起動に失敗したプロキシは一覧から外す
+o55="$( fn="$(sed -n '/^proxy_running() {/p; /^stop_proxy() {/,/^}$/p; /^cleanup_devin() {/,/^}$/p; /^devin_start_proxy() {/,/^}$/p' "$RR")"; eval "$fn"
+  sent=""; kill() { case "$*" in -0*) command kill "$@" ;; *) sent="$sent [$*]"; command kill "$@" 2>/dev/null ;; esac; }
+  devin_pgs=""; sleep 0.1 & p1=$!; sleep 5 & p2=$!; devin_proxies=" $p1 $p2 "; sleep 1
+  cleanup_devin; echo "cleanup:$sent left=[$(printf '%s' "$devin_proxies" | tr -d ' ')]" | sed "s/$p1/P1/g; s/$p2/P2/g"
+  sent=""; d55="$T/px55"; mkdir -p "$d55"; py="$T/py55"; printf '#!/bin/sh\nexit 3\n' > "$py"; chmod +x "$py"; script_dir="$T"; DEVIN_EGRESS_ALLOW="a.example"
+  devin_proxies=""; devin_start_proxy "$d55" && echo started || echo "failed left=[$(printf '%s' "$devin_proxies" | tr -d ' ')]" )"
+[ "$o55" = "$(printf 'cleanup: [P2] left=[]\nfailed left=[]')" ] && ok "プロキシは動いている job にだけ止める合図を送り、起動に失敗したものは一覧から外す" || ng "proxy（55 周目 R3）: $o55"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

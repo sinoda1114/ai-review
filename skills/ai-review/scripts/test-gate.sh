@@ -1693,6 +1693,14 @@ python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];a
 AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_BEFORE_FALLBACK="touch .env.late && printf 'K=v\\n' > .env.late" run --local --out .review-reports/dvlate; rcl=$?
 rm -f .env.late
 [ $rcl -eq 1 ] && grep -q '^UNAVAILABLE codex-review (秘密情報' .review-reports/dvlate/status.txt && ! grep -q '^started codex-review' .review-reports/dvlate/status.txt && ok "--local で切り替える前に秘密情報が足されていたら、Codex を起動しない" || ng "dvlate: $(cat .review-reports/dvlate/status.txt)"
+# 55 周目の指摘: --local で切り替える前の秘密情報の確かめ直しの間も、ほかのレビュアーの上限を見張る（確かめ直しにも上限）
+AI_REVIEW_DRY_FAIL="devin-review:fail,devin-deep:timeout" AI_REVIEW_DRY_RECHECK_SLEEP=8 run --local --deep --timeout 30 --deep-timeout 3 --out .review-reports/dvrc55
+st=.review-reports/dvrc55/status.txt
+lt="$(grep -n 'TIMEOUT after 3s: devin-deep' "$st" | cut -d: -f1)"; lc="$(grep -n '^started codex-review' "$st" | cut -d: -f1)"
+[ -n "$lt" ] && [ -n "$lc" ] && [ "$lt" -lt "$lc" ] && ok "--local の切り替え前の確かめ直しの間も、ほかのレビュアーの上限で止める" || ng "dvrc55: $(cat "$st")"
+AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_RECHECK_SLEEP=30 run --local --timeout 3 --out .review-reports/dvrc55b; rcb=$?
+st=.review-reports/dvrc55b/status.txt
+[ $rcb -eq 1 ] && grep -q '^UNAVAILABLE codex-review (秘密情報.*確かめられない' "$st" && ! grep -q '^started codex-review' "$st" && ok "確かめ直しが上限を過ぎたら、確かめられないとして Codex を起動しない" || ng "dvrc55b: rc=$rcb $(cat "$st")"
 # --local: ステージ済みの秘密情報のファイル（作業ツリーは HEAD と同じに戻したもの）も判定する
 G checkout -q -b dvst origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env; printf 'K=2\n' > .env; G add -f .env; printf 'K=1\n' > .env
 run --local --out .review-reports/dvst
@@ -2055,6 +2063,19 @@ G clone -q "$T/origin.git" "$T/r54c" >/dev/null 2>&1 && ( cd "$T/r54c" && git ch
   && printf 'a\r\nB\r\nc\r\n' > crlf54.txt ) >/dev/null 2>&1
 ( cd "$T/r54c" && GIT_CONFIG_GLOBAL="$T/gcfg54" AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/c54 >/dev/null 2>&1 )
 grep -q '^ok devin-review' "$T/r54c/.review-reports/c54/status.txt" 2>/dev/null && grep -q '^diff_numstat: 1 1 crlf54.txt $' "$T/r54c/.review-reports/c54/devin-review.dry.md" 2>/dev/null && ok "--local の core.autocrlf=true でも、Devin のコピーの差分は元の差分と同じ（1 行の編集が 1 行のまま）" || ng "c54: $(grep -E 'devin|FALLBACK' "$T/r54c/.review-reports/c54/status.txt" 2>/dev/null) $(grep diff_numstat "$T/r54c/.review-reports/c54/devin-review.dry.md" 2>/dev/null)"
+# ---- 55 周目の指摘: --local の改行の設定は大文字小文字を問わず・値の無い autocrlf は真。diff.context=0 でもパッチを当てられる。
+# 利用者の属性（グローバルの eol など）で差分が変わり再現できなければ切り替える ----
+c55(){ # <名前> <グローバル設定に足す行> → status と diff_numstat を 1 行で返す
+  printf '%s\n' "$2" | cat "$GIT_CONFIG_GLOBAL" - > "$T/gcfg55$1"
+  G clone -q "$T/origin.git" "$T/r55$1" >/dev/null 2>&1 && ( cd "$T/r55$1" && git checkout -qb feat && printf 'a\nb\nc\nd\ne\nf\ng\n' > f55.txt && G add f55.txt && G commit -qm c55 \
+    && printf 'a\r\nb\r\nc\r\nD\r\ne\r\nf\r\ng\r\n' > f55.txt ) >/dev/null 2>&1
+  ( cd "$T/r55$1" && GIT_CONFIG_GLOBAL="$T/gcfg55$1" AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/c55 >/dev/null 2>&1 )
+  echo "$(grep -E '^(ok|FALLBACK) devin-review' "$T/r55$1/.review-reports/c55/status.txt" 2>/dev/null | cut -c1-40 | tr '\n' ' ')$(grep diff_numstat "$T/r55$1/.review-reports/c55/devin-review.dry.md" 2>/dev/null)"; }
+o="$(c55 a $'[core]\n\tautocrlf = Input')"; case "$o" in "ok devin-review "*"diff_numstat: 1 1 f55.txt ") ok "--local の core.autocrlf=Input（大文字）を git と同じに読む" ;; *) ng "c55a: $o" ;; esac
+o="$(c55 b $'[core]\n\tautocrlf')"; case "$o" in "ok devin-review "*"diff_numstat: 1 1 f55.txt ") ok "--local の値の無い core.autocrlf を真として渡す" ;; *) ng "c55b: $o" ;; esac
+o="$(c55 c $'[core]\n\tautocrlf = true\n\teol = LF\n[diff]\n\tcontext = 0')"; case "$o" in "ok devin-review "*"diff_numstat: 1 1 f55.txt ") ok "--local の diff.context=0・core.eol=LF でも、Devin のコピーにパッチを当てられる" ;; *) ng "c55c: $o" ;; esac
+printf '*.txt eol=crlf\n' > "$T/attrs55"
+o="$(c55 d "$(printf '[core]\n\tattributesFile = %s' "$T/attrs55")")"; case "$o" in "FALLBACK devin-review"*) ok "--local で利用者の属性により差分を再現できなければ Codex に切り替える" ;; *) ng "c55d: $o" ;; esac
 # ---- 38 周目の指摘: 追加の秘密情報の判定の途中で止められても、本文の理由を伏せる前の昇格判定を escalation.json として残さない ----
 mkdir -p "$T/fpy38"; realpy38="$(command -v python3)"
 printf '#!/bin/sh\ncase "$*" in *secret_paths*) : > "%s/py38-wait"; sleep 6 ;; esac\nexec "%s" "$@"\n' "$T" "$realpy38" > "$T/fpy38/python3"; chmod +x "$T/fpy38/python3"

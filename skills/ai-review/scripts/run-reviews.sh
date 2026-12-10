@@ -314,10 +314,16 @@ on_signal() {
 # Devin の一時フォルダ（HOME・設定・認証へのリンク・TMPDIR。レビュアーごと）と、Devin 専用の使い捨てのコピー（取り込んだ専用のリポジトリ）。
 # パスは配列で持つ（TMPDIR に空白があっても分割しない）。名前の形を確かめてから消す
 devin_dirs=(); devin_wts=(); devin_pgs=""; devin_proxies=""
+# プロキシがまだ動いている job か（終わった job の空いた PID は別のプロセスに使い回されうるので、kill -0 では尋ねない。55 周目の指摘）
+proxy_running() { jobs -rp 2>/dev/null | grep -qx "$1"; }
+stop_proxy() {  # 動いていれば止め、一覧から外す。<pid>
+  proxy_running "$1" && kill "$1" 2>/dev/null
+  devin_proxies="$(printf ' %s ' "${devin_proxies:-}" | sed "s/ $1 / /g")"
+}
 cleanup_devin() {
   local d
   # 手元のプロキシを止める（親の終わりでも自分で終わるが、待たずに止める）
-  for d in ${devin_proxies:-}; do kill "$d" 2>/dev/null; done
+  for d in ${devin_proxies:-}; do stop_proxy "$d"; done
   devin_proxies=""
   # コピーを消す前に、Devin のプロセスグループに残ったもの（子のシェルなど）を止める
   # 生きているグループだけに送る（全員が終わって番号が空いたグループを、別のプロセスが使っているかもしれない）
@@ -1166,21 +1172,31 @@ devin_make_copy() {
   "${devin_git[@]}" -C "$ws" checkout -q --detach "$rev" >/dev/null 2>>"$log" || return 1
   if [ "$mode" = "local" ]; then
     # 差分の形はリポジトリの設定（diff.noprefix・color.ui・diff.mnemonicPrefix など）に左右させない（apply の -p1 と合わせる）
-    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --cached --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "$rev" > "$d/staged.patch" 2>>"$log" || return 1
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --cached -U3 --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "$rev" > "$d/staged.patch" 2>>"$log" || return 1
     # 作業ツリーの差分は、利用者の改行の設定（グローバル・システムの core.autocrlf・core.eol も）で作る。外すと、CRLF の
     # ファイルの 1 行の編集がファイル全体の書き換えに見え、Devin のレビューする差分が元の差分と変わる（54 周目の指摘）。
-    # 値を読めない・知らない値なら、同じ差分を作れないとしてコピーを作らない（切り替える）
+    # git と同じく大文字小文字を問わず、値の無い autocrlf は真とする（55 周目の指摘）。読めない・知らない値なら切り替える
     local eolc=() v
-    v="$(git -C "$repo_top" config --get core.autocrlf 2>/dev/null)"
-    if [ -n "$v" ]; then
+    if git -C "$repo_top" config --get core.autocrlf >/dev/null 2>&1; then
+      v="$(git -C "$repo_top" config --get core.autocrlf 2>/dev/null | tr 'A-Z' 'a-z')"
       [ "$v" = "input" ] || v="$(git -C "$repo_top" config --type=bool --get core.autocrlf 2>>"$log")" || return 1
       case "$v" in true|false|input) eolc+=(-c "core.autocrlf=$v") ;; *) return 1 ;; esac
     fi
-    v="$(git -C "$repo_top" config --get core.eol 2>/dev/null)"
-    if [ -n "$v" ]; then
+    if git -C "$repo_top" config --get core.eol >/dev/null 2>&1; then
+      v="$(git -C "$repo_top" config --get core.eol 2>/dev/null | tr 'A-Z' 'a-z')"
       case "$v" in lf|crlf|native) eolc+=(-c "core.eol=$v") ;; *) return 1 ;; esac
     fi
-    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false ${eolc[@]+"${eolc[@]}"} diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ > "$d/worktree.patch" 2>>"$log" || return 1
+    # 前後の行の数は固定する（diff.context=0 などの設定で、git apply が当てられないパッチにしない。55 周目の指摘）
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false ${eolc[@]+"${eolc[@]}"} diff -U3 --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ > "$d/worktree.patch" 2>>"$log" || return 1
+    # 利用者の git（グローバル・システムの属性の working-tree-encoding・eol なども効く）で見た作業ツリーの差分の行数と、
+    # コピーに当てる差分の行数が違えば、同じ差分を再現できないとして切り替える（55 周目の指摘）
+    local ns_user ns_copy
+    ns_user="$(git -C "$repo_top" -c core.fsmonitor=false -c core.quotePath=false diff --numstat --no-renames --no-ext-diff --no-textconv 2>>"$log")" || return 1
+    ns_copy="$("${devin_git[@]}" -C "$repo_top" -c core.quotePath=false ${eolc[@]+"${eolc[@]}"} diff --numstat --no-renames --no-ext-diff --no-textconv 2>>"$log")" || return 1
+    if [ "$ns_user" != "$ns_copy" ]; then
+      echo "作業ツリーの差分を Devin のコピーで再現できない（利用者の設定・属性で行数が変わる）" >> "$log"
+      return 1
+    fi
     if [ -s "$d/staged.patch" ]; then
       "${devin_git[@]}" -C "$ws" apply --index --whitespace=nowarn "$d/staged.patch" >/dev/null 2>>"$log" || return 1
     fi
@@ -1326,13 +1342,14 @@ devin_start_proxy() {
   "$py" -I "$script_dir/egress-proxy.py" --port-file "$d/proxy.port" --log "$d/proxy.log" --parent-pid $$ "${a[@]}" </dev/null >/dev/null 2>&1 &
   pid=$!
   devin_proxies="$devin_proxies $pid"
+  # 起動に失敗したら、止めて一覧から外す（終わったプロキシの PID を後片づけで送り先にしない。55 周目の指摘）
   for i in $(seq 1 50); do
     [ -s "$d/proxy.port" ] && break
-    kill -0 "$pid" 2>/dev/null || return 1
+    proxy_running "$pid" || { stop_proxy "$pid"; return 1; }
     sleep 0.1
   done
   h="$(cat "$d/proxy.port" 2>/dev/null)"; h="${h%%[!0-9]*}"
-  case "$h" in ''|0*) return 1 ;; esac
+  case "$h" in ''|0*) stop_proxy "$pid"; return 1 ;; esac
   devin_px_port="$h"
 }
 # Devin のプロファイルの読み取りの制限の引数を NUL 区切りで出す。本物の HOME（秘密情報や元の作業ツリーがある）と、元の作業ツリー・
@@ -1585,9 +1602,35 @@ devin_fallback_line() {
 }
 # --local の Codex は元の作業ツリーを読むので、起動の直前に作業ツリーの秘密情報を確かめ直す。あるか確かめられなければ
 # UNAVAILABLE の行を書いて 1 を返す。<名前> <起動しないことの説明>
-local_codex_recheck() {
+# プロセスとその子孫に SIGKILL を送る（子から先に。親を先に止めると子の親が変わって見つけられない）。<pid>
+kill_tree() {
   local c
-  c="$(devin_copy_secrets "$repo_top")"
+  for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+  kill -KILL "$1" 2>/dev/null
+}
+local_codex_recheck() {
+  # 確かめ直しは裏で動かし、その間もほかのレビュアーの上限を見張る（利用者の git の設定のコマンドや大きな作業ツリーで
+  # 長くかかりうる。55 周目の指摘）。確かめ直しにも切り替え先の上限を当て、過ぎたら止めて「確かめられない」にする。
+  # 終わりは job の一覧で見る（空いた PID を kill -0 で尋ねない）。stdin は渡さない（入力を待たせない）
+  local c="" f rp t0 lim
+  f="$(mktemp "$tmp_root/ai-review-recheck.$$.XXXXXX" 2>/dev/null)" || f=""
+  if [ -n "$f" ]; then
+    ( if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ]; then sleep "${AI_REVIEW_DRY_RECHECK_SLEEP:-0}"; fi
+      devin_copy_secrets "$repo_top" > "$f" ) < /dev/null &
+    rp=$!; t0="$(date +%s)"; lim="$(limit_of "$1")"
+    while jobs -rp | grep -qx "$rp"; do
+      if [ $(( $(date +%s) - t0 )) -ge "$lim" ]; then
+        kill_tree "$rp"
+        echo "TIMEOUT 秘密情報の確かめ直し（${lim} 秒）" >> "$status"; break
+      fi
+      # wait_group の前（見張りの関数がまだ無いとき）は見張らない（見張るレビュアーもまだいない）
+      if declare -F watch_limits >/dev/null; then watch_limits; fi
+      sleep 1
+    done
+    if wait "$rp" 2>/dev/null; then c="$(cat "$f" 2>/dev/null)"; fi
+    rm -f "$f"
+  fi
+  [ -n "$c" ] || c="?"
   [ "$c" = "0" ] && return 0
   echo "UNAVAILABLE $1 (秘密情報のファイルが作業ツリーにある、または確かめられない（${c}）。$2)" >> "$status"
   return 1
@@ -1974,6 +2017,48 @@ devin_settle() {
 run_t0="$(date +%s)"; elapsed=0; rc_all=0; timed_out=""; failed=""
 is_timed_out() { case " $timed_out " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 is_failed() { case " $failed " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# 生きているレビュアー 1 人の上限の見張り（1 回分）。上限を過ぎたら SIGTERM、その 2 秒後も残っていれば SIGKILL。
+# SIGKILL を送ったら 1 を返す（呼び出し側は生きているものに数えない）。<pid> <name> <now>
+limit_tick() {
+  local p="$1" n="$2" now="$3" v ta t0 lim
+  v="$(vn "$n")"
+  if is_timed_out "$n"; then
+    eval "ta=\${term_$v:-0}"
+    if [ $((now - ta)) -ge 2 ]; then
+      kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (SIGTERM から 2 秒たっても残っていた)" >> "$status"
+      return 1
+    fi
+    return 0
+  fi
+  eval "t0=\${t0_$v:-$now}"; lim="$(limit_of "$n")"
+  if [ $((now - t0)) -ge "$lim" ]; then
+    # まだ生きているものだけを timed_out に記録する（完走済みは巻き込まない）
+    timed_out="$timed_out $n"; kill_rev TERM "$p" "$n"; eval "term_$v=$now"
+    echo "TIMEOUT after ${lim}s: $n" >> "$status"; echo "TERM $n pid=$p" >> "$status"
+    # Devin の失敗は Codex への切り替えで決める（切り替えが通れば失敗にしない）
+    case "$n" in devin-*) ;; *) rc_all=1 ;; esac
+  fi
+  return 0
+}
+# 起動中の全レビュアーの上限を 1 回見張る（wait_group の見回りの外で同期の処理を待つ間に使う。55 周目の指摘）。
+# 終わった Devin 以外のものは、その場で待ち終える（空いた PID を尋ね続けない）。終わった Devin は wait_group に任せる
+watch_limits() {
+  local ps=() p n i=0 v sd now
+  now="$(date +%s)"
+  for p in ${pids:-}; do ps+=("$p"); done
+  for n in ${names:-}; do
+    p="${ps[$i]:-}"; i=$((i + 1)); [ -n "$p" ] || continue
+    v="$(vn "$n")"; eval "sd=\${waited_$v:-}"; [ -z "$sd" ] || continue
+    if ! alive_rev "$p" "$n"; then
+      case "$n" in
+        devin-*) ;;
+        *) eval "waited_$v=1"; wait "$p" 2>/dev/null || failed="$failed $n"; mark_reaped "$p" ;;
+      esac
+      continue
+    fi
+    limit_tick "$p" "$n" "$now" || :
+  done
+}
 wait_group() {
   local gp="$1" gn="$2" alive p n i lim t0 ta v now sd do_
   while :; do
@@ -2014,22 +2099,7 @@ wait_group() {
         esac
         continue
       fi
-      if is_timed_out "$n"; then
-        eval "ta=\${term_$v:-0}"
-        if [ $((now - ta)) -ge 2 ]; then
-          kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (SIGTERM から 2 秒たっても残っていた)" >> "$status"
-          continue
-        fi
-        alive=1; continue
-      fi
-      eval "t0=\${t0_$v:-$now}"; lim="$(limit_of "$n")"
-      if [ $((now - t0)) -ge "$lim" ]; then
-        # まだ生きているものだけを timed_out に記録する（完走済みは巻き込まない）
-        timed_out="$timed_out $n"; kill_rev TERM "$p" "$n"; eval "term_$v=$now"
-        echo "TIMEOUT after ${lim}s: $n" >> "$status"; echo "TERM $n pid=$p" >> "$status"
-        # Devin の失敗は Codex への切り替えで決める（切り替えが通れば失敗にしない）
-        case "$n" in devin-*) ;; *) rc_all=1 ;; esac
-      fi
+      limit_tick "$p" "$n" "$now" || continue
       alive=1
     done
     [ $alive -eq 0 ] && break
