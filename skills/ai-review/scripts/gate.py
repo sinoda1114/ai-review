@@ -165,6 +165,14 @@ def _repo_path(f):
     return _strip_root(_clean_cell(f or ""))
 
 
+def _same_loc(it, ai):
+    """書き起こした項目と捨てた Devin の指摘が同じ位置か。Devin の指摘のパスは行番号を分けてあるので、末尾の :数字 を
+    削らずに比べる（docs/release と docs/release:2026 を同じファイルにしない。52 周目の指摘）"""
+    def p(f):
+        return re.sub(r"^\./", "", _unwrap(_strip_root(_unwrap(str(f or "")))))
+    return p(it.get("file")) == p(ai.get("file")) and str(it.get("line")) == str(ai.get("line"))
+
+
 def _in_tree(rev, path):
     """path が rev の木にあるか。git が失敗したら None（呼び出し側は「分からない」を安全な側に倒す）"""
     if not (isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", rev)):
@@ -1150,6 +1158,8 @@ def summarize(run):
         if lv["malformed"]:
             auto_items.append({
                 "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
+                # 本文にセキュリティの語があれば、昇格の検査に掛ける（捨てた出力の項目と同じ。52 周目の指摘）
+                "category": "security" if security_words(text) else "",
                 "summary": "%s の出力が決めた形（[High]/[Medium]/[Low] path:line 要約 の行と最後の FINDINGS: <件数>、"
                            "または NO_FINDINGS だけ）に合わない。生出力を読んで指摘を書き起こす" % name,
             })
@@ -1715,7 +1725,7 @@ def cmd_record(a):
                 # 「同じ問題」と示したときだけまとめる（同じ行の別の問題を黙って消さない）
                 same = [it for it in items if not str(it.get("id", "")).startswith("auto-") and not it.get("_absorbed")
                         and ai["source"] in re.split(r"[+,\s]+", str(it.get("source", "")))
-                        and _repo_path(it.get("file")) == _repo_path(ai["file"]) and str(it.get("line")) == str(ai["line"])]
+                        and _same_loc(it, ai)]
                 if same:
                     it = same[0]
                     it["_absorbed"] = True   # 1 項目がまとめるのは捨てた指摘 1 件まで（同じ行の別の指摘を一緒に消さない）

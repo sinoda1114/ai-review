@@ -533,7 +533,16 @@ while IFS= read -r ex; do
   [ -n "$ex" ] || continue
   # どちらかのロケールで除外に当たった名前を外す（UTF-8 として正しい名前は元のロケールで、不正なバイトの名前は C で当たる）
   exempted="$(printf '%s\n' "$secret_paths" | rule_grep -iE -- "$ex")"; rc=$?
-  filtered="$(printf '%s\n' "$secret_paths" | EX="$exempted" awk 'BEGIN { n = split(ENVIRON["EX"], a, "\n"); for (i = 1; i <= n; i++) x[a[i]] = 1 } !($0 in x)')"
+  # 除外に当たった名前はファイルで awk に渡す（環境変数では大きさの上限で awk が起動できないことがある）。絞り込みに
+  # 失敗したら、空の一覧で秘密情報を消さずに判定エラーにする（52 周目の指摘）
+  frc=1; _extmp="$(mktemp "${TMPDIR:-/tmp}/escalation-exempt.XXXXXX" 2>/dev/null)" && printf '%s\n' "$exempted" > "$_extmp" \
+    && { filtered="$(printf '%s\n' "$secret_paths" | awk 'NR == FNR { x[$0] = 1; next } !($0 in x)' "$_extmp" -)"; frc=$?; }
+  [ -n "$_extmp" ] && rm -f "$_extmp"
+  if [ $frc -ne 0 ]; then
+    echo "ERROR: secret_exempt の絞り込みに失敗しました" >&2
+    echo '{"error":"secret_exempt の絞り込みに失敗しました"}'
+    exit 2
+  fi
   if [ $rc -gt 1 ]; then
     # stdout は呼び出し側が失敗時に捨てるので、status.txt に残る stderr にも出す
     echo "ERROR: secret_exempt のパターンが不正です: ${ex}" >&2

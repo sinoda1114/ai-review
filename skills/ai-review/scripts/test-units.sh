@@ -1486,5 +1486,39 @@ w = s[s.index("wait_group() {"):]
 i = w.index('kill -0 "$p"')
 assert "waited_" in w[w.rfind("\n", 0, i - 200):i], w[i - 300:i + 50]
 PY
+# ---- 52 周目の指摘 ----
+# escalation-check: secret_exempt の絞り込み（awk）が失敗したら、空の一覧で秘密情報を消さずに判定エラーにする
+mkdir -p "$T/a52bin"; printf '#!/bin/bash\ncase "$*" in *NR\\ ==\\ FNR*|*ENVIRON\\[\\"EX\\"\\]*) exit 2 ;; esac\nexec /usr/bin/awk "$@"\n' > "$T/a52bin/awk"; chmod +x "$T/a52bin/awk"
+r52="$T/r52"; mkdir -p "$r52" && ( cd "$r52" && git init -q -b main && echo x > a && G add . && G commit -qm i && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && printf 'K=v\n' > .env && G add -f .env && G commit -qm s ) >/dev/null 2>&1
+{ cat "$here/../escalation-rules.txt"; printf 'secret_exempt ^nothing-matches-this$\n'; } > "$T/r52-rules.txt"
+o52="$(cd "$r52" && PATH="$T/a52bin:/usr/bin:/bin" /bin/bash "$ESC" --base origin/main --rules "$T/r52-rules.txt" 2>/dev/null)"; rc52=$?
+[ $rc52 -eq 2 ] && printf '%s' "$o52" | grep -q '"error"' && ok "escalation-check: secret_exempt の絞り込みが失敗したら判定エラーにする（秘密情報を一覧から消さない）" || ng "escalation-check（52 周目 絞り込み）: rc=$rc52 $o52"
+out="$(python3 -I - "$here" "$T" <<'PY52' 2>&1
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+# 捨てた Devin の指摘をまとめる位置の比較は、パスの末尾の :数字 を削らない（docs/release と docs/release:2026 は別のファイル）
+ai = {"source": "discarded:devin-review", "file": "docs/release:2026", "line": 12}
+if gate._same_loc({"file": "docs/release", "line": 12}, ai) or not gate._same_loc({"file": "./docs/release:2026", "line": 12}, ai):
+    bad.append("same_loc")
+if not gate._same_loc({"file": "`src/a.py`", "line": "3"}, {"file": "src/a.py", "line": 3}):
+    bad.append("same_loc unwrap")
+# 形の崩れた Devin の出力の parse の自動項目は、本文にセキュリティの語があれば category=security にする
+d = os.path.join(sys.argv[2], "fmt52"); os.makedirs(d, exist_ok=True)
+open(os.path.join(d, "own-review.md"), "w").write("## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n")
+open(os.path.join(d, "devin-review.md"), "w").write("- [High] api.py:3 RCE via eval\nFINDINGS: 1\n")
+p = [i for i in gate.summarize(d)["auto_items"] if i["source"] == "parse:devin-review"]
+if not (p and p[0].get("category") == "security"):
+    bad.append(("parse category", p))
+open(os.path.join(d, "devin-review.md"), "w").write("- [Low] a.py:3 typo in the message\nFINDINGS: 1\n")
+p = [i for i in gate.summarize(d)["auto_items"] if i["source"] == "parse:devin-review"]
+if not (p and p[0].get("category", "") == ""):
+    bad.append(("parse category none", p))
+print("ok" if not bad else bad)
+PY52
+)"
+[ "$out" = "ok" ] && ok "gate: 捨てた指摘の位置の比較は :数字 を削らず、形の崩れた出力の parse の項目にセキュリティの種別を付ける" || ng "gate（52 周目）: $out"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]
