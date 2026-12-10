@@ -23,9 +23,24 @@
 #
 # bash 3.2（macOS 既定）で動く。連想配列・mapfile は使わない。
 set -uo pipefail
-# 名前と本文の照合・加工はバイトで行う（UTF-8 のロケールでは、grep・sed・tr が不正なバイトを含む行を落としたり止まったりし、
-# 秘密情報のファイルを見落とす。49 周目の指摘）。JSON の書き出し（json_escape）と切り詰め（trunc_chars）はロケールに依らない
+# 名前と本文の加工はバイトで行う（UTF-8 のロケールでは、grep・sed・tr が不正なバイトを含む行を落としたり止まったりし、
+# 秘密情報のファイルを見落とす。49 周目の指摘）。JSON の書き出し（json_escape）と切り詰め（trunc_chars）はロケールに依らない。
+# ルールの照合（grep -i）だけは、元のロケールでも照合して結果を合わせる（rule_grep。50 周目の指摘）
+_user_lc_set="${LC_ALL+1}"; _user_lc="${LC_ALL-}"
 export LC_ALL=C
+
+# rule_grep <grep の引数…>: ルールの照合。元のロケール（UTF-8 なら CLÉ と clé を大文字小文字の違いとして扱う）と C（不正な
+# UTF-8 のバイトを含む行も落とさない）の両方で照合し、出た行を合わせる（-v なら、どちらかで残った行を残す）。
+# 終了コードは grep と同じ（どちらかが 2 以上なら 2、行が出れば 0、出なければ 1）
+rule_grep() {
+  local in o1 o2 r1 r2
+  in="$(cat; printf x)"; in="${in%x}"
+  o1="$(printf '%s' "$in" | if [ -n "$_user_lc_set" ]; then LC_ALL="$_user_lc" grep "$@"; else ( unset LC_ALL; exec grep "$@" ); fi)"; r1=$?
+  o2="$(printf '%s' "$in" | grep "$@")"; r2=$?
+  { [ $r1 -gt 1 ] || [ $r2 -gt 1 ]; } && return 2
+  [ $r1 -eq 0 ] || [ $r2 -eq 0 ] || return 1
+  printf '%s\n%s\n' "$o1" "$o2" | awk 'NF && !seen[$0]++'
+}
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 rules="$here/../escalation-rules.txt"
@@ -458,19 +473,19 @@ read_rules() {
     if [ "${secret_only:-0}" = "0" ] && { [ "$kind" = "secret" ] || [ "$kind" = "secret_exempt" ]; }; then continue; fi
     case "$kind" in
       path)
-        hit="$(printf '%s\n' "$files" | grep -iE -m1 -- "$pat" || true)"
+        hit="$(printf '%s\n' "$files" | rule_grep -iE -m1 -- "$pat" | awk 'NR == 1' || true)"
         [ -n "$hit" ] && add_reason "A:path:$hit"
         ;;
       content)
         # 秘密ファイル由来の行は本文を絶対に理由へ載せない（外部モデルにもレポートにも出さない）。
         # そのため判定対象を content_lines（secret パス除外済み）に限定する。
-        hit="$(printf '%s\n' "$content_lines" | grep -iE -m1 -- "$pat" || true)"
+        hit="$(printf '%s\n' "$content_lines" | rule_grep -iE -m1 -- "$pat" | awk 'NR == 1' || true)"
         [ -n "$hit" ] && add_reason "B:content:$(trunc_chars "$hit")"
         ;;
       secret)
         # 共通ルールとプロジェクトのルールの一致は分けて持つ。secret_exempt は共通ルールの一致にだけ効かせ、
         # プロジェクトが secret で明示したもの（外部へ送らない指定）は除外で消さない
-        hit="$(printf '%s\n' "${secret_candidates:-$files}" | grep -iE -- "$pat" || true)"
+        hit="$(printf '%s\n' "${secret_candidates:-$files}" | rule_grep -iE -- "$pat" || true)"
         if [ -n "$hit" ]; then
           if [ "$f" = "$rules" ]; then
             secret_paths="$secret_paths
@@ -516,7 +531,7 @@ secret_only=0
 # 秘密情報が全部外れて外部モデルへ送られる。その場合は判定せずに止める（run-reviews.sh は記録させない）
 while IFS= read -r ex; do
   [ -n "$ex" ] || continue
-  filtered="$(printf '%s\n' "$secret_paths" | grep -viE -- "$ex")"; rc=$?
+  filtered="$(printf '%s\n' "$secret_paths" | rule_grep -viE -- "$ex")"; rc=$?
   if [ $rc -gt 1 ]; then
     # stdout は呼び出し側が失敗時に捨てるので、status.txt に残る stderr にも出す
     echo "ERROR: secret_exempt のパターンが不正です: ${ex}" >&2

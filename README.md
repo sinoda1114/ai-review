@@ -31,7 +31,7 @@ git push ─ pre-push フックが記録（git のディレクトリの中の ai
 ```
 
 - レビュアーは、ユーザーやレビュー対象の設定（CLAUDE.md、フック、`.claude/`・`.codex/`・`.devin/`、`AGENTS.md`）を読まない形で起動し、道具は読み取りと読み取り系の git だけに絞ります。レビュー対象のコードにレビュアーを乗っ取られないようにするためです。
-- 効いているかは `skills/ai-review/scripts/probe-permissions.sh` で実機で確かめられます。
+- 自前観点（claude）の道具の許可・拒否と設定の隔離が効いているかは、`skills/ai-review/scripts/probe-permissions.sh` で実機で確かめられます。このスクリプトは Devin を起動せず、Codex も今の起動の引数（`--ignore-user-config` など）では起動しないので、Devin と Codex の隔離は確かめられません。Devin の隔離（sandbox-exec のプロファイル・門番の git・作業コピー）は、`test-units.sh` の sandbox-exec の実測と `test-gate.sh` のダミー実行で確かめています。
 
 ## 必要なもの
 
@@ -115,7 +115,7 @@ clone する場所は `~/.claude/skills/` の外にしてください（`~/.clau
 - **組織アカウントの Devin は自動で使いません**。組織が配る必須のプラグインはセッションの開始時に入るので、起動の前の `devin plugins list` の確認では見えません。そのフックは道具の拒否の外で動き、レビュー対象を受け取って、利用者の権限でコマンドを実行できます。そこで起動の前に `devin auth status` を読み、`Enterprise: no` で `Tier:` が `Devin Free`・`Devin Trial`・`Devin Pro` のときだけ Devin を使います。それ以外（`Devin Teams`・`Devin Enterprise`、欄が読めない）は Codex に切り替えます。個人アカウントには組織が配るプラグインが無いので、起きません。
 - **コストは測っていません**。
 - 本物だが急がない指摘を「後回し」にする片づけ方がまだ無く、直すか理由を検証させるかの 2 択です。
-- 結論の判定は AI の出力の書式（`VERDICT:` 行や Devin の `[High]`、Codex の `[P1]` など）に頼っています。書式が変われば、止める側に倒すように作ってあります。
+- 結論の判定は AI の出力の書式（`VERDICT:` 行や、Devin に決めた形（`[High] path:line 要約` の行と最後の `FINDINGS: <件数>`、指摘が無ければ `NO_FINDINGS` だけ）、Codex の `[P1]` など）に頼っています。Devin の出力が決めた形に合わなければ、段を推し量らずに MUST-ADDRESS 以上にします（PASS にしない）。
 
 ## このリポジトリの中身
 

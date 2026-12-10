@@ -18,8 +18,9 @@
 結論の段（DESIGN-v3.md §4）:
   own-review / own-security の結論行 BLOCK / MUST-ADDRESS / PASS をそのまま使う。
   Codex の [P1] は BLOCK 相当、[P2] / [P3] は MUST-ADDRESS 相当。
-  Devin の行頭の [High] は BLOCK 相当、[Medium] / [Low] は MUST-ADDRESS 相当。どちらも無く
-  「No problems found.」の行があれば PASS、どちらも無い出力は読めないものとして MUST-ADDRESS。
+  Devin は決めた形（[High]/[Medium]/[Low] path:line 要約 の行と最後の FINDINGS: <件数>、または NO_FINDINGS だけ）
+  だけを読む。[High] は BLOCK 相当、[Medium] / [Low] は MUST-ADDRESS 相当、NO_FINDINGS だけなら PASS。
+  形に合わない出力は読めないものとして MUST-ADDRESS（形どおりの [High] があれば BLOCK）。
   判定表の欠け（再実行しても埋まらない）と、結論行を読めない出力は MUST-ADDRESS。
   レビュー結果が 1 つも無ければ block。
 """
@@ -336,727 +337,70 @@ def codex_levels(text):
     return {"P1": p[0] + p[1], "P2": p[2], "P3": p[3]}
 
 
-# Devin には出力の形だけを指定している（行頭に [High] / [Medium] / [Low]、無ければ「No problems found.」の 1 行）。
-# 形がずれても軽い側に落とさないよう、行頭（表の先頭のセル・引用の > ・箇条書き・番号・見出しの後ろを含む）の
-# [High]、(High)、**High**、High:、Severity: High を数える。大文字小文字は問わない
-_SEV = r"(?P<s>high|medium|low)"
-_DEVIN_PREFIX = re.compile(r"^\s*(?:\|\s*)?(?:>\s*)*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?")
-_DEVIN_FORMS = [
-    re.compile(r"^[*_`]*\[" + _SEV + r"\]", re.I),
-    re.compile(r"^[*_`]*\(" + _SEV + r"\)", re.I),
-    re.compile(r"^(?P<d>\*\*|__)" + _SEV + r"(?P=d)", re.I),
-    re.compile(r"^[*_`]*" + _SEV + r"[*_`]*\s*[:：]", re.I),
-    re.compile(r"^[*_`]*severity[*_`]*\s*[:：][\s*_`\[(]*" + _SEV + r"\b", re.I),
-]
-# 表の先頭のセルが段だけ（| High | path | … |）
-_DEVIN_CELL = re.compile(r"^\s*\|\s*[*_`\[(]*" + _SEV + r"[*_`\])]*\s*\|", re.I)
-# 段の付け方に見える語（行の途中でも）。これがあるのに上の形の行が 1 つも無ければ、読めない出力にする
-_DEVIN_LOOSE = re.compile(r"\[(?P<a>high|medium|low)\]|\((?P<b>high|medium|low)\)|\*\*(?P<c>high|medium|low)\*\*|"
-                          r"severity\s*[:：]\s*\W*(?P<d>high|medium|low)\b|"
-                          r"\b(?P<e>high|medium|low)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b)|"
-                          # 表の 2 列目以降のセルの段（| app.py:12 | High | … |）と、コロンの無い「severity High」
-                          r"\|\s*[*_`\[(]*(?P<f>high|medium|low)[*_`\])]*\s*\||"
-                          r"severity\s+[*_`\[(]*(?P<g>high|medium|low)\b|"
-                          # High に寄せる語（Critical・Blocker・P0・P1）
-                          r"(?P<h>\[(?:critical|blocker|p0|p1)\]|\((?:critical|blocker|p0|p1)\)|\*\*(?:critical|blocker|p0|p1)\*\*|"
-                          r"\b(?:critical|blocker)\s*[*_`]*\s*[:：](?!\s*[*_`]*\s*(?:0|none|n/?a)\b))", re.I)
-
-
-# 段の行の後ろ（理由の部分）で数える段の語。散文の「high:」や位置（config/high:12）は数えない。
-# High に寄せる語（Critical・Blocker・P0・P1）の括弧・太字も数える（行頭が [Medium] でも、同じ行の [Critical] を落とさない）
-_DEVIN_LOOSE_TAG = re.compile(r"\[(high|medium|low|critical|blocker|p0|p1)\]|\((high|medium|low|critical|blocker|p0|p1)\)|"
-                              r"\*\*(high|medium|low|critical|blocker|p0|p1)\*\*", re.I)
-_DEVIN_HIGH_WORDS = ("high", "critical", "blocker", "p0", "p1")
-
-
-# インラインコード（`…`）。理由の中で段の語を引用しただけ（`[High]` というタグ…）は数えない
-_DEVIN_CODE_SPAN = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)")
-
-
-def _devin_unquote(t):
-    return _DEVIN_CODE_SPAN.sub(" ", t)
-
-
-def _devin_loose_tag(tail):
-    """段の行の後ろの部分から、先頭の位置（path:line）と引用を外して、括弧・太字の段の語を探す"""
-    r = _devin_head_loc(tail)
-    # 外した位置の部分に段の印があれば、外さずに全体を見る（理由の文を位置として飲み込んだとき）。ただし空白の無い
-    # パス（app/[high]/page.tsx:12 のような確定した位置）は、括弧が段に見えても位置として外す
-    if r and (not re.search(r"\s", r[0]) or not _DEVIN_LOOSE_TAG.search(_devin_unquote(tail[:r[2]]))):
-        tail = tail[r[2]:]
-    tail = _devin_unquote(tail)
-    found = high = False
-    for mm in _DEVIN_LOOSE_TAG.finditer(tail):
-        found = True
-        if (mm.group(1) or mm.group(2) or mm.group(3)).lower() in _DEVIN_HIGH_WORDS:
-            high = True
-    return found, high
-
-
-# 見出しで段を分けた形（### High、### High Severity Issues）と、行頭の「High severity: …」。
-# 読める段の行ではないが、段の付け方なので読めない形の段として数える（High なら BLOCK）
-_DEVIN_HEADING = re.compile(r"^\s*#{1,6}\s+[*_`\[(]*(high|medium|low|critical|blocker|p0|p1)(?![-\w])", re.I)
-# 見出しの行（段の語の有無を問わない。見出しの段は、次の見出しまでの位置付きの行に効かせる）
-_DEVIN_ANY_HEADING = re.compile(r"^\s*#{1,6}\s")
-# 段の無い位置付きの行の、High に寄せる単語（形を問わない。インラインコードと位置を外してから見る）。
-# 形がずれても軽い側に落とさないための規則で、誤って High にする側に倒れるのはかまわない
-_DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
-
-
-# 明示の重大度の書き方（Severity: High・Risk: High.・**Priority**: Critical・high-severity など）。段の行の形でなくても、
-# 他の段の行や「No problems found.」と混ざっていても High として数える
-_DEVIN_EXPLICIT_HIGH = re.compile(
-    r"\b(?:severity|risk|priority)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"
-    r"|\bimpact[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b(?![ \t]+[A-Za-z])"
-    r"|\b(?:high|critical)[\s-]+(?:severity|risk|priority)\b", re.I)
-# 段の行の後ろ（理由の文）では、ラベルの形（Risk: High・Severity: Critical）だけを明示の High にする。理由の文の
-# 「this is a high-risk operation」を数えると、[Low] 1 件で BLOCK になる（30 周目の指摘）
-_DEVIN_EXPLICIT_HIGH_LABEL = re.compile(
-    r"\b(?:severity|risk|priority)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"   # Priority: P1 も（48 周目の指摘）
-    # Impact は、値の後ろに説明が続く（Impact: high CPU usage）なら段のラベルにしない（49 周目の指摘）
-    r"|\bimpact[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b(?![ \t]+[A-Za-z])", re.I)
-# 打ち消しの言い方（no high-severity issues・not any high-risk changes）。否定の語が直前の数語にあれば明示の High にしない。
-# 範囲の言い方は、High の直前に続けて書いたもの（focused on the high-risk areas）だけを打ち消しにする。any・on the のような
-# 否定でない語は打ち消しにしない（any unauthenticated user, high severity を数える。2026-12-09 の 27 周目の指摘）
-# 否定の語と High の間に置けるのは、限定の語（any・other など）だけ（No CSRF token on this form, high severity のように
-# 名詞やカンマが挟まる文は打ち消しにしない。2026-12-09 の 28 周目の指摘）
-_DEVIN_NEGATION = re.compile(r"\b(?:no|not|none|without|zero|nothing|never)\s+"
-                             r"(?:(?:any|other|further|real|significant|major|obvious|remaining)\s+)?$"
-                             r"|\bfocus(?:ed|ing)?\s+on(?:\s+the)?\s*$", re.I)
-
-
-def _devin_explicit_high(l, label_only=False):
-    """行（段の行なら段の後ろ）に、打ち消されていない明示の重大度の High があるか。インラインコード（`risk: high` など、
-    設定や表示の引用）は数えない。label_only なら、ラベルの形（Risk: High）だけを数える（段の行の後ろ）"""
-    # 位置（path:line）も外す（src/high-risk/policy.py:12 のディレクトリ名を重大度にしない。29 周目の指摘）
-    l = _DEVIN_LOC_BARE.sub(" ", _DEVIN_LOC.sub(" ", _devin_unquote(l)))
-    for m in (_DEVIN_EXPLICIT_HIGH_LABEL if label_only else _DEVIN_EXPLICIT_HIGH).finditer(l):
-        if m.group(0)[:1].lower() in "hc" and _DEVIN_NEGATION.search(l[:m.start()]):
-            continue
-        return True
-    return False
-
-
-def _devin_high_word(l):
-    """段の無い位置付きの行に、High に寄せる単語があるか"""
-    return bool(_DEVIN_HIGH_WORD.search(_DEVIN_LOC_BARE.sub(" ", _DEVIN_LOC.sub(" ", _devin_unquote(l)))))
-_DEVIN_SEV_WORD = re.compile(r"^[*_`\[(]*(high|medium|low)[*_`\])]*\s+severity\b", re.I)
-
-
-def _devin_heading_sev(l):
-    m = _DEVIN_HEADING.match(l)
-    if not m:
-        m = _DEVIN_SEV_WORD.match(l[_DEVIN_PREFIX.match(l).end():])
-    if not m:
-        return None
-    w = m.group(1).lower()
-    return "high" if w in _DEVIN_HIGH_WORDS else w
-
-
-def _devin_loose(l):
-    """行の中の段に見える語。(見つかったか, その中に high があるか)。
-    引用（`…`）と位置（levels/high:12 のような path:line）は外してから見る"""
-    found = high = False
-    l = _DEVIN_LOC.sub(" ", _devin_unquote(l))
-    for m in _DEVIN_LOOSE.finditer(l):
-        found = True
-        if m.group("h") or (m.group("a") or m.group("b") or m.group("c") or m.group("d") or m.group("e")
-                            or m.group("f") or m.group("g") or "").lower() == "high":
-            high = True
-    return found, high
-_DEVIN_NONE = re.compile(r"^\s*[*_`>]*\s*No problems found\.?\s*[*_`]*\s*$", re.I)
-# 段の後ろが件数・none だけの行は集計の行で、指摘ではない（- High: 0、**Low:** none、| High | 0 |）
-# （- High: 0 issues、- Medium: None found、- Low: 0 findings。「no input validation …」のような指摘は集計にしない）
-_DEVIN_SUMMARY = re.compile(r"(?:\d+|none|n/?a|nothing|zero|no)"
-                            r"(?:\s+(?:issues?|problems?|findings?|items?|found|identified|reported|detected))*\.?", re.I)
-# High に寄せる段の語の集計の行（Critical: 1 finding、| P1 | 2 |）の頭。後ろが件数だけのときだけ集計の行にする
-# （Critical: 0-length buffer … は指摘の行。32 周目の指摘）
-_DEVIN_HIGH_COUNT_HEAD = re.compile(r"^[\s*_`|#>-]*(?:\d+[.)]\s+)?[\s*_`]*(critical|blocker|p0|p1)\b[*_`\])]*\s*[:：|]", re.I)
-# 明示の重大度の集計の行（| Severity: High | 0 findings |・- Severity: High: 0 issues）の頭（32 周目の指摘）
-_DEVIN_EXPLICIT_ROW = re.compile(r"^[\s*_`|#>-]*(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"
-                                 r"[*_`\])]*\s*[:：|—–-]", re.I)
-_DEVIN_SUMMARY_STRIP = " \t*_`:：|-—–"
-# 1 行の長さの上限（位置の正規表現が長い行で詰まらないように。指摘の行はこれより十分短い）
-_DEVIN_MAX_LINE = 2000
-_DEVIN_LOC = re.compile(r"([\w./@+-]+\.[\w]+|[\w./@+-]+/[\w.@+-]+):(\d+)")
-# 拡張子もスラッシュも無いファイル名（Dockerfile:12、Makefile:3）。上で見つからないときだけ使う
-# 箇条書き（字下げを含む）。段の見出しの下の、位置も段も無い指摘に使う（39 周目の指摘）。段の行の子（字下げの深い
-# Suggestion など）は、呼び出し側が _devin_item_indent で外す（40 周目の指摘）
-_DEVIN_TOP_ITEM = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])\s+\S")
-# 「無し」だけの箇条書き（- None・- N/A・- No issues found.・- なし）。見出しの下でも指摘に数えない
-_DEVIN_EMPTY_ITEM = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])\s+[*_`]*\s*(?:none|n/?a|nothing|no (?:issues|findings|problems)(?: found)?|なし)\.?\s*[*_`]*\s*$", re.I)
-_DEVIN_LOC_BARE = re.compile(r"(?<![\w./@+-])([A-Za-z_][\w@+-]*):(\d+)\b")
-
-
-def _devin_indent(l):
-    """行頭の字下げの幅（タブは 4 文字に数える）"""
-    w = 0
-    for ch in l:
-        if ch == " ":
-            w += 1
-        elif ch == "\t":
-            w += 4
-        else:
-            break
-    return w
-
-
-def _devin_child_item(l, parent):
-    """段の見出しの下の箇条書きが、直前の指摘（段の行か、数えた箇条書き。字下げの幅が parent）の子か"""
-    return parent is not None and _devin_indent(l) > parent
-
-
-def _devin_is_summary(tail):
-    return bool(_DEVIN_SUMMARY.fullmatch(tail.strip(_DEVIN_SUMMARY_STRIP)))
-
-
-def _devin_row_count(head, l, digits_only):
-    """head（集計の行の頭の正規表現）に当たり、後ろが件数だけの行なら件数。そうでなければ None。
-    digits_only なら、件数が数字のときだけ集計の行にする（none・no は 0 として数えない）"""
-    m = head.match(l)
-    if not m:
-        return None
-    tail = l[m.end():]
-    if not _devin_is_summary(tail):
-        return None
-    d = re.match(r"\d+", tail.strip(_DEVIN_SUMMARY_STRIP))
-    if d:
-        return int(d.group())
-    return None if digits_only else 0
-
-
-def _devin_high_count(l):
-    """Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding・| P1 | 2 |・Critical: none）なら件数、そうでなければ None"""
-    return _devin_row_count(_DEVIN_HIGH_COUNT_HEAD, l, False)
-
-
-def _devin_high_label(l):
-    """行頭が Critical・Blocker・P0・P1 のラベル（P1: The service stops …）で、集計の行でない指摘か（位置の有無を問わない。
-    33 周目の指摘）"""
-    return bool(_DEVIN_HIGH_COUNT_HEAD.match(l)) and _devin_high_count(l) is None
-
-
-# 段の語だけの、まとまりの見出し（**High Issues**・🔴 High・High (2):・Critical findings —）。# の無い見出しも、
-# 次の位置付きの行に段を効かせる（33 周目の指摘）
-_DEVIN_GROUP_LABEL = re.compile(
-    r"^\s*(?:>\s*)*(?:[-*+]\s+)?(?:[^\w\s*_`]+\s*)?[*_`]*\s*(high|medium|low|critical|blocker|p0|p1)"
-    r"(?:\s+(?:issues?|findings?|severity|priority|problems?|risks?))*\s*(?:\(\d+\))?\s*[*_`]*\s*[:：—–-]?\s*[*_`]*\s*$", re.I)
-# 「無し」だけの行（- None.・(none)・None found・No high-severity issues found.・なし）。段の見出しの下の中身に数えない
-_DEVIN_EMPTY_LINE = re.compile(
-    r"^[\s>*_`(\[-]*(?:(?:[-*+]|\d+[.)])\s+)?[*_`(\[]*\s*"
-    r"(?:none|n/?a|nothing|なし|no(?:\s+[\w-]+){0,3}?\s+(?:issues?|findings?|problems?|vulnerabilities|risks?))"
-    r"(?:\s+(?:were\s+)?(?:found|identified|reported|detected))?\s*[.!]?\s*[*_`)\]]*\s*\.?\s*$", re.I)
-
-
-def _devin_empty_item(l):
-    """「無し」だけの箇条書きか（- None.・- No high-severity issues found.・1. No issues were found.）。段の見出しの下でも
-    指摘に数えない。見出しの中身の判定（_devin_high_section）と同じ広さで見る（42 周目の指摘）"""
-    return bool(_DEVIN_EMPTY_ITEM.match(l) or _DEVIN_EMPTY_LINE.match(l))
-
-
-# 区切りだけの行（---・***・| --- |）
-_DEVIN_RULE_LINE = re.compile(r"^[\s\-*_=|:]+$")
-
-
-def _devin_heading_level(l):
-    """# の見出しの深さ（# の数）。# の見出しでなければ 0"""
-    m = re.match(r"^\s*(#{1,6})\s", l)
-    return len(m.group(1)) if m else 0
-
-
-def _devin_sub_heading(l, level):
-    """段の見出し（深さ level）の下の、段の無いより深い # の見出し（## High の下の ### 指摘の名前）か。
-    親の段を引き継ぐ（44 周目の指摘）。level が 0（# の無いまとまりの見出し）なら引き継がない"""
-    d = _devin_heading_level(l)
-    # 「無し」だけの小見出し（### No issues found）は中身ではない（47 周目の指摘）
-    return bool(level) and d > level and not _devin_heading_sev(l) and not _devin_group_label(l) \
-        and not _devin_empty_item(re.sub(r"^\s*#{1,6}\s*", "", l))
-
-
-# 段の語の無い、指摘の一覧の見出し（## Findings・## Issues Found）。Medium・Low と同じく、下の文章を指摘に数える（48 周目の指摘）
-# 太字だけの見出し（**Findings**）も同じに扱う（49 周目の指摘）
-_DEVIN_FINDINGS_HEAD = re.compile(r"^\s*(?:#{1,6}\s+)?[*_`]*\s*(?:findings?|issues?|problems?|bugs?)(?:\s+(?:found|identified))?"
-                                  r"\s*[*_`]*\s*[:：]?\s*[*_`]*\s*$", re.I)
-
-
-def _devin_high_section(lines, levels=("high",)):
-    """段の語だけの High の見出し（levels で Medium・Low の見出しも見られる）（## High Severity Findings・**High Issues**。件数 0 は除く）の下に、中身があるか。
-    中身に数えないもの: 空行・区切り・「無し」だけの行・集計の行・段の行（その段で数える）とその続き（字下げの深い子と、
-    空行までの地の文）。見出しそのものは指摘に数えない（41 周目の指摘）"""
-    pending = False
-    plevel = 0       # High の見出しの深さ
-    finding = None   # 直前の段の行の字下げの幅
-    cont = False     # 段の行の直後の、空行までの続き
-    # Medium・Low の見出しは、位置も段も無い文章だけを見る（箇条書き・位置の行・小見出しは本体の数え方がその段で数える。
-    # 45 周目の指摘）
-    prose_only = "high" not in levels
-    sub = False      # Medium・Low の見出しの下の小見出しで、下にまだ中身（段の行・位置・箇条書き・「無し」）が無い
-    for raw in lines:
-        l = raw[:_DEVIN_MAX_LINE]
-        if pending and _devin_sub_heading(l, plevel):
-            if prose_only:
-                # 小見出しだけで書いた指摘は、下に中身が無ければ読めない形の指摘に数える（小見出しの名前が「無し」なら
-                # 数えない。46 周目の指摘）
-                if sub:
-                    return True
-                sub = not _devin_empty_item(re.sub(r"^\s*#{1,6}\s*", "", l))
-                finding, cont = None, False
-                continue
-            return True   # High の見出しの下の小見出し（### 指摘の名前）は、それ自体が High の中身（44 周目の指摘）
-        if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l) or _DEVIN_FINDINGS_HEAD.match(l):
-            if sub:
-                return True
-            g = _devin_group_label(l) or _devin_heading_sev(l) or ("findings" if _DEVIN_FINDINGS_HEAD.match(l) else None)
-            pending = g in levels and _devin_label_count(l) != 0
-            plevel = _devin_heading_level(l)
-            finding, cont = None, False
-            continue
-        if not l.strip():
-            cont = False
-            continue
-        if not pending:
-            continue
-        sev, summary, _ = devin_line_info(l)
-        if sub and not _DEVIN_RULE_LINE.match(l):
-            sub = False   # 小見出しの下の中身は、ほかの行と同じに見る
-        if sev:
-            finding, cont = _devin_indent(l), True
-            continue
-        if summary or _DEVIN_EMPTY_LINE.match(l) or _DEVIN_NONE.match(l) or _DEVIN_RULE_LINE.match(l):
-            continue
-        if finding is not None and _devin_indent(l) > finding:
-            continue
-        if cont and not _DEVIN_TOP_ITEM.match(l):
-            continue
-        if prose_only and (_DEVIN_TOP_ITEM.match(l) or _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)):
-            continue
-        return True
-    return sub
-
-
-# 見出しの末尾の件数（## High Severity Findings (0)・**High Issues (2)**・### Critical: 0）
-_DEVIN_LABEL_COUNT = re.compile(r"(?:\(\s*(\d+)\s*\)|[:：]\s*(\d+))\s*[*_`]*\s*[:：]?\s*[*_`]*\s*$")
-
-
-def _devin_label_count(l):
-    """見出しの末尾に件数があればその数、無ければ None（件数 0 の見出しは段に数えない。34 周目の指摘）"""
-    m = _DEVIN_LABEL_COUNT.search(l)
-    if not m:
-        return None
-    return int(m.group(1) or m.group(2))
-
-
-def _devin_group_label(l):
-    """まとまりの見出しなら high / medium / low、そうでなければ None"""
-    m = _DEVIN_GROUP_LABEL.match(l)
-    if not m:
-        return None
-    w = m.group(1).lower()
-    return "high" if w in _DEVIN_HIGH_WORDS else w
-
-
-def _devin_explicit_count(l):
-    """明示の重大度の集計の行（| Severity: High | 0 findings |）なら件数、そうでなければ None"""
-    return _devin_row_count(_DEVIN_EXPLICIT_ROW, l, False)
-
-
-def devin_line_info(l):
-    """行頭の段を読む。(段 or None, 集計の行か, 段の後ろの残り) を返す。
-    段の語だけの見出し（## High:・**High**・High:）は指摘ではなく、まとまりの見出しとして扱う（下の中身で数える。
-    「- None.」だけの High の見出しを、具体的な High の指摘にしない。43 周目の指摘）"""
-    if _devin_group_label(l):
-        return None, False, l
-    m = _DEVIN_CELL.match(l)
-    if m:
-        tail = l[m.end():]
-        if _devin_is_summary(tail):
-            return None, True, tail
-        return m.group("s").capitalize(), False, tail
-    rest = l[_DEVIN_PREFIX.match(l).end():]
-    for r in _DEVIN_FORMS:
-        m = r.match(rest)
-        if m:
-            tail = rest[m.end():]
-            if _devin_is_summary(tail):
-                return None, True, tail
-            return m.group("s").capitalize(), False, tail
-    return None, False, l
-
-
-def devin_line_severity(l):
-    """行頭が段の形なら High / Medium / Low、そうでなければ None（集計の行も None）"""
-    return devin_line_info(l)[0]
-
-
-# パスには括弧を含みうる（src/auth/[id]/page.tsx、app/(group)/page.tsx）。先頭の ( と [ は、位置を括った書き方として外す
-# 行番号の後ろが「.js」や語の文字に続くなら、ファイル名の途中（foo:1.js:10）として、パスを先へ延ばす（48 周目の指摘）
-_DEVIN_LOC_AT = re.compile(r"([^\s`*|]+?):(\d+)(?!\.?\w)")
-# 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
-# （「SQL injection in app.py:11」のような理由の文をパスにしない）
-_DEVIN_LOC_AT_SP = re.compile(r"([^`*|\n]{1,300}?):(\d+)(?!\.?\w)")   # 行番号の終わりは _DEVIN_LOC_AT と同じ（49 周目の指摘）
-# 先頭の区切りと、段の閉じ側の装飾（**[Medium]** の後ろの ** など。空白か区切り（**[Medium]**: のコロン）が続くもの）を外す
-_DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*(?:[*_`]+(?=[\s|:：—–-]))?[\s|:：—–-]*")
-# 位置を囲む装飾（開きと閉じ）。対になっているときだけ外す（_config.py の _ や [slug] の [ はファイル名の一部）
-_DEVIN_LOC_WRAP = (("**", "**"), ("__", "__"), ("`", "`"), ("*", "*"), ("_", "_"), ("(", ")"), ("[", "]"))
-
-
-_REPO_ROOT = []
-
-
-def _repo_root():
-    """今いる場所の git の作業ツリーの直下（取れなければ今いる場所）。空白を含むルート直下のパスが実在するかを見るのに使う"""
-    if not _REPO_ROOT:
-        import subprocess
-        r = ""
-        try:
-            p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
-            r = p.stdout.strip() if p.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):
-            r = ""
-        _REPO_ROOT.append(r or os.getcwd())
-    return _REPO_ROOT[0]
-
-
-def _devin_loc_at(t, i):
-    """t[i:] の先頭の path:line。(path, line, 終わりの位置) か None。空白を含むパスはスラッシュを含むときか、
-    ルート直下に実在するとき（Dockerfile production:12）だけ（「SQL injection in app.py:11」をパスにしない）"""
-    m = _DEVIN_LOC_AT_SP.match(t, i)
-    if m and re.search(r"\s", m.group(1).strip()):
-        p = m.group(1).strip()
-        # 段の印（[High]・(P1) など）を含む候補は、理由の文まで飲み込んでいるので採らない。最初の / より前に空白がある候補
-        # （SQL injection in src/app.py）も、実在しなければ採らない
-        if not _DEVIN_LOOSE_TAG.search(p) and (
-                ("/" in p and not re.search(r"\s", p.split("/", 1)[0]))
-                or os.path.isfile(os.path.join(_repo_root(), p))):
-            return p, int(m.group(2)), m.end()
-    m = _DEVIN_LOC_AT.match(t, i)
-    return (m.group(1), int(m.group(2)), m.end()) if m else None
-
-
-def _devin_head_loc(tail):
-    """段の直後（tail の先頭）の path:line。(path, line, 終わりの位置) か None"""
-    i = _DEVIN_LOC_LEAD.match(tail).end()
-    for op, cl in _DEVIN_LOC_WRAP:
-        if tail.startswith(op, i):
-            r = _devin_loc_at(tail, i + len(op))
-            if r and tail.startswith(cl, r[2]):
-                return r[0], r[1], r[2] + len(cl)
-            break
-    return _devin_loc_at(tail, i)
-
-
-def devin_loc(l, tail=None):
-    """行の中の path:line。段の直後（tail の先頭）にあればそれを使う。見つからなければ ("", None)"""
-    if tail is not None:
-        r = _devin_head_loc(tail)
-        if r:
-            return r[0], r[1]
-    m = _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)
-    return (m.group(1), int(m.group(2))) if m else ("", None)
-
-
-_DEVIN_FENCE = re.compile(r"^\s*(```|~~~)")
-
-
-def _devin_lines(text):
-    """数える行。コードフェンスの中（例のコード）は数えないが、フェンスの外に段の行も「No problems found.」も
-    無い（回答全体をフェンスで囲んだ）ときは、フェンスの中も読む（High を見落とさない）"""
-    raw = text.splitlines()
-    out = [l[:_DEVIN_MAX_LINE] for l in _strip_fences(raw)]
-    if any(devin_line_info(l)[0] or _DEVIN_NONE.match(l) for l in out):
-        return out
-    return [l[:_DEVIN_MAX_LINE] for l in raw if not _DEVIN_FENCE.match(l)]
-
-
-def devin_findings(text):
-    """段の形の行を (段, 行, file, line) で返す（コードフェンスの中は数えない）"""
-    out = []
-    for l in _devin_lines(text):
-        sev, _, tail = devin_line_info(l)
-        if sev:
-            f, ln = devin_loc(l, tail)
-            out.append((sev, l.strip(), f, ln))
-    return out
-
-
-def devin_findings_security(text):
-    """devin_findings と同じ順で、それぞれの指摘（段の行と、次の段の行・見出しまでの続きの行）にセキュリティの語があるか"""
-    out = []
-    for l in _devin_lines(text):
-        sev, _, _ = devin_line_info(l)
-        if sev:
-            out.append(security_words(l))
-        elif out and _DEVIN_ANY_HEADING.match(l):
-            out.append(None)   # 見出しで続きを切る（印の None は最後に外す）
-        elif out and out[-1] is False and security_words(l):
-            out[-1] = True
-    return [x for x in out if x is not None]
-
-
-def _devin_fenced_untagged(text):
-    """言語を付けないフェンス（と markdown・text のフェンス）の中の行。言語を付けたフェンス（```yaml）はコードの例として、
-    明示の重大度の判定から外す（設定値の severity: high を指摘の段に数えない。49 周目の指摘）"""
-    lines = text.splitlines()
-    if not _split_fences(lines)[1]:
-        return []
-    out, fence, tagged = [], None, False
+# Devin には出力の形を決めて渡す（run-reviews.sh の devin_prompt）。gate.py はその形だけを読み、ほかの書き方は推し量らない:
+#   指摘 1 件を 1 行: [High] path:line 要約 / [Medium] path:line 要約 / [Low] path:line 要約
+#   最後の行に結論: FINDINGS: <指摘の行の数>
+#   指摘が無いときは NO_FINDINGS の 1 行だけ
+# 空の行は飛ばし、行末の空白は外す。それ以外で形に合わないもの（決めた形ではない行・結論の行の欠け・件数の食い違い）が
+# あれば「読めない」（malformed）にし、結論の下限を MUST-ADDRESS にする（形どおりの [High] の行があれば BLOCK）。
+# 読めない出力は parse の自動項目にして生出力を読ませる（指摘を取りこぼしたまま PASS にしない）
+DEVIN_NONE_LINE = "NO_FINDINGS"
+# パスは空白を含みうるので、最初の「:<数字><空白>」までをパスにする（src/a b.py:12 は a b.py の 12 行目）
+_DEVIN_FINDING = re.compile(r"\[(High|Medium|Low)\] (\S.*?):([0-9]+) (\S.*)")
+_DEVIN_END = re.compile(r"FINDINGS: ([0-9]+)")
+
+
+def devin_parse(text):
+    """決めた形で読む。(指摘の list[(段, 行, file, line)], NO_FINDINGS だけの出力か, 形に合わない理由の list)"""
+    lines = [l for l in (x.rstrip() for x in text.splitlines()) if l]
+    if lines == [DEVIN_NONE_LINE]:
+        return [], True, []
+    if not lines:
+        return [], False, ["空の出力"]
+    bad = []
+    end = _DEVIN_END.fullmatch(lines[-1])
+    if end:
+        lines = lines[:-1]
+    else:
+        bad.append("最後の行が FINDINGS: <件数> ではない")
+    found = []
     for l in lines:
-        m = re.match(r"^\s*(```|~~~)\s*([\w+-]*)", l)
+        m = _DEVIN_FINDING.fullmatch(l)
         if m:
-            if fence is None:
-                fence, tagged = m.group(1), m.group(2).lower() not in ("", "markdown", "md", "text", "txt", "plain")
-                continue
-            if fence == m.group(1):
-                fence = None
-                continue
-        if fence and not tagged:
-            out.append(l[:_DEVIN_MAX_LINE])
-    return out
-
-
-def _devin_fenced(text):
-    """コードフェンスの中の行（_strip_fences と同じ規則で分ける）"""
-    return [l[:_DEVIN_MAX_LINE] for l in _split_fences(text.splitlines())[1]]
+            found.append((m.group(1), l, _repo_path(m.group(2)), int(m.group(3))))
+        else:
+            bad.append("決めた形ではない行がある")
+    if end and (not found or int(end.group(1)) != len(found)):
+        bad.append("FINDINGS: の件数が指摘の行の数と合わない")
+    return found, False, bad
 
 
 def devin_levels(text):
-    """段の形の行を数える。none は「No problems found.」の行があるか、loose は段に見える語が行の途中にあるか"""
-    c = {"High": 0, "Medium": 0, "Low": 0}
-    none = loose = loose_high = unlabeled = False
-    plain = False  # 段の見出しの外の、段も位置も無い箇条書き（「No problems found.」と並べば読めない形の指摘。47 周目の指摘）
-    # フェンスの外に指摘（段の行）か「No problems found.」があるときは、フェンスの中の path:line を伴う段の行も、
-    # 読めない形の指摘として数える（指摘の一覧の一部をフェンスで囲んだ形）
-    # 内外が混ざっているかは、実際にフェンスの外にある行だけで見る（回答全体がフェンスなら、中の行は下で 1 回だけ数える）
-    # 外が「No problems found.」でも、中に位置付きの指摘があれば矛盾として数える（High なら重い側に倒す）。
-    # 中の位置付きの行にも、明示の段と見出しの段（### Critical など）を当てる
-    outside = _strip_fences(text.splitlines())
-    # 言語を付けたフェンス（```yaml などのコードの例）の中は、段の判定に使わない（設定値の severity: high を指摘の段に
-    # 数えない。49 周目の指摘）
-    fenced = _devin_fenced_untagged(text)
-    if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] or _DEVIN_NONE.match(l) for l in outside):
-        fhead = None
-        flevel = 0       # 段の見出しの深さ（その下の小見出しは段を引き継ぐ）
-        fparent = None   # 直前の指摘の字下げの幅（その子の箇条書きは数えない。40 周目の指摘）
-        for l in fenced:
-            sev, summary, tail = devin_line_info(l)
-            if fhead and _devin_sub_heading(l, flevel):
-                # 段の見出しの下の小見出しは、親の段を引き継ぐ。小見出しそのものも、その段の読めない形の指摘にする（44 周目の指摘）
-                fparent = None
-                if fhead == "high":
-                    loose = loose_high = True
-                continue
-            if _DEVIN_ANY_HEADING.match(l):
-                fparent = None
-                fhead = _devin_heading_sev(l)
-                flevel = _devin_heading_level(l)
-                if fhead and _devin_label_count(l) == 0:
-                    fhead = None
-                    continue
-                if fhead and _devin_label_count(l):
-                    # 件数が 1 以上の見出し（## High Issues (1)）。フェンスの中の指摘はどれも読めない形として数えるので、
-                    # 件数だけで、その段の指摘があるとみなす（36 周目の指摘）
-                    loose = True
-                    loose_high = loose_high or fhead == "high"
-            hc = _devin_high_count(l)
-            if hc or _devin_high_label(l):
-                # Critical・Blocker・P0・P1 の集計の行（Critical: 1 finding）と、そのラベルの指摘の行（P1: …）
-                loose = loose_high = True
-                continue
-            if not sev and not summary and _devin_group_label(l):
-                fparent = None   # まとまりの見出しでも字下げの基準を戻す（41 周目の指摘）
-                fhead = _devin_group_label(l) if _devin_label_count(l) != 0 else None   # **High Issues** のような # の無い見出し（33・34 周目の指摘）
-                if fhead and _devin_label_count(l):
-                    loose = True   # 件数が 1 以上のまとまりの見出し（**High Issues (1)**。36 周目の指摘）
-                    loose_high = loose_high or fhead == "high"
-                continue
-            if summary:
-                # 集計の行（High: 1 finding）。外と同じく、件数が 1 以上なら読めない形の指摘として数える
-                m = re.search(r"\d+", tail)
-                if m and int(m.group()) > 0:
-                    loose = True
-                    loose_high = loose_high or bool(_DEVIN_HIGH_WORD.search(l))  # Critical・Blocker・P0・P1 も High（フェンスの内外で同じ）
-                continue
-            if sev:
-                fparent = _devin_indent(l)
-                # 段の行は、位置が無くても数える（フェンスの外では位置の無い [High] も BLOCK なので、フェンスの有無で
-                # 重さを変えない。38 周目の指摘）
-                loose = True
-                loose_high = loose_high or sev == "High"
-                f, h = _devin_loose_tag(tail)   # 段の行の後半の別の段も、外と同じく数える
-                loose_high = loose_high or h
-            elif not sev and (_DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)):
-                # 決めた形ではない段（[Critical]・[P1] など）を伴う path:line の行も、外と同じ重さで数える
-                f, h = _devin_loose(l)
-                if _devin_high_word(l):
-                    f = h = True
-                if fhead:
-                    f, h = True, h or fhead == "high"
-                loose, loose_high = loose or f, loose_high or h
-                if not f:
-                    unlabeled = True  # 段の無い path:line の行（外と同じく、段を付け忘れた指摘かもしれない）
-            elif not sev and fhead and _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) \
-                    and not _devin_child_item(l, fparent):
-                # 外と同じく、段の見出しの下の位置の無い箇条書きも数える（39・40 周目の指摘）
-                fparent = _devin_indent(l)
-                loose = True
-                loose_high = loose_high or fhead == "high"
-    head = None  # 直前の見出しの段（high / medium / low。段の無い見出しなら None）
-    ghead = None  # 直前のまとまりの見出し（# の無い **Medium Findings** など）の段。位置の無い箇条書きにだけ使う
-    hlevel = 0    # 直前の # の見出しの深さ（その下の段の無い小見出しは、段を引き継ぐ）
-    parent = None  # 直前の指摘（段の行か、数えた箇条書き）の字下げの幅。その子の箇条書きは数えない（40 周目の指摘）
-    hcount = {"high": 0, "medium": 0, "low": 0}  # 件数付きの見出しが示す、段ごとの件数の和
-    for l in _devin_lines(text):
-        sev, summary, tail = devin_line_info(l)
-        if (head or ghead) and _devin_sub_heading(l, hlevel):
-            # 段の見出しの下の小見出し（## High の下の ### 指摘の名前）は、親の段を引き継ぐ。小見出しそのものも、その段の
-            # 読めない形の指摘として数える（44 周目の指摘）
-            # （Medium・Low の小見出しは、下の行をその段で数えるだけにする。重い側に倒すのは High だけ）
-            parent = None
-            if (head or ghead) == "high":
-                loose = loose_high = True
-            continue
-        if _DEVIN_ANY_HEADING.match(l):
-            parent = None
-            head = _devin_heading_sev(l)
-            ghead = None
-            hlevel = _devin_heading_level(l)
-            if head and _devin_label_count(l) == 0:
-                head = None   # 件数 0 の見出し（## High Severity Findings (0)）は集計で、段に数えない（34 周目の指摘）
-                continue
-            if head in hcount and _devin_label_count(l):
-                hcount[head] += _devin_label_count(l)   # 件数付きの見出し（## High Issues (2)）の件数（35 周目の指摘）
-        hc = _devin_high_count(l)
-        if hc is not None:
-            # Critical・Blocker・P0・P1 の集計の行（| P1 | 2 |・Critical: 1 finding）。フェンスの中と同じく、件数が 1 以上なら
-            # High、0 なら集計の行として数えない（31 周目の指摘）
-            if hc > 0:
-                loose = loose_high = True
-            continue
-        if _devin_high_label(l):
-            # 行頭の Critical・Blocker・P0・P1 のラベルの指摘（P1: The service stops on startup.）。位置が無くても High
-            # （33 周目の指摘）
-            loose = loose_high = True
-            continue
-        if summary:
-            # 集計の行。件数が 1 以上なら、その段の指摘がどこかにある（読めない形で書かれている）
-            m = re.search(r"\d+", tail)
-            if m and int(m.group()) > 0:
-                loose = True
-                loose_high = loose_high or bool(_DEVIN_HIGH_WORD.search(l))  # Critical・Blocker・P0・P1 も High（フェンスの内外で同じ）
-            continue
-        if sev:
-            c[sev] += 1
-            parent = _devin_indent(l)
-            f, h = _devin_loose_tag(tail)  # 行頭の段の後ろに、別の段の語がある（1 行に複数の指摘をまとめた）
-            loose, loose_high = loose or f, loose_high or h
-        elif _DEVIN_NONE.match(l):
-            none = True
-        elif _devin_group_label(l):
-            # **High Issues** のような # の無いまとまりの見出し。High なら次の位置付きの行を High にし、Medium・Low なら
-            # High のまとまりを終える（33 周目の指摘）。字下げの基準も戻す（41 周目の指摘）。Medium・Low の下の、位置も段も
-            # 無い箇条書きは、その段の読めない形の指摘として数える（ghead。43 周目の指摘）
-            parent = None
-            head = "high" if _devin_group_label(l) == "high" and _devin_label_count(l) != 0 else None
-            ghead = _devin_group_label(l) if _devin_label_count(l) != 0 else None
-            if _devin_group_label(l) in hcount and _devin_label_count(l) and not _DEVIN_ANY_HEADING.match(l):  # # の見出しは上で数えた
-                hcount[_devin_group_label(l)] += _devin_label_count(l)   # **High Issues (1)** の件数（35 周目の指摘）
-        else:
-            f, h = _devin_loose(l)
-            hs = _devin_heading_sev(l)
-            if hs:
-                f, h = True, h or hs == "high"
-            if (_DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l)) and _devin_child_item(l, parent) \
-                    and not head and not _devin_high_word(l):
-                # 直前の指摘より深く字下げした、位置の参照（補足の「See also b.py:9」など）は、その指摘の続きで、別の指摘に
-                # 数えない（44 周目の指摘）
-                pass
-            elif _DEVIN_LOC.search(l) or _DEVIN_LOC_BARE.search(l):
-                unlabeled = True  # 段の無い path:line の行（段を付け忘れた指摘かもしれない）
-                # 形を問わず High に寄せる単語があれば High（読めない形の段として数える）
-                if _devin_high_word(l):
-                    f = h = True
-                # 見出し（### Critical など）の下の位置付きの行は、見出しの段で数える
-                if head:
-                    f, h = True, h or head == "high"
-            elif (head or ghead) and _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) and not _devin_child_item(l, parent):
-                # 段の見出しの下の、位置も段も無い箇条書き（字下げを含む）も、見出しの段の指摘として数える（読めない形。
-                # 39・40 周目の指摘）。段の行の子（字下げの深い Suggestion など）は数えない
-                parent = _devin_indent(l)
-                f, h = True, h or head == "high"
-            elif _DEVIN_TOP_ITEM.match(l) and not _devin_empty_item(l) and not _devin_child_item(l, parent):
-                plain = True
-            loose, loose_high = loose or f, loose_high or h
-    if none and plain:
-        loose = True
-    # 件数付きの見出しの件数が、その段の行の数より多ければ、残りは読めない形で書かれている（**High Issues (1)** の下の
-    # 位置の無い指摘を、ほかの [Low] の行があるからと MUST-ADDRESS に下げない。35 周目の指摘）
-    for k, n in hcount.items():
-        if n > c[k.capitalize()]:
-            loose = True
-            loose_high = loose_high or k == "high"
-    # 読めない出力（段の行も読める「No problems found.」も無い）でも、フェンスの外のどこかに High に寄せる単語
-    # （High・Critical・Blocker・P0・P1）があれば High として数える（「Severity: High」「Risk: High.」「high severity」の
-    # ように段の行の形の外で書いた High を、軽い側に落とさない）。ここで数えるので、通常の結果・捨てた出力・DISCARDED の
-    # 数え方のどれでも同じになる。行は他と同じく上限の長さで切る（長い行で正規表現が遅くならないように）
-    if not (c["High"] or c["Medium"] or c["Low"] or loose or (none and not unlabeled)):
-        # 集計の行（High: 0 issues・| P1 | 0 |）の段の語は数えない（31 周目の指摘）
-        # 件数 0 の見出し（**High Issues (0)**・## High Issues (0)）も集計で、High の単語に数えない（35 周目の指摘）
-        def _counted(l):
-            return (devin_line_info(l)[1] or _devin_high_count(l) is not None or _devin_explicit_count(l) is not None
-                    or ((_DEVIN_ANY_HEADING.match(l) or _devin_group_label(l)) and _devin_label_count(l) == 0)
-                    # 段の語だけの見出しは、それ自体を High の語に数えない（中身は _devin_high_section で見る。41 周目の指摘）
-                    or bool(_devin_group_label(l)))
-        # 回答全体がフェンスのときは、本体の数え方と同じくフェンスの中の行も見る（33 周目の指摘）
-        if any(_devin_high_word(l[:_DEVIN_MAX_LINE]) for l in _devin_lines(text) if not _counted(l[:_DEVIN_MAX_LINE])):
-            loose = loose_high = True
-    # 段の行でない行の明示の重大度（Risk: High. など）は、ほかの行の有無に関係なく High（2026-12-09 の 25 周目の指摘）
-    # フェンスの中の行も同じに扱う（26 周目の指摘。フェンスの外の [Low] とフェンスの中の Risk: High. の混在）
-    # 段の行も、段の後ろ（1 行にまとめた別の指摘の Risk: High など）を見る（28 周目の指摘）。段の後ろはラベルの形だけ（30 周目）
-    def _explicit(l):
-        sev, _, tail = devin_line_info(l)
-        if sev:
-            return _devin_explicit_high(tail, label_only=True)
-        # 件数 0 の見出し（## High Severity Findings (0)）は集計で、明示の High にしない（34 周目の指摘）
-        if (_DEVIN_ANY_HEADING.match(l) or _devin_group_label(l)) and _devin_label_count(l) == 0:
-            return False
-        # 段の語だけの見出し（## High Severity Findings）は、それ自体を指摘にしない。下に中身があるかは _devin_high_section で
-        # 見る（「- None.」だけの High の見出しで BLOCK にしない。41 周目の指摘）
-        if _devin_group_label(l):
-            return False
-        # 明示の重大度の集計の行（| Severity: High | 0 findings |）は、件数が 1 以上のときだけ High（32 周目の指摘）
-        ec = _devin_explicit_count(l)
-        if ec is not None:
-            return ec > 0
-        return _devin_explicit_high(l)
-    if any(_explicit(l[:_DEVIN_MAX_LINE]) for l in outside + fenced) \
-            or _devin_high_section(outside) or _devin_high_section(fenced):
-        loose = loose_high = True
-    # Medium・Low の見出しの下の、位置も段も無い文章の指摘も、読めない形の指摘として数える（後ろの節の「No problems found.」で
-    # 出力全体を指摘なしにしない。指摘なしはその節だけに効く。45 周目の指摘）
-    if _devin_high_section(outside, ("medium", "low", "findings")) or _devin_high_section(fenced, ("medium", "low", "findings")):
-        loose = True
-    c["none"] = none
-    c["loose"] = loose
-    c["loose_high"] = loose_high
-    c["unlabeled"] = unlabeled
-    return c
+    found, none, bad = devin_parse(text)
+    lv = {k: sum(1 for f in found if f[0] == k) for k in SEVERITIES}
+    lv["none"] = none
+    lv["malformed"] = len(bad)
+    return lv
 
 
 def devin_verdict(text):
-    """Devin の出力の段。読めなければ None（呼び出し側が must-address と parse の自動項目にする）。
-    High の行があれば block。段に見える語が行の途中にあれば、読める行や「No problems found.」があっても
-    読めないものとする（[Medium] の行と、行の途中の [High] が混ざった出力を must-address だけで済ませない）"""
+    """Devin の出力の段と数。形どおりの [High] があれば block。形に合わなければ must-address 以上（PASS にしない）"""
     lv = devin_levels(text)
-    if lv["High"] or lv["loose_high"]:
-        return "block", lv  # 読めない形でも High の語があれば BLOCK（呼び出し側が parse の自動項目も付ける）
-    if lv["loose"]:
-        return None, lv
-    if lv["Medium"] or lv["Low"]:
+    if lv["High"]:
+        return "block", lv
+    if lv["malformed"] or lv["Medium"] or lv["Low"]:
         return "must-address", lv
-    if lv["none"] and not lv["unlabeled"]:
-        return "pass", lv
-    # 段の行の形の外で書いた High は、devin_levels が loose_high に数える（上の block になる）
-    return None, lv
+    return "pass", lv
+
+
+def devin_findings(text):
+    """形どおりの指摘の行。[(段, 行, file, line)]"""
+    return devin_parse(text)[0]
+
+
+def devin_findings_security(text):
+    """指摘ごとに、その行にセキュリティの語があるか（devin_findings と同じ順）"""
+    return [security_words(f[1]) for f in devin_findings(text)]
 
 
 def strip_json_comments(src):
@@ -1467,6 +811,9 @@ def cmd_devin_sandbox(a):
             sub = " ".join("(subpath %s)" % json.dumps(x) for x in dirs)
             f.write('(deny file-write*)\n(allow file-write* %s (literal "/dev/null") (literal "/dev/tty") '
                     '(regex #"^/dev/fd/") (literal "/dev/dtracehelper"))\n' % sub)
+            # 書ける場所（作業コピーも含む）のファイルを、実行のコードとして写させない（許した本物の git に、書いた dylib を
+            # DYLD_INSERT_LIBRARIES で差し込ませない。sandbox-exec で、差し込めることと、この規則で止まることを確かめた。50 周目の指摘）
+            f.write("(deny file-map-executable %s)\n" % sub)
             if a.deny_write:
                 # 書き込みを許したフォルダの中でも、作業コピーなどは断る（chmod の読み取り専用は同じユーザーなら戻せる）
                 f.write("(deny file-write* %s)\n" % " ".join("(subpath %s)" % json.dumps(x) for x in _sbx_paths(a.deny_write)))
@@ -1735,13 +1082,11 @@ def cmd_devin_count(a):
         t = _read_nofollow(a.file, errors="replace")   # リンクは辿らない（読めなければ終了コード 1。呼び出し元は High とみなす）
     except (OSError, ValueError):
         sys.exit(1)
-    v, lv = devin_verdict(t)
-    # unreadable: 段も位置も読める「No problems found.」も無い（文章だけの）出力。本文は残さないので、読めなかったことだけを
-    # 残す（明示の「指摘なし」と区別する。39 周目の指摘）
+    lv = devin_levels(t)
+    # malformed: 決めた形に合わない（本文は残さないので、読めなかったことだけを残す）
     # security: 本文にセキュリティの語があるか（本文は残さないので、捨てた項目を category=security にする手がかり。42 周目の指摘）
-    print("high=%d medium=%d low=%d loose=%d loose_high=%d unlabeled=%d unreadable=%d security=%d"
-          % (lv["High"], lv["Medium"], lv["Low"], lv["loose"], lv["loose_high"], lv["unlabeled"], int(v is None),
-             int(security_words(t))))
+    print("high=%d medium=%d low=%d malformed=%d security=%d"
+          % (lv["High"], lv["Medium"], lv["Low"], int(bool(lv["malformed"])), int(security_words(t))))
 
 
 def summarize(run):
@@ -1795,36 +1140,17 @@ def summarize(run):
         if not text.strip():
             continue
         v, lv = devin_verdict(text)
-        if v is None:
-            # concrete: 読める段の行がある（parse の自動項目だけで、その指摘を書き起こしたことにしない）
-            sources[name] = {"level": "must-address", "detail": "決めた形ではない段の書き方がある（読める段の行 High=%d Medium=%d Low=%d）"
-                             % (lv["High"], lv["Medium"], lv["Low"]),
-                             "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"]),
-                             "concrete_level": "block" if lv["High"] else "must-address"}
-            raise_to("must-address")
-            auto_items.append({
-                "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS",
-                "severity": "Medium",
-                "summary": "%s の出力を読み取れない（[High] / [Medium] / [Low] の行も「No problems found.」の行も無い）。生出力を読んで確かめる" % name,
-            })
-            continue
-        sources[name] = {"level": v, "detail": "High=%d Medium=%d Low=%d" % (lv["High"], lv["Medium"], lv["Low"]),
+        # concrete: 形どおりの指摘の行がある（parse の自動項目だけで、その指摘を書き起こしたことにしない）
+        sources[name] = {"level": v, "detail": "High=%d Medium=%d Low=%d%s" % (lv["High"], lv["Medium"], lv["Low"],
+                                                                              "、決めた形に合わない" if lv["malformed"] else ""),
                          "concrete": bool(lv["High"] or lv["Medium"] or lv["Low"]),
                          "concrete_level": "block" if lv["High"] else "must-address"}
         raise_to(v)
-        if v in ("must-address", "block") and lv["unlabeled"] and not lv["loose"]:
-            # 読める段の行の横に、段の無い path:line の行がある（段を付け忘れた指摘かもしれない）。読み残しを書き起こさせる
+        if lv["malformed"]:
             auto_items.append({
                 "source": "parse:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium",
-                "summary": "%s の出力に、段の無い path:line の行がある。生出力を読んで、指摘なら書き起こす" % name,
-            })
-        if lv["loose"]:
-            # 段に見える語が読めない形で書かれている（High の語があれば BLOCK）。生出力を読んで書き起こす
-            auto_items.append({
-                "source": "parse:" + name, "file": "", "line": None,
-                "tier": "BLOCK" if lv["loose_high"] else "MUST-ADDRESS",
-                "severity": "High" if lv["loose_high"] else "Medium",
-                "summary": "%s の出力に、決めた形ではない段の書き方がある。生出力を読んで指摘を書き起こす" % name,
+                "summary": "%s の出力が決めた形（[High]/[Medium]/[Low] path:line 要約 の行と最後の FINDINGS: <件数>、"
+                           "または NO_FINDINGS だけ）に合わない。生出力を読んで指摘を書き起こす" % name,
             })
 
     # 起動した（または失敗・未導入と記録された）のに出力を読めないレビュアー。残った側だけで PASS にさせず、
@@ -1852,61 +1178,40 @@ def summarize(run):
         if fb in seen and (fb in why or read(os.path.join(run, fb + ".md")).strip()):
             why.pop(name, None)
     # 認証を確かめられないなどで本文ごと捨てた Devin の出力は、段の数だけが status に残る（DISCARDED の行）。
-    # 本文は無いので位置は分からないが、High を見つけたことは落とさない
+    # 本文は無いので位置は分からないが、High を見つけたことは落とさない。数えられなかった（uncounted）なら BLOCK にする
     for st in ("status.txt", "status-security.txt"):
         for l in read(os.path.join(run, st)).splitlines():
-            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) loose=(\d+) loose_high=(\d+)(?: unlabeled=(\d+))?(?: unreadable=(\d+))?(?: security=(\d+))?", l)
+            m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) malformed=(\d+)(?: security=(\d+))?(?: (uncounted))?", l)
             if not m or m.group(1) not in DEVIN_REVIEWERS:
                 continue
             name = m.group(1)
-            h, md, lo, ls, lh = (int(m.group(k)) for k in range(2, 7))
-            unl = int(m.group(7) or 0)
-            unr = int(m.group(8) or 0)
-            # 本文にセキュリティの語があった（security= の無い古い行・数えられなかった行は、確かめられないのであるとみなす）
-            dcat = "security" if m.group(9) is None or int(m.group(9)) else ""
-            if not (h or md or lo or ls):
-                if unr and not unl:
-                    # 段も位置も「No problems found.」も無い、読めない出力（文章で書いた指摘かもしれない。39 周目の指摘）
-                    raise_to("must-address")
-                    reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
-                    auto_items.append({
-                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": dcat,
-                        "summary": "本文を残さずに捨てた %s の実行（%s）の出力は、段も位置も「No problems found.」も無く読めなかった。"
-                                   "回し直すか、切り替え先の結果と突き合わせてコードで確かめる" % (name, reason),
-                    })
-                    continue
-                if unl:
-                    # 段の無い path:line の行だけ（段を付け忘れた指摘かもしれない）。本文は無いので、回し直すか切り替え先と突き合わせる
-                    raise_to("must-address")
-                    reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
-                    auto_items.append({
-                        "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": dcat,
-                        "summary": "本文を残さずに捨てた %s の実行（%s）は、段の無い path:line の行を出していた。"
-                                   "回し直すか、切り替え先の結果と突き合わせてコードで確かめる" % (name, reason),
-                    })
+            h, md, lo, bad = (int(m.group(k)) for k in range(2, 6))
+            # 本文にセキュリティの語があった（security= の無い行・数えられなかった行は、確かめられないのであるとみなす）
+            dcat = "security" if m.group(6) is None or int(m.group(6)) else ""
+            if not (h or md or lo or bad or m.group(7)):
                 continue
-            tier = "BLOCK" if (h or lh) else "MUST-ADDRESS"
+            tier = "BLOCK" if (h or m.group(7)) else "MUST-ADDRESS"
             raise_to("block" if tier == "BLOCK" else "must-address")
             reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
             auto_items.append({
                 "source": "discarded:" + name, "file": "", "line": None, "tier": tier,
                 "severity": "High" if tier == "BLOCK" else "Medium", "category": dcat,
                 "summary": "本文を残さずに捨てた %s の実行（%s）は、High=%d Medium=%d Low=%d の指摘を出していた%s。"
-                           "切り替え先の結果と突き合わせ、コードで確かめる"
-                           % (name, reason, h, md, lo, "（決めた形ではない段の書き方もあった）" if ls else ""),
+                           "回し直すか、切り替え先の結果と突き合わせてコードで確かめる"
+                           % (name, reason, h, md, lo,
+                              "（段を数えられなかった）" if m.group(7) else "（決めた形に合わない出力だった）" if bad else ""),
             })
-    # 捨てた Devin の出力（<名前>.failed.md）に段の行があれば、黙って消さずに自動の項目にする
+    # 捨てた Devin の出力（<名前>.failed.md）に指摘の行か形に合わない行があれば、黙って消さずに自動の項目にする
     for name in DEVIN_REVIEWERS:
         text = read(os.path.join(run, name + ".failed.md"))
         if not text.strip():
             continue
         reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
         found = devin_findings(text)
-        # 指摘ごとに、段の行とその続きにセキュリティの語があれば category=security にする（高リスク・昇格の検査に掛ける。
+        # 指摘ごとに、その行にセキュリティの語があれば category=security にする（高リスク・昇格の検査に掛ける。
         # 書き起こした項目が無くても、捨てた指摘だけで深掘りと人の承認を求める。42 周目の指摘）
-        fsec = devin_findings_security(text)
         tcat = "security" if security_words(text) else ""   # 位置の無い項目（文章全体で見る）
-        for (sev, line, f, ln), sec in zip(found, fsec + [True] * (len(found) - len(fsec))):
+        for (sev, line, f, ln), sec in zip(found, devin_findings_security(text)):
             tier = "BLOCK" if sev == "High" else "MUST-ADDRESS"
             raise_to("block" if tier == "BLOCK" else "must-address")
             auto_items.append({
@@ -1914,32 +1219,12 @@ def summarize(run):
                 "category": "security" if sec else "",
                 "summary": "捨てた %s の実行（%s）の指摘: %s。切り替え先の結果と突き合わせ、コードで確かめる" % (name, reason, line[:300]),
             })
-        lv = devin_levels(text)
-        # 決めた形の High があっても、決めた形ではない段の指摘は別にあるかもしれないので、項目を残す
-        if lv["loose"]:
-            # 決めた形ではない段の書き方（行の途中の [High] など）。通常の結果と同じく High の語があれば BLOCK
-            tier = "BLOCK" if lv["loose_high"] else "MUST-ADDRESS"
-            raise_to("block" if tier == "BLOCK" else "must-address")
-            auto_items.append({
-                "source": "discarded:" + name, "file": "", "line": None, "tier": tier,
-                "severity": "High" if lv["loose_high"] else "Medium", "category": tcat,
-                "summary": "捨てた %s の実行（%s）の出力に、決めた形ではない段の書き方がある。生出力（%s.failed.md）を読んで書き起こす" % (name, reason, name),
-            })
-        elif lv["unlabeled"]:
-            # 段の無い path:line の行（段を付け忘れた指摘かもしれない）。通常の結果と同じく、捨てた出力でも原文を確かめさせる
+        if devin_levels(text)["malformed"]:
+            # 決めた形に合わない出力。形どおりの行の外に指摘があるかもしれないので、黙って消さずに原文を確かめさせる
             raise_to("must-address")
             auto_items.append({
                 "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": tcat,
-                "summary": "捨てた %s の実行（%s）の出力に、段の無い path:line の行がある。生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
-            })
-        elif not found and devin_verdict(text)[0] is None:
-            # 段も位置も「No problems found.」も無い、読めない出力（文章で書いた指摘かもしれない）。DISCARDED の
-            # unreadable と同じく、黙って消さずに原文を確かめさせる（40 周目の指摘）
-            raise_to("must-address")
-            auto_items.append({
-                "source": "discarded:" + name, "file": "", "line": None, "tier": "MUST-ADDRESS", "severity": "Medium", "category": tcat,
-                "summary": "捨てた %s の実行（%s）の出力は、段も位置も「No problems found.」も無く読めなかった。"
-                           "生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
+                "summary": "捨てた %s の実行（%s）の出力が決めた形に合わない。生出力（%s.failed.md）を読んで、指摘なら書き起こす" % (name, reason, name),
             })
     for name, w in why.items():
         if read(os.path.join(run, name + ".md")).strip():

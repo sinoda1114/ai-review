@@ -156,7 +156,7 @@ for nm in own-review devin-review own-security own-review-fable devin-deep; do
   grep -q "^started $nm " "$st" && grep -q "^ok $nm " "$st" || bad="$bad $nm"
 done
 [ -z "$bad" ] && ok "5 本とも起動・完了（own-review / devin-review / own-security / own-review-fable / devin-deep）" || ng "起動・完了していない:$bad"
-grep -q -- '--model swe-2-1-xhigh ' .review-reports/r3/devin-deep.md && ok "2 人目の Devin は swe-2-1-xhigh" || ng "devin-deep のモデル"
+grep -q -- '--model swe-2-1-xhigh ' .review-reports/r3/devin-deep.dry.md && ok "2 人目の Devin は swe-2-1-xhigh" || ng "devin-deep のモデル"
 run --out .review-reports/r3c --deep --no-devin
 grep -q -- '--model claude-fable-5-2 --effort high' .review-reports/r3/own-review-fable.md && ok "2 人目の Claude は claude-fable-5-2 / high" || ng "fable のモデル"
 grep -q -- '-m gpt-6.2-astra -c model_reasoning_effort="high"' .review-reports/r3c/codex-astra.md && ok "2 人目の Codex は gpt-6.2-astra / high" || ng "astra のモデル"
@@ -1195,25 +1195,25 @@ G stash list >/dev/null 2>&1; echo 'SECRET=stash-only' > stash-only.txt; G add s
 probe="$(G rev-parse -q --verify refs/stash)"
 AI_REVIEW_DRY_PROBE_SHA="$probe" run --out .review-reports/dv1; rc=$?
 st=.review-reports/dv1/status.txt
-grep -qx 'alternates: no' .review-reports/dv1/devin-review.md && grep -qx 'fetch_head: no' .review-reports/dv1/devin-review.md && grep -qx 'probe: absent' .review-reports/dv1/devin-review.md && ok "Devin のコピーは元のオブジェクトを借りず（alternates なし）、レビューしない stash のコミットを持たない" || ng "Devin のコピーのオブジェクト: $(grep -E '^(alternates|fetch_head|probe):' .review-reports/dv1/devin-review.md) probe=$probe"
+grep -qx 'alternates: no' .review-reports/dv1/devin-review.dry.md && grep -qx 'fetch_head: no' .review-reports/dv1/devin-review.dry.md && grep -qx 'probe: absent' .review-reports/dv1/devin-review.dry.md && ok "Devin のコピーは元のオブジェクトを借りず（alternates なし）、レビューしない stash のコミットを持たない" || ng "Devin のコピーのオブジェクト: $(grep -E '^(alternates|fetch_head|probe):' .review-reports/dv1/devin-review.dry.md) probe=$probe"
 G stash drop -q
 [ $rc -eq 0 ] && grep -q '^ok devin-review ' "$st" && ! grep -q '^FALLBACK' "$st" && ok "devin-review が起動・完了し、切り替えない" || ng "dv1: rc=$rc $(cat "$st")"
-cmd="$(grep '^cmd:' .review-reports/dv1/devin-review.md)"
+cmd="$(grep '^cmd:' .review-reports/dv1/devin-review.dry.md)"
 case "$cmd" in *" env -i PATH="*"/ai-review-devin."*"/bin:"*" HOME="*"/ai-review-devin."*"/home XDG_CONFIG_HOME="*"/ai-review-devin."*"/cfg XDG_DATA_HOME="*"/ai-review-devin."*"/data TMPDIR="*"/ai-review-devin."*"/tmp/ LANG=en_US.UTF-8 TERM=dumb GIT_PAGER=cat PAGER=cat "*) ok "env -i で HOME・XDG_CONFIG_HOME・XDG_DATA_HOME・TMPDIR をレビュアーごとの一時フォルダにし、PATH の先頭に門番の git を置く" ;; *) ng "環境: $cmd" ;; esac
 case "$cmd" in *" -c import os, sys; os.setsid(); "*" env -i "*) ok "Devin は自分のプロセスグループで起動する（子のシェルもまとめて止められる）" ;; *) ng "プロセスグループ: $cmd" ;; esac
-dcwd="$(sed -n 's/^cwd: //p' .review-reports/dv1/devin-review.md)"
+dcwd="$(sed -n 's/^cwd: //p' .review-reports/dv1/devin-review.dry.md)"
 case "$dcwd" in */ai-review-devin.*/ai-review-copy.*.devin-review) ok "Devin は自分専用の使い捨てのコピーで動く" ;; *) ng "Devin の cwd: $dcwd" ;; esac
-grep -qx 'copy_kind: clone' .review-reports/dv1/devin-review.md && grep -qx 'copy_kind: worktree' .review-reports/dv1/own-review.md && ok "Devin のコピーは worktree ではなく、取り込んだ専用のリポジトリ（元の .git の設定を読まず、シェルの git の書き込みも元の .git に届かない）" || ng "コピーの種類: devin=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/devin-review.md) own=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/own-review.md)"
+grep -qx 'copy_kind: clone' .review-reports/dv1/devin-review.dry.md && grep -qx 'copy_kind: worktree' .review-reports/dv1/own-review.md && ok "Devin のコピーは worktree ではなく、取り込んだ専用のリポジトリ（元の .git の設定を読まず、シェルの git の書き込みも元の .git に届かない）" || ng "コピーの種類: devin=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/devin-review.dry.md) own=$(sed -n 's/^copy_kind: //p' .review-reports/dv1/own-review.md)"
 [ "$dcwd" != "$(sed -n 's/^cwd: //p' .review-reports/dv1/own-review.md)" ] && [ ! -e "$dcwd" ] && ok "Devin の worktree は自前観点のものと別で、終わったら消す" || ng "Devin の worktree: $dcwd"
 case "$cmd" in *" --model swe-2-1-high --process-model in-process --permission-mode normal --respect-workspace-trust false --export "*"/ai-review-devin."*"/devin-review.export.json --prompt-file "*"/ai-review-devin."*"/devin-review.prompt.md -p") ok "devin は swe-2-1-high・normal（許可していないシェルは断る）・export・プロンプトのファイル（どちらも一時フォルダ）で起動する" ;; *) ng "引数: $cmd" ;; esac
 case "$cmd" in *" --sandbox "*|*" autonomous "*) ng "autonomous（シェルを確認なしで通す）で起動した: $cmd" ;; *) ok "autonomous で起動しない（limited のサンドボックスは DNS と生の TCP を止めない）" ;; esac
 [ ! -e .review-reports/dv1/devin-review.export.json ] && grep -qx 'MODEL devin-review swe-2-1-high' "$st" && ok "export は出力先に置かず、モデルの確認の結果だけを status に残す" || ng "export: $(ls .review-reports/dv1) $(grep '^MODEL' "$st")"
 # root は書き込みの権限のビットを無視して書けるので、ダミー実行（サンドボックスで包まない）では確かめられない（39 周目の指摘）
 if [ "$(id -u)" = 0 ]; then echo "  SKIP root では作業コピーの読み取り専用をダミー実行で確かめられない"
-else grep -qx 'ws_writable: no' .review-reports/dv1/devin-review.md && ok "Devin の作業コピーは読み取り専用で渡す" || ng "書き込み: devin=$(sed -n 's/^ws_writable: //p' .review-reports/dv1/devin-review.md)"; fi
+else grep -qx 'ws_writable: no' .review-reports/dv1/devin-review.dry.md && ok "Devin の作業コピーは読み取り専用で渡す" || ng "書き込み: devin=$(sed -n 's/^ws_writable: //p' .review-reports/dv1/devin-review.dry.md)"; fi
 dh="$(printf '%s' "$cmd" | sed -n 's/.* HOME=\([^ ]*\)\/home .*/\1/p')"
 [ -n "$dh" ] && [ ! -e "$dh" ] && ok "Devin の一時フォルダは終わったら消す" || ng "一時フォルダが残る: $dh"
-want="Review the changes between origin/main and HEAD in this repository (see \`git diff origin/main...HEAD\`). Report every problem you find in the change: for each one, give the file and line, a severity, and the reason. If you find no problems, say so. Do not modify any files. Start each problem on its own line with exactly one of \`[High]\`, \`[Medium]\` or \`[Low]\`, followed by \`path:line\` and the reason. If you find no problems, write exactly \`No problems found.\` on its own line."
+want="Review the changes between origin/main and HEAD in this repository (see \`git diff origin/main...HEAD\`). Report every problem you find in the change: for each one, give the file and line, a severity, and the reason. If you find no problems, say so. Do not modify any files. Output format (follow it exactly and write nothing else): one line per problem, in the form \`[High] path:line summary\`, \`[Medium] path:line summary\` or \`[Low] path:line summary\`, where path is relative to the repository root; after the problem lines, one final line \`FINDINGS: N\`, where N is the number of problem lines. If you find no problems, output only the single line \`NO_FINDINGS\`. Do not use Markdown, headings, bullets, code fences or any other text."
 [ "$(cat .review-reports/dv1/devin-review.prompt.md)" = "$want" ] && ok "branch モードの Devin の指示は中立の本文と出力の形の 1 文だけ" || ng "branch の指示: $(cat .review-reports/dv1/devin-review.prompt.md)"
 echo u > dvu.txt
 run --out .review-reports/dv1l --local
@@ -1239,10 +1239,10 @@ assert c["sandbox"] == {"allowed_domains": ["no-network.invalid"], "denied_domai
 assert c["subagents_enabled"] is False
 assert c["agent"] == {"subagent_model": "swe-2-1-high"}
 PY
-python3 "$GP" summary --run .review-reports/dv1 | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="pass" and d["sources"]["devin-review"]["level"]=="pass", d' 2>/dev/null && ok "Devin の「No problems found.」は PASS" || ng "dv1 の summary"
+python3 "$GP" summary --run .review-reports/dv1 | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="pass" and d["sources"]["devin-review"]["level"]=="pass", d' 2>/dev/null && ok "Devin の NO_FINDINGS は PASS" || ng "dv1 の summary"
 run --out .review-reports/dv2 --deep
 st=.review-reports/dv2/status.txt
-grep -q '^ok devin-deep ' "$st" && grep -q -- '--model swe-2-1-xhigh ' .review-reports/dv2/devin-deep.md && ! grep -q '^started codex' "$st" && ok "--deep は devin-deep（swe-2-1-xhigh）を足す（Codex は起動しない）" || ng "dv2: $(cat "$st")"
+grep -q '^ok devin-deep ' "$st" && grep -q -- '--model swe-2-1-xhigh ' .review-reports/dv2/devin-deep.dry.md && ! grep -q '^started codex' "$st" && ok "--deep は devin-deep（swe-2-1-xhigh）を足す（Codex は起動しない）" || ng "dv2: $(cat "$st")"
 grep -q '^DEVIN_DEEP_TIMEOUT=1800$' "$RR" && ok "devin-deep の上限は既定 1800 秒" || ng "DEVIN_DEEP_TIMEOUT"
 python3 -c 'import json,sys;c=json.load(open(sys.argv[1]));assert c["agent"]=={"subagent_model":"swe-2-1-xhigh"} and c["subagents_enabled"] is False' .review-reports/dv2/devin-deep.config.json 2>/dev/null && ok "devin-deep の設定のサブエージェントのモデルも swe-2-1-xhigh（サブエージェントは止める）" || ng "devin-deep の設定: $(cat .review-reports/dv2/devin-deep.config.json)"
 # 切り替えの理由ごとに、対応する Codex を起動し、FALLBACK の行を残す。Devin の出力は結果に数えない
@@ -1398,33 +1398,31 @@ G rm -q --cached vendor/gl3 >/dev/null 2>&1
 G checkout -q dv1
 # gate.py: Devin の出力の段
 mkdv(){ d="$T/dv-$1"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf '%s\n' "$2" > "$d/devin-review.md"; python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["floor"], " ".join(i["source"] for i in d["auto_items"]))'; }
-[ "$(mkdv a '[High] dv.js:1 SQL を文字列で組み立てている')" = "block " ] && ok "Devin の [High] → block" || ng "high: $(mkdv a '[High] dv.js:1 x')"
-[ "$(mkdv b '- **[Medium]** dv.js:1 境界の値')" = "must-address " ] && ok "Devin の箇条書き・太字の [Medium] → must-address" || ng "medium"
-[ "$(mkdv c $'1. [Low] dv.js:2 文言\nNo problems found.')" = "must-address " ] && ok "Devin の [Low] → must-address（「No problems found.」があっても）" || ng "low"
-[ "$(mkdv d 'No problems found.')" = "pass " ] && ok "Devin の「No problems found.」だけ → pass" || ng "none"
-[ "$(mkdv e 'The change looks fine to me.')" = "must-address parse:devin-review" ] && ok "Devin の出力を読めなければ must-address（parse の自動項目）" || ng "unreadable: $(mkdv e 'x')"
+# 決めた形: [High]/[Medium]/[Low] path:line 要約 の行と最後の FINDINGS: <件数>、指摘が無ければ NO_FINDINGS だけ
+[ "$(mkdv a $'[High] dv.js:1 SQL を文字列で組み立てている\nFINDINGS: 1')" = "block " ] && ok "Devin の形どおりの [High] → block" || ng "high: $(mkdv a $'[High] dv.js:1 x\nFINDINGS: 1')"
+[ "$(mkdv b $'[Medium] dv.js:1 境界の値\n[Low] dv.js:2 文言\nFINDINGS: 2')" = "must-address " ] && ok "Devin の形どおりの [Medium]・[Low] → must-address" || ng "medium/low"
+[ "$(mkdv d 'NO_FINDINGS')" = "pass " ] && ok "Devin の NO_FINDINGS だけ → pass" || ng "none"
+[ "$(mkdv e 'The change looks fine to me.')" = "must-address parse:devin-review" ] && ok "Devin の出力が形に合わなければ must-address（parse の自動項目）" || ng "unreadable: $(mkdv e 'x')"
 [ "$(mkdv e2 'I need your permission to run `git status --short && git branch`. Please approve it to continue.')" = "must-address parse:devin-review" ] && ok "シェルを断られて「許可が要る」とだけ返した短い出力も PASS にしない（must-address の parse）" || ng "許可待ちの返答: $(mkdv e2 'I need your permission to run x.')"
-[ "$(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')" = "block parse:devin-review" ] && ok "外が No problems found. でも、フェンスの中の位置付きの [High] は矛盾として重い側に倒す" || ng "fence: $(mkdv f $'```\n[High] a.js:1 例\n```\nNo problems found.')"
-# 38 周目に改めた: フェンスの中の位置の無い [High] も、例に見えても数える（フェンスの有無で重さを変えない）
-[ "$(mkdv f2 $'```\n[High] example\n```\nNo problems found.')" = "block parse:devin-review" ] && ok "フェンスの中の位置の無い [High] も、外の No problems found. と矛盾として重い側に倒す" || ng "fence2: $(mkdv f2 $'```\n[High] example\n```\nNo problems found.')"
-[ "$(mkdv g 'See the [High] item above: dv.js:1')" = "block parse:devin-review" ] && ok "行の途中の [High] は読めない出力として parse の自動項目にし、段は BLOCK にする" || ng "inline: $(mkdv g 'See the [High] item above: dv.js:1')"
-[ "$(mkdv g2 $'[Medium] dv.js:2 x\nThis relates to the [High] issue at dv.js:1.')" = "block parse:devin-review" ] && ok "読める行があっても、段の語が行の途中にあれば parse の自動項目を付ける（High なら BLOCK）" || ng "混在: $(mkdv g2 $'[Medium] dv.js:2 x\nthe [High] issue')"
-[ "$(mkdv g3 $'No problems found.\n- High: 0\n- Medium: 0\n- Low: 0')" = "pass " ] && ok "集計の行（- High: 0）は指摘として数えない" || ng "集計: $(mkdv g3 $'No problems found.\n- High: 0')"
+[ "$(mkdv f 'No problems found.')" = "must-address parse:devin-review" ] && ok "決めた形ではない「指摘なし」（No problems found.）は PASS にしない" || ng "古い形: $(mkdv f 'No problems found.')"
+[ "$(mkdv g '[High] dv.js:1 x')" = "block parse:devin-review" ] && ok "結論の行（FINDINGS:）が無ければ parse の自動項目を付ける（形どおりの [High] は BLOCK のまま）" || ng "結論なし: $(mkdv g '[High] dv.js:1 x')"
+[ "$(mkdv g2 $'[Medium] dv.js:2 x\nFINDINGS: 2')" = "must-address parse:devin-review" ] && ok "FINDINGS: の件数が指摘の行の数と合わなければ parse の自動項目を付ける" || ng "件数: $(mkdv g2 $'[Medium] dv.js:2 x\nFINDINGS: 2')"
+[ "$(mkdv g3 $'NO_FINDINGS\n[Low] dv.js:2 x\nFINDINGS: 1')" = "must-address parse:devin-review" ] && ok "NO_FINDINGS と指摘の行が混ざれば parse の自動項目を付ける" || ng "混在: $(mkdv g3 $'NO_FINDINGS\n[Low] dv.js:2 x\nFINDINGS: 1')"
 # 切り替えた Codex の結果で終了コードを決める。Codex を起動できなければ 1
 AI_REVIEW_DRY_FAIL="devin-review:fail,codex-review:other" AI_REVIEW_DRY_NO_CODEX=1 run --out .review-reports/dvf-nocx; rcn=$?
 [ $rcn -eq 1 ] && grep -q '^UNAVAILABLE codex-review' .review-reports/dvf-nocx/status.txt && ok "Devin が失敗し、切り替え先の Codex も無ければ終了コード 1" || ng "dvf-nocx: rc=$rcn $(cat .review-reports/dvf-nocx/status.txt)"
 # 捨てた Devin の出力に段の行があれば、自動の項目にする（黙って消さない）
-AI_REVIEW_DRY_DEVIN='[High] dv.js:1 id を SQL に連結している' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvf-disc
+AI_REVIEW_DRY_DEVIN=$'[High] dv.js:1 id を SQL に連結している\nFINDINGS: 1' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvf-disc
 python3 "$GP" summary --run .review-reports/dvf-disc | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert d["floor"]=="block" and a and a[0]["tier"]=="BLOCK" and a[0]["file"]=="dv.js" and a[0]["line"]==1 and "捨てた" in a[0]["summary"], d' 2>/dev/null && ok "捨てた Devin の出力の [High] は BLOCK の自動の項目にする" || ng "dvf-disc: $(python3 "$GP" summary --run .review-reports/dvf-disc)"
 # Devin の設定は、// と /* */ のコメントがあっても org_id を読む
 mkdir -p "$T/xcfg/devin" "$T/xdata/devin"; echo 'token = "test-token-value-1234"' > "$T/xdata/devin/credentials.toml"
 printf '{\n  // コメント\n  "version": 1, /* 複数行\n  のコメント */\n  "devin": {"org_id": "org-test-123", "url": "https://example.invalid/a//b"}\n}\n' > "$T/xcfg/devin/config.json"
 XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" run --out .review-reports/dvx
-grep -qx 'cfg_org: org-test-123' .review-reports/dvx/devin-review.md && ok "Devin の本物の設定のコメント（// と /* */）を外して org_id を読む" || ng "dvx の設定: $(grep cfg_org .review-reports/dvx/devin-review.md)"
+grep -qx 'cfg_org: org-test-123' .review-reports/dvx/devin-review.dry.md && ok "Devin の本物の設定のコメント（// と /* */）を外して org_id を読む" || ng "dvx の設定: $(grep cfg_org .review-reports/dvx/devin-review.dry.md)"
 python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["devin"]["org_id"]=="(masked)"' .review-reports/dvx/devin-review.config.json 2>/dev/null && ! grep -q 'org-test-123' .review-reports/dvx/devin-review.config.json && ok "出力先に残す設定の控えでは org_id を伏せる" || ng "控え: $(cat .review-reports/dvx/devin-review.config.json)"
 # 認証は、事前確認（devin auth status）の前に取った写しを置く（リンクではない。確認の後にアカウントを切り替えられても、
 # 本起動は確認したものと同じ認証を読む。45 周目の指摘）
-grep -qx "creds_link: " .review-reports/dvx/devin-review.md && grep -qx "data_entries: devin/credentials.toml" .review-reports/dvx/devin-review.md && ok "XDG_DATA_HOME は一時フォルダにし、事前確認の前に取った認証の写しだけを置く" || ng "dvx の data: $(grep 'creds_link\|data_entries' .review-reports/dvx/devin-review.md)"
+grep -qx "creds_link: " .review-reports/dvx/devin-review.dry.md && grep -qx "data_entries: devin/credentials.toml" .review-reports/dvx/devin-review.dry.md && ok "XDG_DATA_HOME は一時フォルダにし、事前確認の前に取った認証の写しだけを置く" || ng "dvx の data: $(grep 'creds_link\|data_entries' .review-reports/dvx/devin-review.dry.md)"
 # Devin の作業コピーやその親に設定のディレクトリがある、別の作業ツリーの中にある → 起動しない
 mkdir -p "$T/withag/.agents" "$T/withag/tmp"
 TMPDIR="$T/withag/tmp" run --out .review-reports/dvp
@@ -1436,13 +1434,10 @@ grep -qE '^FALLBACK devin-review -> codex-review \((Devin の作業コピーが�
 d="$T/dv-fb2"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"]=="unavailable:devin-review" for i in d["auto_items"]), d' 2>/dev/null && ok "切り替え先の Codex の行が無い FALLBACK では、Devin を未取得の項目のまま残す" || ng "fb2 の summary"
-# 段の書き方の揺れ
-for f in '(High) dv.js:1 x' '**High** dv.js:1 x' 'High: dv.js:1 x' 'Severity: High — dv.js:1 x' '> [High] dv.js:1 x' '| [High] | dv.js:1 | x |' '- **[High]** dv.js:1 x' '| High | dv.js:1 | x |'; do
-  [ "$(mkdv h2 "$f")" = "block " ] && ok "Devin の段の書き方「${f}」→ block" || ng "形「${f}」: $(mkdv h2 "$f")"
+# 決めた形ではない段の書き方は推し量らない（形に合わない行として MUST-ADDRESS の parse にする）
+for f in '(High) dv.js:1 x' '**High** dv.js:1 x' 'High: dv.js:1 x' 'Severity: High — dv.js:1 x' '> [High] dv.js:1 x' '| [High] | dv.js:1 | x |' '- **[High]** dv.js:1 x' '[HIGH] dv.js:1 x' '```'; do
+  [ "$(mkdv h2 "$f"$'\nFINDINGS: 1')" = "must-address parse:devin-review" ] && ok "決めた形ではない「${f}」→ must-address（parse）" || ng "形「${f}」: $(mkdv h2 "$f"$'\nFINDINGS: 1')"
 done
-[ "$(mkdv h3 $'**Medium**: dv.js:2 x\nNo problems found.')" = "must-address " ] && ok "**Medium**: → must-address" || ng "medium 太字"
-[ "$(mkdv h4 $'No problems found.\nThe issue at dv.js:1 is [High] severity.')" = "block parse:devin-review" ] && ok "段の語があるのに読める行が無ければ、No problems found. があっても must-address" || ng "段の語だけ: $(mkdv h4 $'No problems found.\nx [High] y')"
-[ "$(mkdv h5 $'No problems found.\nHighly unlikely to matter.')" = "pass " ] && ok "High で始まる普通の文は段にしない" || ng "普通の文: $(mkdv h5 $'No problems found.\nHighly unlikely.')"
 d="$T/dv-fb"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="pass" and not d["auto_items"], d' 2>/dev/null && ok "FALLBACK の行があれば、起動した Devin を未取得にしない" || ng "fallback の summary"
@@ -1588,9 +1583,9 @@ cp "$T/xdata2/devin/credentials.toml" "$T/xdata2/devin/c.bak"; chmod 000 "$T/xda
 XDG_DATA_HOME="$T/xdata2" AI_REVIEW_DRY_DEVIN='[High] dv.js:1 x' run --out .review-reports/dvcr2
 chmod 600 "$T/xdata2/devin/credentials.toml"
 grep -qE '^FALLBACK devin-review -> codex-review \((伏せ字を確かめられない|認証のファイルから伏せる値を取れない)' .review-reports/dvcr2/status.txt && [ ! -e .review-reports/dvcr2/devin-review.failed.md ] && [ ! -s .review-reports/dvcr2/devin-review.md ] && ok "伏せ字を確かめられなければ、出力を残さずに切り替える" || ng "dvcr2: $(cat .review-reports/dvcr2/status.txt) $(ls .review-reports/dvcr2)"
-# 捨てた Devin の出力の、読めない形の High も BLOCK の自動項目にする
+# 捨てた Devin の出力が決めた形に合わなければ、MUST-ADDRESS の自動項目にする（黙って消さない）
 AI_REVIEW_DRY_DEVIN='See the [High] issue: dv.js:1 SQL injection' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvf-disc2
-python3 "$GP" summary --run .review-reports/dvf-disc2 | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert d["floor"]=="block" and a and a[0]["tier"]=="BLOCK", d' 2>/dev/null && ok "捨てた出力の読めない形の High も BLOCK の自動項目にする" || ng "dvf-disc2: $(python3 "$GP" summary --run .review-reports/dvf-disc2)"
+python3 "$GP" summary --run .review-reports/dvf-disc2 | python3 -c 'import json,sys;d=json.load(sys.stdin);a=[i for i in d["auto_items"] if i["source"]=="discarded:devin-review"];assert d["floor"]=="must-address" and a and a[0]["tier"]=="MUST-ADDRESS", d' 2>/dev/null && ok "捨てた出力が決めた形に合わなければ MUST-ADDRESS の自動項目にする" || ng "dvf-disc2: $(python3 "$GP" summary --run .review-reports/dvf-disc2)"
 # MCP の定義ファイル（.mcp.json・mcp.json）がレビュー対象にあれば Devin を起動しない
 G checkout -q -b dvmcp origin/main; mkdir -p .vscode; echo '{}' > .vscode/mcp.json; G add -A; G commit -qm mcp
 run --out .review-reports/dvmcp
@@ -1600,10 +1595,10 @@ G checkout -q dv1
 d="$T/dv-fb3"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; : > "$d/codex-review.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (空の出力)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
 python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="must-address" and any(i["source"] in ("unavailable:devin-review","unavailable:codex-review") for i in d["auto_items"]), d' 2>/dev/null && ok "切り替え先の出力が空なら、未取得の項目を残す" || ng "fb3: $(python3 "$GP" summary --run "$d")"
-# 行の途中の High は BLOCK（parse の自動項目付き）
-[ "$(mkdv g4 '🔴 [High] dv.js:1 SQL injection')" = "block parse:devin-review" ] && ok "読めない形の High は BLOCK の parse の自動項目にする" || ng "g4: $(mkdv g4 '🔴 [High] dv.js:1 x')"
+# 決めた形ではない行の High は推し量らない（MUST-ADDRESS の parse の自動項目）
+[ "$(mkdv g4 $'🔴 [High] dv.js:1 SQL injection\nFINDINGS: 1')" = "must-address parse:devin-review" ] && ok "決めた形ではない行の High は MUST-ADDRESS の parse の自動項目にする" || ng "g4: $(mkdv g4 '🔴 [High] dv.js:1 x')"
 # 記録: Devin の [High] は、source に devin-review を含む BLOCK の項目が無いと拒む
-AI_REVIEW_DRY_DEVIN='[High] dv.js:1 id を SQL に連結している（SQL インジェクション）' run --out .review-reports/dvr
+AI_REVIEW_DRY_DEVIN=$'[High] dv.js:1 id を SQL に連結している（SQL インジェクション）\nFINDINGS: 1' run --out .review-reports/dvr
 bash "$RG" --verdict pass --escalate false --escalation-done false --report .review-reports/dvr/report.md >"$T/rg.out" 2>&1 && ng "Devin の [High] を書き起こさずに記録できた" || { grep -q 'devin-review の結論は block' "$T/rg.out" && ok "Devin の [High] を書き起こさなければ記録を拒む" || ng "dvr: $(cat "$T/rg.out")"; }
 itd="$(items '[{"id":"D1","source":"devin-review","file":"dv.js","line":1,"tier":"BLOCK","severity":"High","summary":"id を SQL に連結している（SQL インジェクション）","high_risk":true,"category":"correctness"}]')"
 bash "$RG" --verdict block --items "$itd" --escalate false --escalation-done false --report .review-reports/dvr/report.md >"$T/rg.out" 2>&1 && [ "$(jget verdict)" = "block" ] && ok "source に devin-review を含む BLOCK の項目があれば記録できる" || ng "dvr の記録: $(cat "$T/rg.out")"
@@ -1614,7 +1609,7 @@ bash "$RG" --verdict block --items "$itd" --escalate false --escalation-done fal
 lg="$(cat "$T/fake-run.log" 2>/dev/null)"
 case "$lg" in */ai-review-devin.*/dvbin/devin\|*/ai-review-devin.*/bin:*/ai-review-devin.*/dvbin:/usr/bin:/bin) ok "Devin は一時フォルダの dvbin から、門番の git を先頭にした PATH で起動する" ;; *) ng "Devin の起動: $lg" ;; esac
 # export が無い（途中で落ちた）と認証のファイルに触れたかを確かめられない。出力を残さずに切り替える
-AI_REVIEW_DRY_DEVIN='[High] dv.js:1 x' AI_REVIEW_DRY_FAIL="devin-review:noexport" run --out .review-reports/dvnx
+AI_REVIEW_DRY_DEVIN=$'[High] dv.js:1 x\nFINDINGS: 1' AI_REVIEW_DRY_FAIL="devin-review:noexport" run --out .review-reports/dvnx
 grep -q '^FALLBACK devin-review -> codex-review (.*確かめられない' .review-reports/dvnx/status.txt && [ ! -e .review-reports/dvnx/devin-review.failed.md ] && [ ! -s .review-reports/dvnx/devin-review.md ] && ok "export が無ければ、出力を残さずに切り替える" || ng "dvnx: $(cat .review-reports/dvnx/status.txt) $(ls .review-reports/dvnx)"
 # 設定のディレクトリ・MCP の定義ファイルは大文字小文字を問わず探す（macOS のファイルシステムは区別しない）
 G checkout -q -b dvcase origin/main; mkdir -p sub; echo '{}' > sub/MCP.json; G add -A; G commit -qm mcpcase
@@ -1633,28 +1628,27 @@ echo 'x' > dvidx.txt
 GIT_INDEX_FILE="$T/alt.idx" run --local --out .review-reports/dvidx
 rm -f dvidx.txt
 grep -q '^FALLBACK devin-review -> codex-review (GIT_INDEX_FILE' .review-reports/dvidx/status.txt && ok "--local で GIT_INDEX_FILE があれば Codex に切り替える" || ng "dvidx: $(cat .review-reports/dvidx/status.txt)"
-# 記録: 読める [Medium] と、位置の分からない High の集計（High: 1 issue）。BLOCK の parse の項目は残し、
-# 具体的な指摘の照合は読めた段（Medium）で行う
+# 記録: 形どおりの [Medium] と、形に合わない行（parse の自動項目）。具体的な指摘の照合は形どおりの段（Medium）で行う
 AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n- High: 1 issue' run --out .review-reports/dvpb
 itd="$(items '[{"id":"P1","source":"devin-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
-bash "$RG" --verdict block --items "$itd" --escalate false --escalation-done false --report .review-reports/dvpb/report.md >"$T/rg.out" 2>&1 && [ "$(jget verdict)" = "block" ] && ok "読める Medium を書き起こせば、位置の分からない High の集計があっても記録できる（BLOCK のまま）" || ng "dvpb: $(cat "$T/rg.out")"
+bash "$RG" --verdict must-address --items "$itd" --escalate false --escalation-done false --report .review-reports/dvpb/report.md >"$T/rg.out" 2>&1 && [ "$(jget verdict)" = "must-address" ] && ok "形どおりの Medium を書き起こせば、形に合わない行があっても記録できる" || ng "dvpb: $(cat "$T/rg.out")"
 # 記録: 捨てた Devin の指摘と、切り替え先の指摘が同じ位置なら 1 件にまとめる
-AI_REVIEW_DRY_DEVIN='[Medium] dv.js:1 入力を検証していない' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd
+AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\nFINDINGS: 1' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd
 itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
 bash "$RG" --verdict must-address --items "$itd" --escalate false --escalation-done false --report .review-reports/dvdd/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==1 and "discarded:devin-review" in m[0]["source"], m' "$latest" 2>/dev/null && ok "捨てた Devin の指摘と同じ位置の項目は 1 件にまとめる" || ng "dvdd: $(cat "$T/rg.out") $(jget must_address)"
 
 # ---- 9 周目の指摘 ----
 # 記録: 捨てた Devin の指摘は、書き起こした項目が source に discarded:<名前> を挙げたときだけ 1 件にまとめる
-AI_REVIEW_DRY_DEVIN='[Medium] dv.js:1 権限を確かめていない' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd2
+AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 権限を確かめていない\nFINDINGS: 1' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd2
 itd="$(items '[{"id":"C1","source":"codex-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
 bash "$RG" --verdict must-address --items "$itd" --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い（捨てた指摘がセキュリティ）" --report .review-reports/dvdd2/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==2, m' "$latest" 2>/dev/null && ok "同じ行でも、同じ問題と示していなければ捨てた Devin の指摘を別の項目に残す" || ng "dvdd2: $(cat "$T/rg.out") $(jget must_address)"
-# 捨てた出力の全体がフェンスで囲まれていても、High を BLOCK の自動項目にする
+# 捨てた出力の全体がフェンスで囲まれていれば、形に合わない出力の自動項目を付ける（中の形どおりの [High] は BLOCK に数える）
 d="$T/dv-fence"; mkdir -p "$d"; printf '## 4.4 結論\n**`PASS`**\nVERDICT: PASS\n' > "$d/own-review.md"; printf 'No findings.\n' > "$d/codex-review.md"
 printf '```\n[High] dv.js:1 SQL injection\n```\n' > "$d/devin-review.failed.md"
 printf 'started devin-review pid=1\nFALLBACK devin-review -> codex-review (別のモデルで動いた)\nstarted codex-review pid=2\nok codex-review 1 lines\n' > "$d/status.txt"
-python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="block", d' 2>/dev/null && ok "フェンスで囲まれた捨てた出力の High も BLOCK にする" || ng "dv-fence: $(python3 "$GP" summary --run "$d")"
+python3 "$GP" summary --run "$d" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["floor"]=="block" and any(i["source"]=="discarded:devin-review" and i["file"]=="" and i["tier"]=="MUST-ADDRESS" for i in d["auto_items"]), d' 2>/dev/null && ok "フェンスで囲まれた捨てた出力は、形に合わない自動項目を付け、中の形どおりの High は BLOCK にする" || ng "dv-fence: $(python3 "$GP" summary --run "$d")"
 # --local: Devin のコピーに秘密情報のファイルが入っていれば、Devin も Codex も起動しない（判定の後に足されたもの）
 printf 'TOKEN=x\n' > .env
 run --local --out .review-reports/dvsec
@@ -1686,7 +1680,7 @@ rm -rf lnk; G update-index --no-skip-worktree lnk; G checkout -q -- lnk 2>/dev/n
 # 読める段の行の横に、段の無い path:line の行（読み残し）があれば parse の自動項目を付ける
 [ "$(mkdv u1 $'[Low] dv.js:3 typo\n- dv.js:12 command injection')" = "must-address parse:devin-review" ] && ok "読める段の行があっても、段の無い path:line の行には parse の自動項目を付ける" || ng "u1: $(mkdv u1 $'[Low] dv.js:3 typo\n- dv.js:12 x')"
 # 記録: 同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけを吸収する
-AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n[Medium] dv.js:1 権限を確かめていない' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd3
+AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n[Medium] dv.js:1 権限を確かめていない\nFINDINGS: 2' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvdd3
 itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
 bash "$RG" --verdict must-address --items "$itd" --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い（捨てた指摘がセキュリティ）" --report .review-reports/dvdd3/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==2, m' "$latest" 2>/dev/null && ok "同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけをまとめる" || ng "dvdd3: $(cat "$T/rg.out") $(jget must_address)"
@@ -1728,13 +1722,13 @@ rm -f lnk-in
 # 読める High の横の、段の無い path:line の行にも parse の自動項目を付ける（下限が BLOCK でも）
 [ "$(mkdv u2 $'[High] dv.js:1 SQL injection\n- dv.js:12 command injection')" = "block parse:devin-review" ] && ok "BLOCK の出力でも、段の無い path:line の行に parse の自動項目を付ける" || ng "u2: $(mkdv u2 $'[High] dv.js:1 x\n- dv.js:12 y')"
 # 記録: 捨てた指摘をまとめても、捨てた指摘の高リスク（人の承認）を引き継ぐ
-AI_REVIEW_DRY_DEVIN='[High] dv.js:1 SQL injection（id を連結している）' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvhr
+AI_REVIEW_DRY_DEVIN=$'[High] dv.js:1 SQL injection（id を連結している）\nFINDINGS: 1' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvhr
 itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"BLOCK","severity":"High","summary":"クエリの組み立て","category":"correctness"}]')"
 # 捨てた指摘がセキュリティ（SQL injection）なので、昇格の検査にも掛かる（42 周目の指摘）。ここでは昇格をスキップ扱いで記録する
 bash "$RG" --verdict block --items "$itd" --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い" --report .review-reports/dvhr/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==1 and m[0]["high_risk"] is True and m[0]["category"] == "security", m' "$latest" 2>/dev/null && ok "捨てた指摘をまとめても、その高リスク（人の承認）とセキュリティを引き継ぐ" || ng "dvhr: $(cat "$T/rg.out") $(jget must_address)"
 # 42 周目の指摘: 書き起こした項目が無くても、捨てた Devin のセキュリティの指摘（自動の項目）は昇格を求め、高リスクにする
-AI_REVIEW_DRY_DEVIN=$'[High] dv.js:1 admin route\n  Anyone can delete users without an authentication check.' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvsec42
+AI_REVIEW_DRY_DEVIN=$'[High] dv.js:1 admin route lets anyone delete users without an authentication check\nFINDINGS: 1' AI_REVIEW_DRY_FAIL="devin-review:model" run --out .review-reports/dvsec42
 bash "$RG" --verdict block --escalate false --escalation-done false --report .review-reports/dvsec42/report.md >"$T/rg.out" 2>&1 && ng "捨てた Devin のセキュリティの指摘を、深掘りなしで記録できた" || {
   grep -q 'セキュリティの指摘' "$T/rg.out" && ok "捨てた Devin のセキュリティの指摘（自動の項目）だけでも、深掘り（own-security）を求める" || ng "dvsec42: $(cat "$T/rg.out")"; }
 bash "$RG" --verdict block --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い" --report .review-reports/dvsec42/report.md >"$T/rg.out" 2>&1
@@ -1742,7 +1736,7 @@ python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=[i for i in d["must
 # Devin のコピーを作る git は、利用者の属性のファイル（~/.config/git/attributes）を読まない
 mkdir -p "$T/hm/.config/git"; printf '* text eol=crlf\n' > "$T/hm/.config/git/attributes"
 HOME="$T/hm" AI_REVIEW_DRY_CAT="dv.js" run --local --out .review-reports/dvattr
-grep '^cat:dv.js:' .review-reports/dvattr/devin-review.md | grep -q $'\r' && ng "Devin のコピーに利用者の属性（eol=crlf）が効いた" || { grep -q '^cat:dv.js:' .review-reports/dvattr/devin-review.md && ok "Devin のコピーを作る git は、利用者の属性のファイルを読まない" || ng "dvattr: $(cat .review-reports/dvattr/status.txt)"; }
+grep '^cat:dv.js:' .review-reports/dvattr/devin-review.dry.md | grep -q $'\r' && ng "Devin のコピーに利用者の属性（eol=crlf）が効いた" || { grep -q '^cat:dv.js:' .review-reports/dvattr/devin-review.dry.md && ok "Devin のコピーを作る git は、利用者の属性のファイルを読まない" || ng "dvattr: $(cat .review-reports/dvattr/status.txt)"; }
 # ---- 13 周目の指摘 ----
 # 改行で始まる名前のディレクトリの下の .devin/ も見つけて切り替える
 G checkout -q -b dvnl origin/main; mkdir -p "$(printf '\nx')/.devin"; echo '{}' > "$(printf '\nx')/.devin/c.json"; G add -A; G commit -qm nl
@@ -1779,7 +1773,7 @@ G checkout -q -b dvnp origin/main; G config diff.noprefix true; G config color.u
 mkdir -p src; echo N8 > src/n8.py; G add src/n8.py
 AI_REVIEW_DRY_CAT="src/n8.py" run --local --out .review-reports/dvnp
 G config --unset diff.noprefix; G config --unset color.ui; G reset -q --hard; G checkout -q dv1
-grep -q '^cat:src/n8.py: N8' .review-reports/dvnp/devin-review.md 2>/dev/null && ! grep -q '^FALLBACK devin-review' .review-reports/dvnp/status.txt && ok "--local の差分は diff.noprefix・color.ui に左右されない" || ng "dvnp: $(cat .review-reports/dvnp/status.txt) $(grep '^cat:' .review-reports/dvnp/devin-review.md 2>/dev/null)"
+grep -q '^cat:src/n8.py: N8' .review-reports/dvnp/devin-review.dry.md 2>/dev/null && ! grep -q '^FALLBACK devin-review' .review-reports/dvnp/status.txt && ok "--local の差分は diff.noprefix・color.ui に左右されない" || ng "dvnp: $(cat .review-reports/dvnp/status.txt) $(grep '^cat:' .review-reports/dvnp/devin-review.dry.md 2>/dev/null)"
 # ---- 15 周目の指摘 ----
 # 準備（認証の確認）でリンクが更新後の普通のファイルに置き換わり、その値がエラー出力に出てから失敗しても、記録には残さない
 touch "$T/fake-auth-rotate"; XDG_CONFIG_HOME="$T/xcfg" XDG_DATA_HOME="$T/xdata" PATH="$T/fb:/usr/bin:/bin" "$BASH" "$RR" --out .review-reports/dvrot >/dev/null 2>&1; rm -f "$T/fake-auth-rotate"
@@ -1811,7 +1805,7 @@ mkdir -p "$T/bsgit"; rm -f "$T/bs-moved"
 printf '#!/bin/sh\nfor a in "$@"; do if [ "$a" = --symbolic-full-name ] && [ ! -e "%s/bs-moved" ]; then touch "%s/bs-moved"; "%s" update-ref refs/remotes/origin/main %s; fi; done\nexec "%s" "$@"\n' "$T" "$T" "$(command -v git)" "$bs_old" "$(command -v git)" > "$T/bsgit/git"; chmod +x "$T/bsgit/git"
 PATH="$T/bsgit:$PATH" run --out .review-reports/dvbs
 G update-ref refs/remotes/origin/main "$bs_orig"; G checkout -q dv1
-[ -e "$T/bs-moved" ] && grep -qx "base_sha: $bs_orig" .review-reports/dvbs/devin-review.md 2>/dev/null && ok "比較元は一度だけ解決し、判定の後に動いても Devin には判定と同じ SHA を渡す" || ng "dvbs: moved=$([ -e "$T/bs-moved" ] && echo y) $(grep '^base_sha' .review-reports/dvbs/devin-review.md 2>/dev/null) want=$bs_orig"
+[ -e "$T/bs-moved" ] && grep -qx "base_sha: $bs_orig" .review-reports/dvbs/devin-review.dry.md 2>/dev/null && ok "比較元は一度だけ解決し、判定の後に動いても Devin には判定と同じ SHA を渡す" || ng "dvbs: moved=$([ -e "$T/bs-moved" ] && echo y) $(grep '^base_sha' .review-reports/dvbs/devin-review.dry.md 2>/dev/null) want=$bs_orig"
 # --local: 未追跡の入れ子のリポジトリ（普通のファイルでない項目）は写せないので切り替える
 mkdir -p nested16 && ( cd nested16 && git init -q && echo n > n.txt && G add n.txt && G commit -qm n ) >/dev/null 2>&1
 run --local --out .review-reports/dvnest
@@ -1862,7 +1856,7 @@ back27="$(G rev-parse --abbrev-ref HEAD)"
 G checkout -q -b dv27b origin/main; echo b27 > b27.txt; G add b27.txt; G commit -qm b27
 G checkout -q -b base27 origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm base27; base27="$(G rev-parse HEAD)"; G checkout -q dv27b
 AI_REVIEW_DRY_PROBE_SHA="$base27" AI_REVIEW_DRY_ESCALATION=real run --base base27 --out .review-reports/dv27b
-grep -q '^ok devin-review' .review-reports/dv27b/status.txt && grep -qx 'probe: absent' .review-reports/dv27b/devin-review.md && grep -qx "base_sha: $(G merge-base base27 HEAD)" .review-reports/dv27b/devin-review.md && ok "比較元が HEAD から分岐していても、比較元の側だけのコミットを Devin のコピーに入れず、merge-base で比べさせる" || ng "dv27b: $(grep -E '^(probe|base_sha):' .review-reports/dv27b/devin-review.md 2>/dev/null) $(grep devin .review-reports/dv27b/status.txt)"
+grep -q '^ok devin-review' .review-reports/dv27b/status.txt && grep -qx 'probe: absent' .review-reports/dv27b/devin-review.dry.md && grep -qx "base_sha: $(G merge-base base27 HEAD)" .review-reports/dv27b/devin-review.dry.md && ok "比較元が HEAD から分岐していても、比較元の側だけのコミットを Devin のコピーに入れず、merge-base で比べさせる" || ng "dv27b: $(grep -E '^(probe|base_sha):' .review-reports/dv27b/devin-review.dry.md 2>/dev/null) $(grep devin .review-reports/dv27b/status.txt)"
 # R2: --local でも、push 前のコミット（足して消した秘密情報のファイル）があれば Devin も Codex も起動しない
 G checkout -q -b dv27l origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env27; G rm -q .env; G commit -qm rm27; echo l > l27.txt
 AI_REVIEW_DRY_ESCALATION=real run --local --out .review-reports/dv27l
@@ -2049,7 +2043,7 @@ G clone -q "$T/origin.git" "$T/r37u" >/dev/null 2>&1 && ( cd "$T/r37u" && git ch
 G clone -q "$T/origin.git" "$T/r38i" >/dev/null 2>&1 && ( cd "$T/r38i" && git checkout -qb feat && printf 'ign38.txt\n' > .gitignore && G add .gitignore && G commit -qm ign \
   && echo secretless > ign38.txt && G add -N -f ign38.txt ) >/dev/null 2>&1
 ( cd "$T/r38i" && AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/i38 >/dev/null 2>&1 )
-grep -q '^ok devin-review' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null && grep -q '^diff_names:.* ign38.txt' "$T/r38i/.review-reports/i38/devin-review.md" 2>/dev/null && ok "--local の intent-to-add のファイルも、Devin のコピーの git diff に出る" || ng "i38: $(grep -E 'devin|FALLBACK' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null) $(grep diff_names "$T/r38i/.review-reports/i38/devin-review.md" 2>/dev/null)"
+grep -q '^ok devin-review' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null && grep -q '^diff_names:.* ign38.txt' "$T/r38i/.review-reports/i38/devin-review.dry.md" 2>/dev/null && ok "--local の intent-to-add のファイルも、Devin のコピーの git diff に出る" || ng "i38: $(grep -E 'devin|FALLBACK' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null) $(grep diff_names "$T/r38i/.review-reports/i38/devin-review.dry.md" 2>/dev/null)"
 # ---- 38 周目の指摘: 追加の秘密情報の判定の途中で止められても、本文の理由を伏せる前の昇格判定を escalation.json として残さない ----
 mkdir -p "$T/fpy38"; realpy38="$(command -v python3)"
 printf '#!/bin/sh\ncase "$*" in *secret_paths*) : > "%s/py38-wait"; sleep 6 ;; esac\nexec "%s" "$@"\n' "$T" "$realpy38" > "$T/fpy38/python3"; chmod +x "$T/fpy38/python3"

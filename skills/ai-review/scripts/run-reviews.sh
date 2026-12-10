@@ -49,7 +49,7 @@
 #   AI_REVIEW_DRY_FAIL="<名前>:capacity|model|modeltext|modelplain|modeljson|modelcolor|mention|other,..."  そのレビュアーを初回だけ失敗させる（capacity は Codex の混み合いの
 #     エラー行を出す。mention は「at capacity」という語を含むだけの別の失敗）
 #   AI_REVIEW_DRY_FAIL_RETRY=1|empty  回し直しも同じように失敗させる（empty は終了コード 0・空の出力）
-#   AI_REVIEW_DRY_DEVIN="<本文>"  Devin のダミー出力の本文（既定は「No problems found.」）
+#   AI_REVIEW_DRY_DEVIN="<本文>"  Devin のダミー出力の本文（既定は「NO_FINDINGS」。起動の様子は <名前>.dry.md に書く）
 #   AI_REVIEW_DRY_FAIL の Devin 向けの種類（devin-review / devin-deep に付ける。どれも Codex への切り替えを通す）:
 #     unavailable（devin が無い）、notlogged（ログインしていない）、fail（非ゼロ終了）、empty（空の出力）、
 #     timeout（上限まで終わらない）、model（export に別のモデルが記録される）
@@ -639,6 +639,8 @@ dry_write() {
   cd "${bg_cwd:-$run_cwd}" || return 1
   # テスト用: Codex が動いている間に、元の作業ツリーを変える（HEAD を動かすなど）
   case "$name" in codex-*) [ -z "${AI_REVIEW_DRY_DURING_CODEX:-}" ] || ( cd "$repo_top" && sh -c "$AI_REVIEW_DRY_DURING_CODEX" ) >/dev/null 2>&1 ;; esac
+  local meta="${rout:-$out}/$name.md"
+  case "$name" in devin-*) meta="$out/$name.dry.md" ;; esac
   {
     echo "# DRY RUN: $name"
     # プロンプト本文は長く、表の行も含む（判定表の検査を惑わす）ので長さだけ出す
@@ -710,10 +712,11 @@ dry_write() {
         echo "cfg_org: $("$py" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["devin"]["org_id"])' "$xc/devin/config.json" 2>/dev/null)"
         echo "creds_link: $(readlink "$x/devin/credentials.toml" 2>/dev/null)"
         echo "data_entries: $( [ -n "$x" ] && cd "$x" 2>/dev/null && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\./||' | sort | tr '\n' ' ' | sed 's/ $//')"
-        echo; printf '%s\n' "${AI_REVIEW_DRY_DEVIN:-No problems found.}"
         ;;
     esac
-  } > "${rout:-$out}/$name.md"
+  } > "$meta"
+  # Devin の出力は決めた形だけを読むので、起動の様子は別のファイル（<名前>.dry.md）に書き、本文だけを出力にする
+  case "$name" in devin-*) printf '%s\n' "${AI_REVIEW_DRY_DEVIN:-NO_FINDINGS}" > "${rout:-$out}/$name.md" ;; esac
   # Devin は export（会話の記録）に手ごとのモデルを残す。起動の引数から --model と --export を拾って同じ形で書く
   case "$name" in devin-*)
     local a prev="" m="" e=""
@@ -989,7 +992,7 @@ devin_prompt() {
   fi
   printf '%s %s %s\n' "$first" \
     'Report every problem you find in the change: for each one, give the file and line, a severity, and the reason. If you find no problems, say so. Do not modify any files.' \
-    'Start each problem on its own line with exactly one of `[High]`, `[Medium]` or `[Low]`, followed by `path:line` and the reason. If you find no problems, write exactly `No problems found.` on its own line.'
+    'Output format (follow it exactly and write nothing else): one line per problem, in the form `[High] path:line summary`, `[Medium] path:line summary` or `[Low] path:line summary`, where path is relative to the repository root; after the problem lines, one final line `FINDINGS: N`, where N is the number of problem lines. If you find no problems, output only the single line `NO_FINDINGS`. Do not use Markdown, headings, bullets, code fences or any other text.'
 }
 # Devin の設定をレビュアーごとに作る（中身は gate.py devin-cfg。本物の設定からは組織の ID だけを写し、
 # // と /* */ のコメントを許す）。他のツールの指示ファイルを読ませず、編集・書き込み・Web・MCP を拒み、
@@ -1907,7 +1910,7 @@ devin_settle() {
     # 認証に触れたか、伏せたことを確かめられない出力は、出力先に移さずに消す（.failed.md も作らない）。status には理由だけ
     empty=0; grep -q '[^[:space:]]' "$do_/$n.md" 2>/dev/null || empty=1
     # 本文は残さないが、段の数（High を見つけたこと）は status に残す（gate.py が discarded: の自動の項目にする）
-    [ $empty -eq 0 ] && echo "DISCARDED $n $("$py" -I "$gate_py" devin-count --file "$do_/$n.md" 2>/dev/null || echo 'high=0 medium=0 low=0 loose=1 loose_high=1')" >> "$status"
+    [ $empty -eq 0 ] && echo "DISCARDED $n $("$py" -I "$gate_py" devin-count --file "$do_/$n.md" 2>/dev/null || echo 'high=0 medium=0 low=0 malformed=1 uncounted')" >> "$status"
     rm -f "$do_/$n.md" "$do_/$n.err"; rm -f "$out/$n.md" "$out/$n.err"
     if [ $rr -eq 3 ]; then why="出力に Devin の認証の中身があった（出力は残さない）"
     elif [ $rr -ne 0 ]; then why="伏せ字を確かめられない（出力は残さない）"

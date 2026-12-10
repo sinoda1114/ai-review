@@ -37,7 +37,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 | `hooks/pre-push` | ブロック型フック（`~/.git-hooks/pre-push` に配置して使う） |
 | `scripts/reports-guard.sh` | `.review-reports` を記録の置き場所として信用できるかの検査（3 つのスクリプトが読み込む。`hooks/pre-push` は単独で置かれるので写しを持つ） |
 | `scripts/test-gate.sh` / `scripts/test-isolation.sh` / `scripts/test-units.sh` | 回帰テスト（ダミー実行とフィクスチャのみ。実モデルを呼ばない。`test-units.sh` は端のケースの小さなテストで数秒で終わる） |
-| `scripts/probe-permissions.sh` | 実機の確認（実モデルを少し呼ぶ）。レビュアーの許可・拒否・設定の隔離が CLI で効いているかを、印のファイルの有無で確かめる。CLI の更新時と起動引数の変更時に回す |
+| `scripts/probe-permissions.sh` | 実機の確認（実モデルを少し呼ぶ）。自前観点（claude）の許可・拒否・設定の隔離が CLI で効いているかを、印のファイルの有無で確かめる（Devin は起動しない。Codex も今の起動の引数では起動しないので、どちらの隔離も確かめない）。CLI の更新時と起動引数の変更時に回す |
 
 `$SKILL` = このスキルのディレクトリ（スキルを読み込んだときに示される Base directory。既定の導入先は `~/.claude/skills/ai-review`）として以下に記す。ユーザーにコマンドを示すときは、`$SKILL` を実際のパスに置き換える。
 
@@ -127,7 +127,7 @@ $SKILL/scripts/run-reviews.sh --out "$run" --local         # --local
 ```bash
 python3 $SKILL/scripts/gate.py summary --run "$run" > "$run/summary.json"; cat "$run/summary.json"
 ```
-- `floor`: 生出力から機械的に決まる結論の下限。own-* は結論行（BLOCK / MUST-ADDRESS / PASS）、Devin は行頭（表の先頭のセル・`>`・箇条書きの後ろを含む）の段 `[High]` / `(High)` / `**High**` / `High:` / `Severity: High` → High は BLOCK 相当、Medium / Low は MUST-ADDRESS 相当（どれも無く `No problems found.` なら PASS。段に見える語が行の途中にだけあるときは、`No problems found.` があっても読めない出力）、Codex は `[P1]`（と `[P0]`）→ BLOCK 相当、`[P2]` / `[P3]` → MUST-ADDRESS 相当。結論行が読めない出力（Devin は段の行も `No problems found.` も無い出力）・判定表の欠けは MUST-ADDRESS。
+- `floor`: 生出力から機械的に決まる結論の下限。own-* は結論行（BLOCK / MUST-ADDRESS / PASS）、Devin は決めた形（`[High] path:line 要約`・`[Medium] …`・`[Low] …` の行と最後の `FINDINGS: <件数>`、指摘が無ければ `NO_FINDINGS` だけ）だけを読み、形どおりの `[High]` → BLOCK 相当、`[Medium]` / `[Low]` → MUST-ADDRESS 相当、`NO_FINDINGS` だけなら PASS（形に合わない出力は段を推し量らず、`parse:` の自動の項目にして MUST-ADDRESS 以上）、Codex は `[P1]`（と `[P0]`）→ BLOCK 相当、`[P2]` / `[P3]` → MUST-ADDRESS 相当。結論行が読めない出力（Devin は決めた形に合わない出力）・判定表の欠けは MUST-ADDRESS。
 - `sources`: レビュアーごとの段。記録時、段が MUST-ADDRESS 以上のレビュアーは、そのレビュアーを `source` に含む同じ段以上の項目が無いと記録を拒まれる（1 人分の指摘を丸ごと落とさないため）。
 - `deep_recommended` / `deep_recommend_reasons`: `--deep` を回していないときの推奨（§3.10）。
 

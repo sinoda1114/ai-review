@@ -66,9 +66,11 @@ G fetch -q origin && G remote set-head origin main >/dev/null || die "origin/HEA
 echo committed > a.txt; G commit -qam change
 printf 'node_modules/\n.env\ncache/\nlinkout\n' > .gitignore; mkdir -p sub && echo k > sub/keep.txt; G add .gitignore sub; G commit -qm ignore
 mkdir -p node_modules/pkg && echo x > node_modules/pkg/i.js; echo SECRET=1 > .env
-field(){ sed -n "s/^$3: //p" "$1/$2.md"; }
+# Devin のダミー実行は、起動の様子を <名前>.dry.md に書く（出力の本文は決めた形だけ）
+mdf(){ if [ -e "$1/$2.dry.md" ]; then echo "$1/$2.dry.md"; else echo "$1/$2.md"; fi; }
+field(){ sed -n "s/^$3: //p" "$(mdf "$1" "$2")"; }
 # 項目名に / を含むとき（cat:sub/f.txt など）
-fieldp(){ awk -v k="$3: " 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$1/$2.md"; }
+fieldp(){ awk -v k="$3: " 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$(mdf "$1" "$2")"; }
 wt_count(){ git worktree list | wc -l | tr -d ' '; }
 excl="$(git rev-parse --git-path info/exclude)"
 # .review-reports/ の行は run-reviews.sh が最初の実行で恒久的に足す既存の仕様。それ以外が変わらないかを見る
@@ -110,7 +112,7 @@ echo DIRTY > a.txt; echo junk > untracked.txt
 run --out "$T/o2"
 [ "$(field "$T/o2" own-review cwd)" != "$(pwd -P)" ] && [ "$(field "$T/o2" devin-review cwd)" != "$(pwd -P)" ] && ok "両レビュアーとも worktree で動く" || ng "cwd がずれた"
 [ "$(field "$T/o2" devin-review uncommitted)" = "0" ] && [ "$(field "$T/o2" devin-review head)" = "$HEADSHA" ] && ok "Devin も HEAD の clean な worktree を見る" || ng "devin: head=$(field "$T/o2" devin-review head) 未コミット=$(field "$T/o2" devin-review uncommitted)"
-dh="$(sed -n 's/^cmd:.* HOME=\([^ ]*\)\/home .*/\1/p' "$T/o2/devin-review.md")"
+dh="$(sed -n 's/^cmd:.* HOME=\([^ ]*\)\/home .*/\1/p' "$T/o2/devin-review.dry.md")"
 case "$dh" in "$(pwd -P)"/*|"$(field "$T/o2" devin-review cwd)"/*|"") ng "Devin の HOME がリポジトリか worktree の中にある（${dh}）" ;; *) ok "Devin の HOME はリポジトリ・worktree の外の一時フォルダ" ;; esac
 [ "$(field "$T/o2" devin-review cwd)" != "$(field "$T/o2" own-review cwd)" ] && ok "Devin は自前観点と別の、自分専用の worktree で動く（シェルの書き込みが他のレビュアーに届かない）" || ng "Devin と自前観点が同じ worktree"
 [ "$(field "$T/o2" devin-review node_modules)" = "no" ] && [ "$(field "$T/o2" devin-review dotenv)" = "no" ] && ok "Devin の worktree には ignore 済みの項目（node_modules・.env）へのリンクを置かない" || ng "Devin の worktree: node_modules=$(field "$T/o2" devin-review node_modules) dotenv=$(field "$T/o2" devin-review dotenv)"
