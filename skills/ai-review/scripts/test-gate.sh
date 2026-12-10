@@ -1701,6 +1701,15 @@ lt="$(grep -n 'TIMEOUT after 3s: devin-deep' "$st" | cut -d: -f1)"; lc="$(grep -
 AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_RECHECK_SLEEP=30 run --local --timeout 3 --out .review-reports/dvrc55b; rcb=$?
 st=.review-reports/dvrc55b/status.txt
 [ $rcb -eq 1 ] && grep -q '^UNAVAILABLE codex-review (秘密情報.*確かめられない' "$st" && ! grep -q '^started codex-review' "$st" && ok "確かめ直しが上限を過ぎたら、確かめられないとして Codex を起動しない" || ng "dvrc55b: rc=$rcb $(cat "$st")"
+# 56 周目の指摘: 確かめ直しの途中で止められたら、確かめ直しのプロセスと一時ファイルも片づける
+rm -f "$TMPDIR"/ai-review-recheck.* 2>/dev/null
+( AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_RECHECK_SLEEP=37 exec bash "$RR" --local --timeout 60 --out .review-reports/dvrc56 >/dev/null 2>&1 ) & rp56=$!
+for _ in $(seq 1 100); do ls "$TMPDIR"/ai-review-recheck.* >/dev/null 2>&1 && break; sleep 0.1; done
+seen56="$(ls "$TMPDIR"/ai-review-recheck.* 2>/dev/null | wc -l | tr -d ' ')"; sleep 0.5
+kill -TERM "$rp56" 2>/dev/null; wait "$rp56" 2>/dev/null; sleep 0.5
+left56="$(ls "$TMPDIR"/ai-review-recheck.* 2>/dev/null | wc -l | tr -d ' ')"; proc56="$(pgrep -f 'sleep 37' | wc -l | tr -d ' ')"
+[ "$seen56" = 1 ] && [ "$left56" = 0 ] && [ "$proc56" = 0 ] && ok "確かめ直しの途中で止められたら、そのプロセスと一時ファイルを片づける" || ng "dvrc56: seen=$seen56 left=$left56 proc=$proc56"
+pkill -f 'sleep 37' 2>/dev/null; rm -f "$TMPDIR"/ai-review-recheck.* 2>/dev/null
 # --local: ステージ済みの秘密情報のファイル（作業ツリーは HEAD と同じに戻したもの）も判定する
 G checkout -q -b dvst origin/main; printf 'K=1\n' > .env; G add -f .env; G commit -qm env; printf 'K=2\n' > .env; G add -f .env; printf 'K=1\n' > .env
 run --local --out .review-reports/dvst
@@ -2076,6 +2085,12 @@ o="$(c55 b $'[core]\n\tautocrlf')"; case "$o" in "ok devin-review "*"diff_numsta
 o="$(c55 c $'[core]\n\tautocrlf = true\n\teol = LF\n[diff]\n\tcontext = 0')"; case "$o" in "ok devin-review "*"diff_numstat: 1 1 f55.txt ") ok "--local の diff.context=0・core.eol=LF でも、Devin のコピーにパッチを当てられる" ;; *) ng "c55c: $o" ;; esac
 printf '*.txt eol=crlf\n' > "$T/attrs55"
 o="$(c55 d "$(printf '[core]\n\tattributesFile = %s' "$T/attrs55")")"; case "$o" in "FALLBACK devin-review"*) ok "--local で利用者の属性により差分を再現できなければ Codex に切り替える" ;; *) ng "c55d: $o" ;; esac
+# ---- 56 周目の指摘: 行の数が同じで内容だけが違う（利用者の working-tree-encoding など）差分も、再現できないとして切り替える ----
+printf '*.txt working-tree-encoding=ISO-8859-1\n' > "$T/attrs56"; printf '[core]\n\tattributesFile = %s\n' "$T/attrs56" | cat "$GIT_CONFIG_GLOBAL" - > "$T/gcfg56"
+G clone -q "$T/origin.git" "$T/r56e" >/dev/null 2>&1 && ( cd "$T/r56e" && git checkout -qb feat && printf 'a\nb\n' > e56.txt && GIT_CONFIG_GLOBAL=/dev/null G add e56.txt \
+  && GIT_CONFIG_GLOBAL=/dev/null G commit -qm e56 && printf 'a\ncaf\351\n' > e56.txt ) >/dev/null 2>&1
+( cd "$T/r56e" && GIT_CONFIG_GLOBAL="$T/gcfg56" AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/e56 >/dev/null 2>&1 )
+grep -q '^FALLBACK devin-review' "$T/r56e/.review-reports/e56/status.txt" 2>/dev/null && ! grep -q '^ok devin-review' "$T/r56e/.review-reports/e56/status.txt" && ok "--local で行の数が同じでも内容の違う差分は、再現できないとして Codex に切り替える" || ng "e56: $(grep -E 'devin|FALLBACK' "$T/r56e/.review-reports/e56/status.txt" 2>/dev/null)"
 # ---- 38 周目の指摘: 追加の秘密情報の判定の途中で止められても、本文の理由を伏せる前の昇格判定を escalation.json として残さない ----
 mkdir -p "$T/fpy38"; realpy38="$(command -v python3)"
 printf '#!/bin/sh\ncase "$*" in *secret_paths*) : > "%s/py38-wait"; sleep 6 ;; esac\nexec "%s" "$@"\n' "$T" "$realpy38" > "$T/fpy38/python3"; chmod +x "$T/fpy38/python3"

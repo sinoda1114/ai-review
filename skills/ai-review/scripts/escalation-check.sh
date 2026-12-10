@@ -316,10 +316,10 @@ if [ "$mode" = "branch" ]; then
   hist="$(hist_names "$hist_mb" "$head")" || git_fail "git log --name-only"
   hist_mb=""   # hist_base は --local の判定でだけ出す
   secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
-  d_all="$(git diff "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
+  d_all="$(git diff --no-ext-diff --no-textconv "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff"
   added_lines="$(printf '%s\n' "$d_all" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//')"
   # 規模判定は Git の追加行数（空行を含む）。本文行を数えると空行の大量追加が漏れる
-  ns="$(git diff --numstat "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff --numstat"
+  ns="$(git diff --no-ext-diff --no-textconv --numstat "$merge_base" "$head" 2>/dev/null)" || git_fail "git diff --numstat"
   added_count="$(printf '%s\n' "$ns" | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')"
 else
   hist_base="$base"   # --local の --base は、履歴の判定の比較元（Devin のコピーの再判定で、元のリポジトリの merge-base を渡す）
@@ -414,8 +414,8 @@ else
   secret_candidates="$(printf '%s\n%s\n' "$files" "$hist" | awk 'NF && !seen[$0]++')"
   # 追加行は、ステージ済み（index と HEAD の差）と作業ツリー（作業ツリーと HEAD の差）を合わせて取る
   # （ステージした後に作業ツリーだけ HEAD に戻した変更も、Devin のコピーには index として入る）
-  d_ix="$(git diff --cached "$cmp" 2>/dev/null)" || git_fail "git diff --cached HEAD"
-  d_wt="$(git diff "$cmp" 2>/dev/null)" || git_fail "git diff HEAD"
+  d_ix="$(git diff --no-ext-diff --no-textconv --cached "$cmp" 2>/dev/null)" || git_fail "git diff --cached HEAD"
+  d_wt="$(git diff --no-ext-diff --no-textconv "$cmp" 2>/dev/null)" || git_fail "git diff HEAD"
   added_tracked="$(printf '%s\n%s\n' "$d_ix" "$d_wt" | grep -E '^\+' | grep -vE '^\+\+\+' | sed 's/^+//' | awk '!seen[$0]++')"
   added_untracked=""
   untracked_count=0
@@ -433,8 +433,8 @@ $untracked
 EOF
   added_lines="$(printf '%s\n%s\n' "$added_tracked" "$added_untracked")"
   # 件数は、HEAD と比べた 2 つの差分（ステージ済みと作業ツリー）のファイルごとの多い方を足す（二重に数えない）
-  ns_ix="$(git diff --cached --numstat "$cmp" 2>/dev/null)" || git_fail "git diff --cached --numstat HEAD"
-  ns_wt="$(git diff --numstat "$cmp" 2>/dev/null)" || git_fail "git diff --numstat HEAD"
+  ns_ix="$(git diff --no-ext-diff --no-textconv --cached --numstat "$cmp" 2>/dev/null)" || git_fail "git diff --cached --numstat HEAD"
+  ns_wt="$(git diff --no-ext-diff --no-textconv --numstat "$cmp" 2>/dev/null)" || git_fail "git diff --numstat HEAD"
   added_count="$(( $( printf '%s\n%s\n' "$ns_ix" "$ns_wt" | awk -F'\t' '$1 ~ /^[0-9]+$/ { if ($1 > m[$3]) m[$3] = $1 } END { s = 0; for (k in m) s += m[k]; print s }') + untracked_count ))"
 fi
 
@@ -460,6 +460,14 @@ trunc_chars() {
 add_reason() { reasons="$reasons
 $1"; }
 
+# ルールの照合の終了コードが 2 以上（正規表現が不正など）なら、一致なしにせずに判定エラーで止める（secret_exempt と同じ。
+# 一致なしにすると、秘密情報のファイルが外部モデルに渡りうる。56 周目の指摘）。<終了コード> <kind> <パターン>
+rule_rc() {
+  [ "$1" -gt 1 ] || return 0
+  echo "ERROR: ${2} のルールを照合できません（パターンが不正かもしれません）: ${3}" >&2
+  echo '{"error":"ルールを照合できません（escalation-rules.txt を確認してください）"}'
+  exit 2
+}
 # ルールファイルを共通 → ローカルの順に読む
 read_rules() {
   local f="$1"
@@ -473,19 +481,19 @@ read_rules() {
     if [ "${secret_only:-0}" = "0" ] && { [ "$kind" = "secret" ] || [ "$kind" = "secret_exempt" ]; }; then continue; fi
     case "$kind" in
       path)
-        hit="$(printf '%s\n' "$files" | rule_grep -iE -m1 -- "$pat" | awk 'NR == 1' || true)"
+        hit="$(printf '%s\n' "$files" | rule_grep -iE -m1 -- "$pat" | awk 'NR == 1')"; rule_rc $? "$kind" "$pat"
         [ -n "$hit" ] && add_reason "A:path:$hit"
         ;;
       content)
         # 秘密ファイル由来の行は本文を絶対に理由へ載せない（外部モデルにもレポートにも出さない）。
         # そのため判定対象を content_lines（secret パス除外済み）に限定する。
-        hit="$(printf '%s\n' "$content_lines" | rule_grep -iE -m1 -- "$pat" | awk 'NR == 1' || true)"
+        hit="$(printf '%s\n' "$content_lines" | rule_grep -iE -m1 -- "$pat" | awk 'NR == 1')"; rule_rc $? "$kind" "$pat"
         [ -n "$hit" ] && add_reason "B:content:$(trunc_chars "$hit")"
         ;;
       secret)
         # 共通ルールとプロジェクトのルールの一致は分けて持つ。secret_exempt は共通ルールの一致にだけ効かせ、
         # プロジェクトが secret で明示したもの（外部へ送らない指定）は除外で消さない
-        hit="$(printf '%s\n' "${secret_candidates:-$files}" | rule_grep -iE -- "$pat" || true)"
+        hit="$(printf '%s\n' "${secret_candidates:-$files}" | rule_grep -iE -- "$pat")"; rule_rc $? "$kind" "$pat"
         if [ -n "$hit" ]; then
           if [ "$f" = "$rules" ]; then
             secret_paths="$secret_paths
@@ -597,7 +605,7 @@ SECEOF
   content_lines=""
   # ファイルの名前に完全一致する差分だけを取る（文字どおりのパスは、同じ名前のフォルダの中のファイルにも当たり、
   # 改名した元の名前のフォルダに足した秘密情報のファイルの本文を拾う。45 周目の指摘）
-  diff_exact() { local p="$1"; shift; GIT_LITERAL_PATHSPECS=0 git diff "$@" -- ":(literal)$p" ":(exclude,literal)$p/"; }
+  diff_exact() { local p="$1"; shift; GIT_LITERAL_PATHSPECS=0 git diff --no-ext-diff --no-textconv "$@" -- ":(literal)$p" ":(exclude,literal)$p/"; }
   while IFS= read -r sf; do
     [ -n "$sf" ] || continue
     if [ "$mode" = "branch" ]; then

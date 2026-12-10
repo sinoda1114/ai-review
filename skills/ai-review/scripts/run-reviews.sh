@@ -307,6 +307,9 @@ on_signal() {
     kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (中断。SIGTERM から 2 秒たっても残っていた)" >> "$status"
   done
   [ -n "${retry_pid:-}" ] && kill -KILL "$retry_pid" 2>/dev/null
+  # 秘密情報の確かめ直しの途中なら、そのプロセスを止め、一時ファイルを消す（56 周目の指摘）
+  [ -n "${recheck_pid:-}" ] && jobs -rp 2>/dev/null | grep -qx "$recheck_pid" && kill_tree "$recheck_pid"
+  [ -n "${recheck_tmp:-}" ] && rm -f "$recheck_tmp"
   # 本文の理由を伏せる前の昇格判定の一時ファイルを残さない（38 周目の指摘）
   [ -n "${out:-}" ] && rm -f "$out"/escalation.json.tmp.* 2>/dev/null
   cleanup_all; exit "$rc"
@@ -1188,13 +1191,12 @@ devin_make_copy() {
     fi
     # 前後の行の数は固定する（diff.context=0 などの設定で、git apply が当てられないパッチにしない。55 周目の指摘）
     "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false ${eolc[@]+"${eolc[@]}"} diff -U3 --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ > "$d/worktree.patch" 2>>"$log" || return 1
-    # 利用者の git（グローバル・システムの属性の working-tree-encoding・eol なども効く）で見た作業ツリーの差分の行数と、
-    # コピーに当てる差分の行数が違えば、同じ差分を再現できないとして切り替える（55 周目の指摘）
-    local ns_user ns_copy
-    ns_user="$(git -C "$repo_top" -c core.fsmonitor=false -c core.quotePath=false diff --numstat --no-renames --no-ext-diff --no-textconv 2>>"$log")" || return 1
-    ns_copy="$("${devin_git[@]}" -C "$repo_top" -c core.quotePath=false ${eolc[@]+"${eolc[@]}"} diff --numstat --no-renames --no-ext-diff --no-textconv 2>>"$log")" || return 1
-    if [ "$ns_user" != "$ns_copy" ]; then
-      echo "作業ツリーの差分を Devin のコピーで再現できない（利用者の設定・属性で行数が変わる）" >> "$log"
+    # 利用者の git（グローバル・システムの属性の working-tree-encoding・eol なども効く）で同じ表示の指定で取った作業ツリーの
+    # 差分と、コピーに当てる差分が 1 バイトでも違えば、同じ差分を再現できないとして切り替える（行の数が同じで内容だけが
+    # 違うものも見逃さない。56 周目の指摘）
+    git -C "$repo_top" -c core.fsmonitor=false -c core.quotePath=false diff -U3 --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ > "$d/worktree.user.patch" 2>>"$log" || return 1
+    if ! cmp -s "$d/worktree.user.patch" "$d/worktree.patch"; then
+      echo "作業ツリーの差分を Devin のコピーで再現できない（利用者の設定・属性で差分が変わる）" >> "$log"
       return 1
     fi
     if [ -s "$d/staged.patch" ]; then
@@ -1612,23 +1614,24 @@ local_codex_recheck() {
   # 確かめ直しは裏で動かし、その間もほかのレビュアーの上限を見張る（利用者の git の設定のコマンドや大きな作業ツリーで
   # 長くかかりうる。55 周目の指摘）。確かめ直しにも切り替え先の上限を当て、過ぎたら止めて「確かめられない」にする。
   # 終わりは job の一覧で見る（空いた PID を kill -0 で尋ねない）。stdin は渡さない（入力を待たせない）
+  # PID と一時ファイルは広域に置き、中断（on_signal）でも止めて消す（56 周目の指摘）
   local c="" f rp t0 lim
   f="$(mktemp "$tmp_root/ai-review-recheck.$$.XXXXXX" 2>/dev/null)" || f=""
+  recheck_tmp="$f"
   if [ -n "$f" ]; then
     ( if [ "${AI_REVIEW_DRY_RUN:-0}" = "1" ]; then sleep "${AI_REVIEW_DRY_RECHECK_SLEEP:-0}"; fi
       devin_copy_secrets "$repo_top" > "$f" ) < /dev/null &
-    rp=$!; t0="$(date +%s)"; lim="$(limit_of "$1")"
+    rp=$!; recheck_pid="$rp"; t0="$(date +%s)"; lim="$(limit_of "$1")"
     while jobs -rp | grep -qx "$rp"; do
       if [ $(( $(date +%s) - t0 )) -ge "$lim" ]; then
         kill_tree "$rp"
         echo "TIMEOUT 秘密情報の確かめ直し（${lim} 秒）" >> "$status"; break
       fi
-      # wait_group の前（見張りの関数がまだ無いとき）は見張らない（見張るレビュアーもまだいない）
-      if declare -F watch_limits >/dev/null; then watch_limits; fi
+      watch_limits
       sleep 1
     done
     if wait "$rp" 2>/dev/null; then c="$(cat "$f" 2>/dev/null)"; fi
-    rm -f "$f"
+    recheck_pid=""; rm -f "$f"; recheck_tmp=""
   fi
   [ -n "$c" ] || c="?"
   [ "$c" = "0" ] && return 0
@@ -1901,6 +1904,59 @@ devin_check() {
   [ "$m" = "$want" ] || echo "別のモデルで動いた（要求 ${want}、export: ${m:-なし}）"
 }
 
+# ---- 自前タイムアウト（timeout コマンド非依存）----
+# 上限はレビュアーごと（devin-deep だけ --deep-timeout、ほかは --timeout）で、それぞれが起動した時刻から測る。
+# 上限を過ぎたものには SIGTERM を送り、2 秒待っても残っていれば SIGKILL を送る（Devin はプロセスグループごと）。
+# 終了コードを名前ごとに保存する。捨てると、レビュアーが認証エラー等で落ちて
+# 途中まで stdout を吐いた場合に「指摘ゼロのレビュー済み」として突合へ入り、
+# 二重化が黙って壊れて block が pass に落ちる。
+# 状態の初期化と見張りの関数は起動より前に置く（起動の前に切り替えが決まった --local の確かめ直しの間も、起動済みの
+# レビュアーの上限を見張る。後で初期化し直さない。56 周目の指摘）
+run_t0="$(date +%s)"; elapsed=0; rc_all=0; timed_out=""; failed=""
+is_timed_out() { case " $timed_out " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+is_failed() { case " $failed " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# 生きているレビュアー 1 人の上限の見張り（1 回分）。上限を過ぎたら SIGTERM、その 2 秒後も残っていれば SIGKILL。
+# SIGKILL を送ったら 1 を返す（呼び出し側は生きているものに数えない）。<pid> <name> <now>
+limit_tick() {
+  local p="$1" n="$2" now="$3" v ta t0 lim
+  v="$(vn "$n")"
+  if is_timed_out "$n"; then
+    eval "ta=\${term_$v:-0}"
+    if [ $((now - ta)) -ge 2 ]; then
+      kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (SIGTERM から 2 秒たっても残っていた)" >> "$status"
+      return 1
+    fi
+    return 0
+  fi
+  eval "t0=\${t0_$v:-$now}"; lim="$(limit_of "$n")"
+  if [ $((now - t0)) -ge "$lim" ]; then
+    # まだ生きているものだけを timed_out に記録する（完走済みは巻き込まない）
+    timed_out="$timed_out $n"; kill_rev TERM "$p" "$n"; eval "term_$v=$now"
+    echo "TIMEOUT after ${lim}s: $n" >> "$status"; echo "TERM $n pid=$p" >> "$status"
+    # Devin の失敗は Codex への切り替えで決める（切り替えが通れば失敗にしない）
+    case "$n" in devin-*) ;; *) rc_all=1 ;; esac
+  fi
+  return 0
+}
+# 起動中の全レビュアーの上限を 1 回見張る（wait_group の見回りの外で同期の処理を待つ間に使う。55 周目の指摘）。
+# 終わった Devin 以外のものは、その場で待ち終える（空いた PID を尋ね続けない）。終わった Devin は wait_group に任せる
+watch_limits() {
+  local ps=() p n i=0 v sd now
+  now="$(date +%s)"
+  for p in ${pids:-}; do ps+=("$p"); done
+  for n in ${names:-}; do
+    p="${ps[$i]:-}"; i=$((i + 1)); [ -n "$p" ] || continue
+    v="$(vn "$n")"; eval "sd=\${waited_$v:-}"; [ -z "$sd" ] || continue
+    if ! alive_rev "$p" "$n"; then
+      case "$n" in
+        devin-*) ;;
+        *) eval "waited_$v=1"; wait "$p" 2>/dev/null || failed="$failed $n"; mark_reaped "$p" ;;
+      esac
+      continue
+    fi
+    limit_tick "$p" "$n" "$now" || :
+  done
+}
 if [ $security -eq 1 ]; then
   start_own own-security "$CLAUDE_MODEL" "$prompt_security"
 else
@@ -2007,57 +2063,6 @@ devin_settle() {
   pb="$pids"; nb="$names"
   devin_fallback_line "$n" "$why"; devin_fallback_start "$n"
   settle_new_p="${pids#"$pb"}"; settle_new_n="${names#"$nb"}"
-}
-# ---- 自前タイムアウト（timeout コマンド非依存）----
-# 上限はレビュアーごと（devin-deep だけ --deep-timeout、ほかは --timeout）で、それぞれが起動した時刻から測る。
-# 上限を過ぎたものには SIGTERM を送り、2 秒待っても残っていれば SIGKILL を送る（Devin はプロセスグループごと）。
-# 終了コードを名前ごとに保存する。捨てると、レビュアーが認証エラー等で落ちて
-# 途中まで stdout を吐いた場合に「指摘ゼロのレビュー済み」として突合へ入り、
-# 二重化が黙って壊れて block が pass に落ちる。
-run_t0="$(date +%s)"; elapsed=0; rc_all=0; timed_out=""; failed=""
-is_timed_out() { case " $timed_out " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-is_failed() { case " $failed " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-# 生きているレビュアー 1 人の上限の見張り（1 回分）。上限を過ぎたら SIGTERM、その 2 秒後も残っていれば SIGKILL。
-# SIGKILL を送ったら 1 を返す（呼び出し側は生きているものに数えない）。<pid> <name> <now>
-limit_tick() {
-  local p="$1" n="$2" now="$3" v ta t0 lim
-  v="$(vn "$n")"
-  if is_timed_out "$n"; then
-    eval "ta=\${term_$v:-0}"
-    if [ $((now - ta)) -ge 2 ]; then
-      kill_rev KILL "$p" "$n"; echo "KILL $n pid=$p (SIGTERM から 2 秒たっても残っていた)" >> "$status"
-      return 1
-    fi
-    return 0
-  fi
-  eval "t0=\${t0_$v:-$now}"; lim="$(limit_of "$n")"
-  if [ $((now - t0)) -ge "$lim" ]; then
-    # まだ生きているものだけを timed_out に記録する（完走済みは巻き込まない）
-    timed_out="$timed_out $n"; kill_rev TERM "$p" "$n"; eval "term_$v=$now"
-    echo "TIMEOUT after ${lim}s: $n" >> "$status"; echo "TERM $n pid=$p" >> "$status"
-    # Devin の失敗は Codex への切り替えで決める（切り替えが通れば失敗にしない）
-    case "$n" in devin-*) ;; *) rc_all=1 ;; esac
-  fi
-  return 0
-}
-# 起動中の全レビュアーの上限を 1 回見張る（wait_group の見回りの外で同期の処理を待つ間に使う。55 周目の指摘）。
-# 終わった Devin 以外のものは、その場で待ち終える（空いた PID を尋ね続けない）。終わった Devin は wait_group に任せる
-watch_limits() {
-  local ps=() p n i=0 v sd now
-  now="$(date +%s)"
-  for p in ${pids:-}; do ps+=("$p"); done
-  for n in ${names:-}; do
-    p="${ps[$i]:-}"; i=$((i + 1)); [ -n "$p" ] || continue
-    v="$(vn "$n")"; eval "sd=\${waited_$v:-}"; [ -z "$sd" ] || continue
-    if ! alive_rev "$p" "$n"; then
-      case "$n" in
-        devin-*) ;;
-        *) eval "waited_$v=1"; wait "$p" 2>/dev/null || failed="$failed $n"; mark_reaped "$p" ;;
-      esac
-      continue
-    fi
-    limit_tick "$p" "$n" "$now" || :
-  done
 }
 wait_group() {
   local gp="$1" gn="$2" alive p n i lim t0 ta v now sd do_

@@ -357,8 +357,9 @@ def codex_levels(text):
 # 読めない出力は parse の自動項目にして生出力を読ませる（指摘を取りこぼしたまま PASS にしない）
 DEVIN_NONE_LINE = "NO_FINDINGS"
 # パスは空白を含みうるので、最初の「:<数字><空白>」までをパスにする（src/a b.py:12 は a b.py の 12 行目）
-_DEVIN_FINDING = re.compile(r"\[(High|Medium|Low)\] (\S.*?):([0-9]+) (\S.*)")
-_DEVIN_END = re.compile(r"FINDINGS: ([0-9]+)")
+# 行番号と件数は 9 桁まで（それより長い数字は決めた形ではないとする。int() が長い数字で例外を出し、止まらないように。56 周目の指摘）
+_DEVIN_FINDING = re.compile(r"\[(High|Medium|Low)\] (\S.*?):([0-9]{1,9}) (\S.*)")
+_DEVIN_END = re.compile(r"FINDINGS: ([0-9]{1,9})")
 
 
 def devin_parse(text):
@@ -1192,7 +1193,7 @@ def summarize(run):
         if fb in seen and (fb in why or read(os.path.join(run, fb + ".md")).strip()):
             why.pop(name, None)
     # 認証を確かめられないなどで本文ごと捨てた Devin の出力は、段の数だけが status に残る（DISCARDED の行）。
-    # 本文は無いので位置は分からないが、High を見つけたことは落とさない。数えられなかった（uncounted）なら BLOCK にする
+    # 本文は無いので位置は分からないが、High を見つけたことは落とさない。数えられなかった（uncounted）・形に合わなかったなら BLOCK にする
     for st in ("status.txt", "status-security.txt"):
         for l in read(os.path.join(run, st)).splitlines():
             m = re.match(r"^DISCARDED (\S+) high=(\d+) medium=(\d+) low=(\d+) malformed=(\d+)(?: security=(\d+))?(?: (uncounted))?", l)
@@ -1204,7 +1205,9 @@ def summarize(run):
             dcat = "security" if m.group(6) is None or int(m.group(6)) else ""
             if not (h or md or lo or bad or m.group(7)):
                 continue
-            tier = "BLOCK" if (h or m.group(7)) else "MUST-ADDRESS"
+            # 形に合わない出力（bad）も、本文が無く High だったかを確かめる元が無いので、数えられなかったときと同じく BLOCK
+            # にする（56 周目の指摘）
+            tier = "BLOCK" if (h or bad or m.group(7)) else "MUST-ADDRESS"
             raise_to("block" if tier == "BLOCK" else "must-address")
             reason = (replaced.get(name) or ("", ""))[1] or "理由は status.txt を参照"
             auto_items.append({

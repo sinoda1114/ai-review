@@ -465,7 +465,8 @@ if s["floor"] != "pass" or s["auto_items"]:
 # 本文を残さない DISCARDED の行
 for line, tier, cat in (("high=1 medium=0 low=0 malformed=0 security=1", "BLOCK", "security"),
                         ("high=0 medium=1 low=0 malformed=0 security=0", "MUST-ADDRESS", ""),
-                        ("high=0 medium=0 low=0 malformed=1 security=0", "MUST-ADDRESS", ""),
+                        # 本文の無い形外れは、High だったかを確かめる元が無いので BLOCK（uncounted と同じ。56 周目の指摘）
+                        ("high=0 medium=0 low=0 malformed=1 security=0", "BLOCK", ""),
                         ("high=1 medium=0 low=0 malformed=0", "BLOCK", "security"),
                         ("high=0 medium=0 low=0 malformed=1 uncounted", "BLOCK", "security"),
                         ("high=0 medium=0 low=0 malformed=0 security=0", None, None)):
@@ -480,7 +481,7 @@ for line, tier, cat in (("high=1 medium=0 low=0 malformed=0 security=1", "BLOCK"
 print("ok" if not bad else bad)
 PYFMT2
 )"
-[ "$out" = "ok" ] && ok "gate summary: 形に合わない Devin の出力は MUST-ADDRESS の自動項目、捨てた出力・DISCARDED も同じ規則で数える" || ng "gate summary（決めた形）: $out"
+[ "$out" = "ok" ] && ok "gate summary: 形に合わない Devin の出力は MUST-ADDRESS の自動項目（本文を残さない DISCARDED の形外れは BLOCK）" || ng "gate summary（決めた形）: $out"
 # devin-count: 段の数・形に合わないか・セキュリティの語の有無だけを出す（本文は出さない）
 printf '[High] a.py:1 leaks the session token\n[Medium] b.py:2 y\nFINDINGS: 2\n' > "$T/dcf1.md"; printf 'The change looks fine.\n' > "$T/dcf2.md"
 [ "$(python3 -I "$GP" devin-count --file "$T/dcf1.md")|$(python3 -I "$GP" devin-count --file "$T/dcf2.md")" = "high=1 medium=1 low=0 malformed=0 security=1|high=0 medium=0 low=0 malformed=1 security=0" ] \
@@ -1603,5 +1604,43 @@ o55="$( fn="$(sed -n '/^proxy_running() {/p; /^stop_proxy() {/,/^}$/p; /^cleanup
   sent=""; d55="$T/px55"; mkdir -p "$d55"; py="$T/py55"; printf '#!/bin/sh\nexit 3\n' > "$py"; chmod +x "$py"; script_dir="$T"; DEVIN_EGRESS_ALLOW="a.example"
   devin_proxies=""; devin_start_proxy "$d55" && echo started || echo "failed left=[$(printf '%s' "$devin_proxies" | tr -d ' ')]" )"
 [ "$o55" = "$(printf 'cleanup: [P2] left=[]\nfailed left=[]')" ] && ok "プロキシは動いている job にだけ止める合図を送り、起動に失敗したものは一覧から外す" || ng "proxy（55 周目 R3）: $o55"
+# ---- 56 周目の指摘 ----
+# run-reviews.sh: 上限の見張り（limit_tick・watch_limits）と状態の初期化は、レビュアーの起動より前に置き、後で初期化し直さない
+# （起動の前に切り替えが決まった --local の確かめ直しの間も、起動済みのレビュアーの上限を見張る）
+l_watch="$(grep -n '^watch_limits() {' "$RR" | cut -d: -f1)"; l_tick="$(grep -n '^limit_tick() {' "$RR" | cut -d: -f1)"
+l_launch="$(grep -n '^  prep_devin devin-review ' "$RR" | head -1 | cut -d: -f1)"; n_init="$(grep -c '^run_t0=' "$RR")"
+[ -n "$l_watch" ] && [ -n "$l_tick" ] && [ -n "$l_launch" ] && [ "$l_watch" -lt "$l_launch" ] && [ "$l_tick" -lt "$l_launch" ] && [ "$n_init" = 1 ] \
+  && [ "$(grep -n '^run_t0=' "$RR" | cut -d: -f1)" -lt "$l_launch" ] && ok "上限の見張りと状態の初期化は、レビュアーの起動より前に 1 回だけ" || ng "56 周目 R1: watch=$l_watch tick=$l_tick launch=$l_launch init=$n_init"
+# gate: Devin の出力の行番号・件数がとても長い数字でも、例外で止まらずに形の崩れにする
+out="$(python3 -I - "$here" <<'PY56' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+big = "9" * 5000
+bad = []
+for t in ("[High] a.py:%s x\nFINDINGS: 1" % big, "[Low] a.py:3 x\nFINDINGS: %s" % big):
+    try:
+        lv = gate.devin_levels(t)
+        if not lv["malformed"]:
+            bad.append("not malformed")
+    except Exception as e:
+        bad.append(type(e).__name__)
+print("ok" if not bad else bad)
+PY56
+)"
+[ "$out" = "ok" ] && ok "gate: Devin の出力の長すぎる数字は形の崩れにする（例外で止まらない）" || ng "gate（56 周目 R4）: $out"
+# escalation-check: path・content・secret のルールの正規表現が不正なら、一致なしにせずに止める（exit 2）
+r56="$T/r56"; mkdir -p "$r56" && ( cd "$r56" && git init -q -b main && echo x > a.txt && G add . && G commit -qm init && git checkout -qb feat \
+  && echo 'K=1' > .env && echo 'y = eval(1)' > b.js && G add -f .env b.js && G commit -qm c ) >/dev/null 2>&1
+for k in path content secret; do
+  { cat "$here/../escalation-rules.txt"; printf '%s (^|/\\.env$\n' "$k"; } > "$T/r56-$k.txt"
+  o="$(cd "$r56" && bash "$ESC" --base main --rules "$T/r56-$k.txt" 2>/dev/null)"; rc=$?
+  [ $rc -eq 2 ] && printf '%s' "$o" | grep -q '"error"' && ok "escalation-check: 不正な ${k} のルールでは判定せずに止める" || ng "escalation-check（56 周目 R6 ${k}）: rc=$rc $o"
+done
+# escalation-check: --local の差分は、利用者の diff.external・textconv を通さずに取る（本文の照合・秘密情報の本文の除外が外れない）
+r56x="$T/r56x"; mkdir -p "$r56x" && ( cd "$r56x" && git init -q -b main && echo x > a.js && G add . && G commit -qm init \
+  && printf '#!/bin/sh\nexit 0\n' > "$T/extdiff56" && chmod +x "$T/extdiff56" && git config diff.external "$T/extdiff56" && echo 'y = eval(1)' >> a.js ) >/dev/null 2>&1
+o="$(cd "$r56x" && bash "$ESC" --local 2>/dev/null)"
+printf '%s' "$o" | grep -q 'B:content:' && ok "escalation-check: --local の差分は diff.external を通さずに取る" || ng "escalation-check（56 周目 ext-diff）: $o"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

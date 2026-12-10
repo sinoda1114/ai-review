@@ -205,7 +205,7 @@ Devin にはレビュー専用の機能が無いので、固定の指示を渡�
 - 指摘が無いときは `NO_FINDINGS` の 1 行だけ。
 - 空の行は飛ばし、行末の空白は外す。それ以外の行（箇条書き・見出し・フェンス・装飾した段・`No problems found.` など）、結論の行の欠け、件数の食い違い、`NO_FINDINGS` と指摘の行の混在は「形に合わない」とする。
 - 結論の下限: 形どおりの `[High]` の行があれば BLOCK、`[Medium]`・`[Low]` の行があれば MUST-ADDRESS、`NO_FINDINGS` だけなら PASS。形に合わなければ、形どおりの行の段に関係なく MUST-ADDRESS 以上にし、`parse:<名前>` の自動の項目（MUST-ADDRESS）を付けて生出力を読ませる（形に合わない行の段は推し量らない。指摘を取りこぼしたまま PASS にしない）。
-- 捨てた出力（`<名前>.failed.md`）も同じ規則で読む。形どおりの指摘は位置付きの `discarded:` の項目（セキュリティの語がその行にあれば `category=security`）、形に合わなければ MUST-ADDRESS の `discarded:` の項目にする。本文を残さない `DISCARDED` の行は `high= medium= low= malformed= security=` を残し、数えられなければ `uncounted`（BLOCK）にする。
+- 捨てた出力（`<名前>.failed.md`）も同じ規則で読む。形どおりの指摘は位置付きの `discarded:` の項目（セキュリティの語がその行にあれば `category=security`）、形に合わなければ MUST-ADDRESS の `discarded:` の項目にする。本文を残さない `DISCARDED` の行は `high= medium= low= malformed= security=` を残し、数えられなければ `uncounted`（BLOCK）にする。`malformed=1`（形に合わない）も、本文が無く High だったかを確かめる元が無いので BLOCK にする（56 周目の指摘）。
 - Devin に形どおりの指摘の行があるときは、`parse:` の自動の項目だけでは Devin の指摘を書き起こしたことにならない（記録のとき、`parse:` 以外の source に Devin の名前を含む項目を、形どおりの段の重さで求める）。捨てた Devin の指摘をまとめる規則と、Devin のコピーの絶対パスを相対パスにする規則は、今までどおり。
 - 本物の devin（3000.16.16、swe-2-1-high）で、SQL インジェクションを仕込んだ差分に `[High] app.py:11 …` と `FINDINGS: 1` を、何も無い差分に `NO_FINDINGS` だけを返すことを、それぞれ 2 回確かめた（2026-12-10）。
 
