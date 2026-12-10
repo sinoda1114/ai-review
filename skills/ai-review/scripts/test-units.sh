@@ -1565,5 +1565,33 @@ print("ok" if hr and not hr2 else (hr, why, hr2))
 PY53B
 )"
 [ "$out" = "ok" ] && ok "gate: 捨てた Devin の指摘は、元の行のパスの候補にも path ルールを当てる" || ng "gate（53 周目 R4）: $out"
+# ---- 54 周目の指摘 ----
+# gate: 捨てた指摘の位置の比較は、パスの _ の対を装飾として外さない（_index_ と index は別のファイル）
+out="$(python3 -I - "$here" <<'PY54' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+bad = []
+if gate._same_loc({"file": "_index_", "line": 3}, {"file": "index", "line": 3}):
+    bad.append("_index_ == index")
+if not gate._same_loc({"file": "`_index_`", "line": 3}, {"file": "_index_", "line": 3}):
+    bad.append("`_index_` != _index_")
+if not gate._same_loc({"file": "**src/a.py**", "line": 3}, {"file": "src/a.py", "line": 3}):
+    bad.append("**src/a.py** != src/a.py")
+print("ok" if not bad else bad)
+PY54
+)"
+[ "$out" = "ok" ] && ok "gate: 捨てた指摘の位置の比較は、パスの _ の対を装飾として外さない" || ng "gate（54 周目 R3）: $out"
+# run-reviews.sh: Devin 以外のレビュアーも、終わりを見たらその場で待ち終え、空いた PID を kill -0 で尋ね続けない
+# （使い回された PID を生きているとみなして、上限で無関係なプロセスに TERM を送らない）
+o54="$( fn="$(sed -n '/^in_devin_pgs() {/p; /^vn() {/p; /^is_timed_out() {/p; /^is_failed() {/p; /^limit_of() {/p; /^mark_reaped() {/p; /^reaped_rev() {/,/^}$/p; /^kill_rev() {/,/^}$/p; /^alive_rev() {/,/^}$/p; /^reap_devin_pg() {/,/^}$/p; /^wait_group() {/,/^}$/p' "$RR")"; eval "$fn"
+  devin_pgs=""; reaped_pids=""; timed_out=""; failed=""; rc_all=0; run_t0="$(date +%s)"; timeout_sec=5; deep_timeout_sec=5; status="$T/st54"; : > "$status"
+  sleep 0.2 & pa=$!; sleep 3 & pb=$!; seen=""; t0_own_review=$run_t0; t0_codex_review=$run_t0
+  # pa の終わりを一度見た後は、kill -0 が成功する（PID が別のプロセスに使い回された形）
+  kill() { if [ "${1:-}" = "-0" ] && [ "${2:-}" = "$pa" ]; then if [ -n "$seen" ]; then return 0; fi; command kill -0 "$pa" 2>/dev/null || { seen=1; return 1; }; return 0; fi
+           if [ "${2:-}" = "$pa" ] || [ "${3:-}" = "$pa" ]; then echo "SENT $*" >> "$status"; return 0; fi; command kill "$@"; }
+  wait_group "$pa $pb" "own-review codex-review"
+  echo "timed_out=[${timed_out# }] sent=$(grep -c '^SENT' "$status")" )"
+[ "$o54" = "timed_out=[] sent=0" ] && ok "Devin 以外のレビュアーも、終わったら空いた PID を尋ね続けず、使い回された PID にシグナルを送らない" || ng "wait_group（54 周目 R4）: $o54"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

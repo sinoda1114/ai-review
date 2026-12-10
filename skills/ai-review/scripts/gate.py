@@ -122,13 +122,13 @@ def _read_nofollow(path, errors="surrogateescape"):
 
 # ---------------------------------------------------------------- 判定表の検査
 
-def _unwrap(c):
+def _unwrap(c, marks=("**", "__", "`", "*", "_")):
     """前後で対になった装飾（**x**、`x`、_x_ など）だけを外す。_worker.js の _ は残す。"""
     c = c.strip()
     changed = True
     while changed:
         changed = False
-        for d in ("**", "__", "`", "*", "_"):
+        for d in marks:
             if len(c) > 2 * len(d) and c.startswith(d) and c.endswith(d):
                 c = c[len(d):-len(d)].strip()
                 changed = True
@@ -167,9 +167,12 @@ def _repo_path(f):
 
 def _same_loc(it, ai):
     """書き起こした項目と捨てた Devin の指摘が同じ位置か。Devin の指摘のパスは行番号を分けてあるので、末尾の :数字 を
-    削らずに比べる（docs/release と docs/release:2026 を同じファイルにしない。52 周目の指摘）"""
+    削らずに比べる（docs/release と docs/release:2026 を同じファイルにしない。52 周目の指摘）。
+    _ の対（_x_）は装飾として外さない（_index_ と index を同じファイルにしない。54 周目の指摘）。外さずに位置が
+    合わなければまとめないだけで、捨てた指摘は別の項目に残る（落とさない側）"""
+    marks = ("**", "`", "*")
     def p(f):
-        return re.sub(r"^\./", "", _unwrap(_strip_root(_unwrap(str(f or "")))))
+        return re.sub(r"^\./", "", _unwrap(_strip_root(_unwrap(str(f or ""), marks)), marks))
     return p(it.get("file")) == p(ai.get("file")) and str(it.get("line")) == str(ai.get("line"))
 
 
@@ -1731,12 +1734,16 @@ def cmd_record(a):
             if str(ai.get("source", "")).startswith("discarded:") and ai.get("file") and ai.get("line") is not None:
                 # 同じ問題かはコードでは決められないので、書き起こした項目が source に discarded:<名前> を挙げて
                 # 「同じ問題」と示したときだけまとめる（同じ行の別の問題を黙って消さない）
-                same = [it for it in items if not str(it.get("id", "")).startswith("auto-") and not it.get("_absorbed")
+                # 取り込み済みの印はレビュアーごとに持つ（--deep で devin-review と devin-deep の同じ指摘を、両方を挙げた
+                # 1 項目がそれぞれ 1 件ずつまとめられるように。54 周目の指摘）
+                same = [it for it in items if not str(it.get("id", "")).startswith("auto-")
+                        and ai["source"] not in it.get("_absorbed", ())
                         and ai["source"] in re.split(r"[+,\s]+", str(it.get("source", "")))
                         and _same_loc(it, ai)]
                 if same:
                     it = same[0]
-                    it["_absorbed"] = True   # 1 項目がまとめるのは捨てた指摘 1 件まで（同じ行の別の指摘を一緒に消さない）
+                    # 1 項目がまとめるのは、捨てたレビュアーごとに 1 件まで（同じ行の別の指摘を一緒に消さない）
+                    it["_absorbed"] = tuple(it.get("_absorbed", ())) + (ai["source"],)
                     # 捨てた指摘の高リスク（人の承認）は引き継ぐ（書き起こした summary・category で下げさせない）
                     hr, why = high_risk_of(ai, path_rules(a.rules or []))
                     if hr:

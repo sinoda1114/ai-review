@@ -694,6 +694,7 @@ dry_write() {
       echo "alternates: $([ -e "$(git rev-parse --git-dir 2>/dev/null)/objects/info/alternates" ] && echo yes || echo no)"
       echo "fetch_head: $([ -e "$(git rev-parse --git-dir 2>/dev/null)/FETCH_HEAD" ] && echo yes || echo no)"
       echo "diff_names: $(git -c core.quotePath=false diff --name-only HEAD 2>/dev/null | tr '\n' ' ')"
+      echo "diff_numstat: $(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c core.quotePath=false diff --numstat HEAD 2>/dev/null | tr '\t\n' '  ')"
       [ -n "${AI_REVIEW_DRY_PROBE_SHA:-}" ] && echo "probe: $(git cat-file -e "${AI_REVIEW_DRY_PROBE_SHA}^{commit}" 2>/dev/null && echo present || echo absent)" ;;
     esac
     case "$name" in
@@ -1166,7 +1167,20 @@ devin_make_copy() {
   if [ "$mode" = "local" ]; then
     # 差分の形はリポジトリの設定（diff.noprefix・color.ui・diff.mnemonicPrefix など）に左右させない（apply の -p1 と合わせる）
     "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --cached --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "$rev" > "$d/staged.patch" 2>>"$log" || return 1
-    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ > "$d/worktree.patch" 2>>"$log" || return 1
+    # 作業ツリーの差分は、利用者の改行の設定（グローバル・システムの core.autocrlf・core.eol も）で作る。外すと、CRLF の
+    # ファイルの 1 行の編集がファイル全体の書き換えに見え、Devin のレビューする差分が元の差分と変わる（54 周目の指摘）。
+    # 値を読めない・知らない値なら、同じ差分を作れないとしてコピーを作らない（切り替える）
+    local eolc=() v
+    v="$(git -C "$repo_top" config --get core.autocrlf 2>/dev/null)"
+    if [ -n "$v" ]; then
+      [ "$v" = "input" ] || v="$(git -C "$repo_top" config --type=bool --get core.autocrlf 2>>"$log")" || return 1
+      case "$v" in true|false|input) eolc+=(-c "core.autocrlf=$v") ;; *) return 1 ;; esac
+    fi
+    v="$(git -C "$repo_top" config --get core.eol 2>/dev/null)"
+    if [ -n "$v" ]; then
+      case "$v" in lf|crlf|native) eolc+=(-c "core.eol=$v") ;; *) return 1 ;; esac
+    fi
+    "${devin_git[@]}" -C "$repo_top" -c core.quotePath=false ${eolc[@]+"${eolc[@]}"} diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ > "$d/worktree.patch" 2>>"$log" || return 1
     if [ -s "$d/staged.patch" ]; then
       "${devin_git[@]}" -C "$ws" apply --index --whitespace=nowarn "$d/staged.patch" >/dev/null 2>>"$log" || return 1
     fi
@@ -1966,7 +1980,7 @@ wait_group() {
     alive=0; now="$(date +%s)"; set -- $gp; i=1
     for n in $gn; do
       eval "p=\${$i}"; i=$((i + 1)); v="$(vn "$n")"
-      # 回収した Devin は終わったものとして扱う（空いた PID を kill -0 で尋ねない）
+      # 回収したもの（Devin も、それ以外も）は終わったものとして扱う（空いた PID を kill -0 で尋ねない）
       eval "sd=\${waited_$v:-}"
       if [ -n "$sd" ] || ! kill -0 "$p" 2>/dev/null; then
         case "$n" in
@@ -1989,6 +2003,13 @@ wait_group() {
                   gp="$gp $settle_new_p"; gn="$gn $settle_new_n"; alive=1
                 fi
               fi
+            fi ;;
+          *)
+            # Devin 以外も、終わりを見たらその場で待ち終える。空いた PID を次の見回りで kill -0 で尋ねると、使い回された
+            # 別のプロセスを生きているとみなし、上限で TERM・KILL を送りうる（54 周目の指摘）
+            if [ -z "$sd" ]; then
+              eval "waited_$v=1"
+              wait "$p" 2>/dev/null || failed="$failed $n"; mark_reaped "$p"
             fi ;;
         esac
         continue
@@ -2021,7 +2042,7 @@ wait_group() {
     eval "sd=\${settled_$(vn "$n"):-}"
     [ -n "$sd" ] && continue   # 確かめた Devin は、終わったときに待ち終えている
     eval "sd=\${waited_$(vn "$n"):-}"
-    if [ -n "$sd" ]; then :   # 終わりを見た Devin は待ち終えている（確かめは下で行う）
+    if [ -n "$sd" ]; then :   # 終わりを見たものは待ち終えている（Devin の確かめは下で行う）
     elif wait "$p" 2>/dev/null; then mark_reaped "$p"; else failed="$failed $n"; mark_reaped "$p"; fi
     case "$n" in
       devin-*)

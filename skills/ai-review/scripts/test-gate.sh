@@ -1684,6 +1684,11 @@ AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\n[Medium] 
 itd="$(items '[{"id":"C1","source":"codex-review+discarded:devin-review","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
 bash "$RG" --verdict must-address --items "$itd" --escalate true --skipped-by-user true --reason "テスト: 昇格はスキップ扱い（捨てた指摘がセキュリティ）" --report .review-reports/dvdd3/report.md >"$T/rg.out" 2>&1
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==2, m' "$latest" 2>/dev/null && ok "同じ行の別々の捨てた指摘は、書き起こした 1 項目が 1 件だけをまとめる" || ng "dvdd3: $(cat "$T/rg.out") $(jget must_address)"
+# 54 周目の指摘: --deep で両方の Devin の捨てた指摘が同じ問題なら、両方を source に挙げた 1 項目が、レビュアーごとに 1 件ずつまとめる
+AI_REVIEW_DRY_DEVIN=$'[Medium] dv.js:1 入力を検証していない\nFINDINGS: 1' AI_REVIEW_DRY_FAIL="devin-review:model,devin-deep:model" run --deep --out .review-reports/dvdd54
+itd="$(items '[{"id":"C1","source":"codex-review+codex-astra+discarded:devin-review+discarded:devin-deep","file":"dv.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"入力を検証していない","category":"correctness"}]')"
+bash "$RG" --verdict must-address --items "$itd" --escalate true --escalation-done true --report .review-reports/dvdd54/report.md >"$T/rg.out" 2>&1
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));m=d["must_address"];assert len(m)==1 and d["run"]=="dvdd54", m' "$latest" 2>/dev/null && ok "--deep で両方の Devin の捨てた同じ指摘は、両方を挙げた 1 項目にまとめる" || ng "dvdd54: $(grep -E 'FALLBACK|^ok' .review-reports/dvdd54/status.txt 2>/dev/null | tr '\n' ' ') $(cat "$T/rg.out") $(jget must_address)"
 # --local: Codex に切り替える前に、作業ツリーの秘密情報を確かめ直す（Devin のコピーを確かめた後に足されたもの）
 AI_REVIEW_DRY_FAIL="devin-review:fail" AI_REVIEW_DRY_BEFORE_FALLBACK="touch .env.late && printf 'K=v\\n' > .env.late" run --local --out .review-reports/dvlate; rcl=$?
 rm -f .env.late
@@ -2044,6 +2049,12 @@ G clone -q "$T/origin.git" "$T/r38i" >/dev/null 2>&1 && ( cd "$T/r38i" && git ch
   && echo secretless > ign38.txt && G add -N -f ign38.txt ) >/dev/null 2>&1
 ( cd "$T/r38i" && AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/i38 >/dev/null 2>&1 )
 grep -q '^ok devin-review' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null && grep -q '^diff_names:.* ign38.txt' "$T/r38i/.review-reports/i38/devin-review.dry.md" 2>/dev/null && ok "--local の intent-to-add のファイルも、Devin のコピーの git diff に出る" || ng "i38: $(grep -E 'devin|FALLBACK' "$T/r38i/.review-reports/i38/status.txt" 2>/dev/null) $(grep diff_names "$T/r38i/.review-reports/i38/devin-review.dry.md" 2>/dev/null)"
+# ---- 54 周目の指摘: --local で利用者の設定に core.autocrlf=true があれば、Devin のコピーの差分も同じ改行の扱いで作る ----
+cp "$GIT_CONFIG_GLOBAL" "$T/gcfg54"; git config --file "$T/gcfg54" core.autocrlf true
+G clone -q "$T/origin.git" "$T/r54c" >/dev/null 2>&1 && ( cd "$T/r54c" && git checkout -qb feat && printf 'a\nb\nc\n' > crlf54.txt && G add crlf54.txt && G commit -qm c54 \
+  && printf 'a\r\nB\r\nc\r\n' > crlf54.txt ) >/dev/null 2>&1
+( cd "$T/r54c" && GIT_CONFIG_GLOBAL="$T/gcfg54" AI_REVIEW_DRY_RUN=1 bash "$RR" --local --out .review-reports/c54 >/dev/null 2>&1 )
+grep -q '^ok devin-review' "$T/r54c/.review-reports/c54/status.txt" 2>/dev/null && grep -q '^diff_numstat: 1 1 crlf54.txt $' "$T/r54c/.review-reports/c54/devin-review.dry.md" 2>/dev/null && ok "--local の core.autocrlf=true でも、Devin のコピーの差分は元の差分と同じ（1 行の編集が 1 行のまま）" || ng "c54: $(grep -E 'devin|FALLBACK' "$T/r54c/.review-reports/c54/status.txt" 2>/dev/null) $(grep diff_numstat "$T/r54c/.review-reports/c54/devin-review.dry.md" 2>/dev/null)"
 # ---- 38 周目の指摘: 追加の秘密情報の判定の途中で止められても、本文の理由を伏せる前の昇格判定を escalation.json として残さない ----
 mkdir -p "$T/fpy38"; realpy38="$(command -v python3)"
 printf '#!/bin/sh\ncase "$*" in *secret_paths*) : > "%s/py38-wait"; sleep 6 ;; esac\nexec "%s" "$@"\n' "$T" "$realpy38" > "$T/fpy38/python3"; chmod +x "$T/fpy38/python3"
