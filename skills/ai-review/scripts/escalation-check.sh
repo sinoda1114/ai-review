@@ -23,6 +23,9 @@
 #
 # bash 3.2（macOS 既定）で動く。連想配列・mapfile は使わない。
 set -uo pipefail
+# 名前と本文の照合・加工はバイトで行う（UTF-8 のロケールでは、grep・sed・tr が不正なバイトを含む行を落としたり止まったりし、
+# 秘密情報のファイルを見落とす。49 周目の指摘）。JSON の書き出し（json_escape）と切り詰め（trunc_chars）はロケールに依らない
+export LC_ALL=C
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 rules="$here/../escalation-rules.txt"

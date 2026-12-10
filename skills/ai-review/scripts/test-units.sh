@@ -2250,5 +2250,56 @@ o48b="$( fn="$(sed -n '/^devin_read_args() {$/,/^}$/p' "$here/run-reviews.sh")";
   devin_read_args "$r48d" "" devin 2>/dev/null | tr '\0' '\n' )"
 ! printf '%s\n' "$o48b" | grep -qxF -- "--deny-read-file" && printf '%s\n' "$o48b" | grep -qxF -- "--signed-read-file" \
   && ok "devin_read_args: HOME の下の本物の認証には --deny-read-file を出さない（HOME の拒否で断る）" || ng "devin_read_args（48 周目 HOME の下）: $o48b"
+# escalation-check: UTF-8 のロケールで不正なバイトの行に一致しない grep（GNU grep など）でも、名前の照合はバイトで行い、
+# 秘密情報のファイル（不正なバイトを含むフォルダの .env）を見落とさない（49 周目の指摘）
+mkdir -p "$T/u8bin"; cat > "$T/u8bin/grep" <<'SH'
+#!/bin/bash
+# UTF-8 のロケールでは、不正な UTF-8 のバイトを含む行に一致しない grep のまね（LC_ALL=C なら素通し）
+n=0; seen=0; for a in "$@"; do [ $seen = 1 ] && n=$((n+1)); [ "$a" = -- ] && seen=1; done
+if [ "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" != C ] && [ $seen = 1 ] && [ $n = 1 ]; then
+  /usr/bin/perl -ne 'print unless /[\x80-\xff]/' | /usr/bin/grep "$@"; exit $?
+fi
+exec /usr/bin/grep "$@"
+SH
+chmod +x "$T/u8bin/grep"
+r49="$T/r49"; mkdir -p "$r49" && ( cd "$r49" && git init -q -b main && echo x > a && G add . && G commit -qm i && git update-ref refs/remotes/origin/main HEAD \
+  && git checkout -qb feat && b="$(printf 'TOKEN=x\n' | git hash-object -w --stdin)" \
+  && git update-index --add --cacheinfo "100644,$b,$(printf 'd\377/.env')" && G commit -qm s ) >/dev/null 2>&1   # macOS は不正なバイトの名前のファイルを作れないので index に直接置く
+o49="$(cd "$r49" && PATH="$T/u8bin:$PATH" LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 "$ESC" --base origin/main 2>/dev/null)"
+printf '%s' "$o49" | python3 -I -c 'import json, sys; sp = json.load(sys.stdin).get("secret_paths"); sys.exit(0 if sp else 1)' \
+  && ok "escalation-check: UTF-8 のロケールで不正なバイトの行を落とす grep でも、秘密情報のファイルを見落とさない" || ng "escalation-check（49 周目 不正な UTF-8）: $o49"
+# gate（49 周目の指摘）: 太字の Findings の見出し・空白を含むパスの行番号の区切り・言語付きのコード例の設定値・Impact の説明
+out="$(python3 -I - "$here" <<'PY49' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+cases = [
+    ("No problems found.\n\n**Findings**\nThe app crashes at startup.\n", None),
+    ("[Low] a.yml:3 the default is noisy\n\n```yaml\nalert:\n  severity: high\n```\n", "must-address"),
+    ("[Low] a.py:1 slow loop\n  Impact: high CPU usage on large inputs.\n", "must-address"),
+    ("[Low] a.py:1 typo\nSeverity: High\n", "block"),
+    ("[Low] a.py:1 typo\nImpact: High.\n", "block"),
+    ("[Low] a.py:1 typo\n```\nRisk: High.\n```\n", "block"),
+]
+for text, want in cases:
+    v, lv = gate.devin_verdict(text)
+    assert v == want, (text, want, v, lv)
+for l, want in [("[Medium] db/query notes:12.sql:42 bad", ("db/query notes:12.sql", 42)), ("[Medium] src/role checks.py:42 bad", ("src/role checks.py", 42))]:
+    s, _, t = gate.devin_line_info(l)
+    assert gate.devin_loc(l, t) == want, (l, want, gate.devin_loc(l, t))
+print("ok")
+PY49
+)"
+[ "$out" = "ok" ] && ok "gate: 太字の Findings・空白を含むパスの行番号・言語付きのコード例・Impact の説明を正しく読む" || ng "gate（49 周目）: $out"
+# run-reviews.sh の devin_read_args: 本物の認証が HOME の下でも、許し直す devin の実体のフォルダの下なら --deny-read-file を出す（49 周目の指摘）
+r49h="$T/r49h"; r49d="$T/r49d"; r49r="$T/r49r"; mkdir -p "$r49h/share/devin" "$r49d/data/devin" "$r49r" \
+  && printf 'token = "x"\n' > "$r49h/share/devin/credentials.toml" && printf '#!/bin/sh\n' > "$r49h/share/devin/devin" && chmod +x "$r49h/share/devin/devin" \
+  && ( cd "$r49r" && git init -q -b main && echo x > a && G add . && G commit -qm i ) >/dev/null 2>&1
+o49r="$( fn="$(sed -n '/^devin_read_args() {$/,/^}$/p' "$here/run-reviews.sh")"; eval "$fn"
+  HOME="$r49h"; devin_data_real="$r49h/share"; repo_top="$r49r"; tmp_root="$T/r49tmp"; out=""; wt=""; py=python3; devin_bin="$r49h/share/devin/devin"
+  devin_git=(git)
+  devin_read_args "$r49d" "" devin 2>/dev/null | tr '\0' '\n' )"
+printf '%s\n' "$o49r" | grep -A1 -xF -- "--deny-read-file" | grep -qxF "$r49h/share/devin/credentials.toml" \
+  && ok "devin_read_args: 許し直す devin の実体のフォルダの下の本物の認証には --deny-read-file を出す" || ng "devin_read_args（49 周目）: $o49r"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

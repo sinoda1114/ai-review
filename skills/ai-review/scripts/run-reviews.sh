@@ -1353,13 +1353,10 @@ devin_read_args() {
   # 写しの規則は本物の有無に関係なく出す（写しを取った後に本物が消えても、写しは残る）。本物は、拒否の場所の外
   # （HOME の外の XDG_DATA_HOME）にあっても明示して断る（47 周目の指摘）
   [ -n "$sid" ] && printf '%s\0' --signed-id "$sid" --signed-read-file "$d/data/devin/credentials.toml"
-  # HOME の下（実体で見る）なら HOME の拒否で足りるので出さない（プロファイルに書けない文字を含む XDG_DATA_HOME で、毎回
-  # 切り替わらないように。48 周目の指摘）
-  "$py" -I -c 'import os, sys
-h, p = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
-sys.exit(0 if p == h or p.startswith(h.rstrip("/") + "/") else 1)' "$HOME" "$devin_data_real/devin/credentials.toml" \
-    || printf '%s\0' --deny-read-file "$devin_data_real/devin/credentials.toml"
-  "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" <<'PYEOF'
+  # 本物の拒否（--deny-read-file）は下の python で出す。HOME の下（実体で見る）で、許し直す場所の下でもなければ、HOME の拒否で
+  # 足りるので出さない（プロファイルに書けない文字を含む XDG_DATA_HOME で毎回切り替わらないように。48 周目。許し直す devin の
+  # 実体のフォルダなどの下にあれば出す。49 周目の指摘）
+  "$py" -I - "$HOME" "$devin_bin" "$(git --exec-path 2>/dev/null)/git" "$ws" "$devin_data_real/devin/credentials.toml" <<'PYEOF'
 import os, sys
 home = os.path.realpath(sys.argv[1])
 def under(p):
@@ -1373,6 +1370,11 @@ if os.path.exists(g) and under(g):
     out.append(os.path.dirname(os.path.dirname(g)))      # git の本体の置き場所（libexec・share を読む）
 for x in out:
     sys.stdout.write("--allow-read\0%s\0" % x)
+c = os.path.realpath(sys.argv[5])
+def within(p, top):
+    return p == top or p.startswith(top.rstrip("/") + "/")
+if not under(c) or any(within(c, os.path.realpath(x)) for x in out):
+    sys.stdout.write("--deny-read-file\0%s\0" % sys.argv[5])
 PYEOF
 }
 # sandbox-exec で包んだ Devin の環境（devin_env・env -i・動く場所・devin.sb）で、許したシェルから門番の git が動くかを確かめる。

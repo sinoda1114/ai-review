@@ -406,12 +406,15 @@ _DEVIN_HIGH_WORD = re.compile(r"\b(?:high|critical|blocker|p0|p1)\b", re.I)
 # 明示の重大度の書き方（Severity: High・Risk: High.・**Priority**: Critical・high-severity など）。段の行の形でなくても、
 # 他の段の行や「No problems found.」と混ざっていても High として数える
 _DEVIN_EXPLICIT_HIGH = re.compile(
-    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"
+    r"\b(?:severity|risk|priority)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"
+    r"|\bimpact[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b(?![ \t]+[A-Za-z])"
     r"|\b(?:high|critical)[\s-]+(?:severity|risk|priority)\b", re.I)
 # 段の行の後ろ（理由の文）では、ラベルの形（Risk: High・Severity: Critical）だけを明示の High にする。理由の文の
 # 「this is a high-risk operation」を数えると、[Low] 1 件で BLOCK になる（30 周目の指摘）
 _DEVIN_EXPLICIT_HIGH_LABEL = re.compile(
-    r"\b(?:severity|risk|priority|impact)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b", re.I)   # Priority: P1 も（48 周目の指摘）
+    r"\b(?:severity|risk|priority)[*_`\s]*[:=：][*_`\s]*(?:high|critical|p0|p1)\b"   # Priority: P1 も（48 周目の指摘）
+    # Impact は、値の後ろに説明が続く（Impact: high CPU usage）なら段のラベルにしない（49 周目の指摘）
+    r"|\bimpact[*_`\s]*[:=：][*_`\s]*(?:high|critical)\b(?![ \t]+[A-Za-z])", re.I)
 # 打ち消しの言い方（no high-severity issues・not any high-risk changes）。否定の語が直前の数語にあれば明示の High にしない。
 # 範囲の言い方は、High の直前に続けて書いたもの（focused on the high-risk areas）だけを打ち消しにする。any・on the のような
 # 否定でない語は打ち消しにしない（any unauthenticated user, high severity を数える。2026-12-09 の 27 周目の指摘）
@@ -571,8 +574,9 @@ def _devin_sub_heading(l, level):
 
 
 # 段の語の無い、指摘の一覧の見出し（## Findings・## Issues Found）。Medium・Low と同じく、下の文章を指摘に数える（48 周目の指摘）
-_DEVIN_FINDINGS_HEAD = re.compile(r"^\s*#{1,6}\s+[*_`]*\s*(?:findings?|issues?|problems?|bugs?)(?:\s+(?:found|identified))?"
-                                  r"\s*[*_`]*\s*[:：]?\s*$", re.I)
+# 太字だけの見出し（**Findings**）も同じに扱う（49 周目の指摘）
+_DEVIN_FINDINGS_HEAD = re.compile(r"^\s*(?:#{1,6}\s+)?[*_`]*\s*(?:findings?|issues?|problems?|bugs?)(?:\s+(?:found|identified))?"
+                                  r"\s*[*_`]*\s*[:：]?\s*[*_`]*\s*$", re.I)
 
 
 def _devin_high_section(lines, levels=("high",)):
@@ -599,7 +603,7 @@ def _devin_high_section(lines, levels=("high",)):
                 finding, cont = None, False
                 continue
             return True   # High の見出しの下の小見出し（### 指摘の名前）は、それ自体が High の中身（44 周目の指摘）
-        if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l):
+        if _DEVIN_ANY_HEADING.match(l) or _devin_group_label(l) or _DEVIN_FINDINGS_HEAD.match(l):
             if sub:
                 return True
             g = _devin_group_label(l) or _devin_heading_sev(l) or ("findings" if _DEVIN_FINDINGS_HEAD.match(l) else None)
@@ -689,7 +693,7 @@ def devin_line_severity(l):
 _DEVIN_LOC_AT = re.compile(r"([^\s`*|]+?):(\d+)(?!\.?\w)")
 # 段の直後の、空白を含むパス（src/auth/role checks.py:42）。スラッシュを含むときだけ使う
 # （「SQL injection in app.py:11」のような理由の文をパスにしない）
-_DEVIN_LOC_AT_SP = re.compile(r"([^`*:|\n]{1,300}?):(\d+)\b")
+_DEVIN_LOC_AT_SP = re.compile(r"([^`*|\n]{1,300}?):(\d+)(?!\.?\w)")   # 行番号の終わりは _DEVIN_LOC_AT と同じ（49 周目の指摘）
 # 先頭の区切りと、段の閉じ側の装飾（**[Medium]** の後ろの ** など。空白か区切り（**[Medium]**: のコロン）が続くもの）を外す
 _DEVIN_LOC_LEAD = re.compile(r"[\s|:—–-]*(?:[*_`]+(?=[\s|:：—–-]))?[\s|:：—–-]*")
 # 位置を囲む装飾（開きと閉じ）。対になっているときだけ外す（_config.py の _ や [slug] の [ はファイル名の一部）
@@ -789,6 +793,27 @@ def devin_findings_security(text):
     return [x for x in out if x is not None]
 
 
+def _devin_fenced_untagged(text):
+    """言語を付けないフェンス（と markdown・text のフェンス）の中の行。言語を付けたフェンス（```yaml）はコードの例として、
+    明示の重大度の判定から外す（設定値の severity: high を指摘の段に数えない。49 周目の指摘）"""
+    lines = text.splitlines()
+    if not _split_fences(lines)[1]:
+        return []
+    out, fence, tagged = [], None, False
+    for l in lines:
+        m = re.match(r"^\s*(```|~~~)\s*([\w+-]*)", l)
+        if m:
+            if fence is None:
+                fence, tagged = m.group(1), m.group(2).lower() not in ("", "markdown", "md", "text", "txt", "plain")
+                continue
+            if fence == m.group(1):
+                fence = None
+                continue
+        if fence and not tagged:
+            out.append(l[:_DEVIN_MAX_LINE])
+    return out
+
+
 def _devin_fenced(text):
     """コードフェンスの中の行（_strip_fences と同じ規則で分ける）"""
     return [l[:_DEVIN_MAX_LINE] for l in _split_fences(text.splitlines())[1]]
@@ -805,7 +830,9 @@ def devin_levels(text):
     # 外が「No problems found.」でも、中に位置付きの指摘があれば矛盾として数える（High なら重い側に倒す）。
     # 中の位置付きの行にも、明示の段と見出しの段（### Critical など）を当てる
     outside = _strip_fences(text.splitlines())
-    fenced = _devin_fenced(text)
+    # 言語を付けたフェンス（```yaml などのコードの例）の中は、段の判定に使わない（設定値の severity: high を指摘の段に
+    # 数えない。49 周目の指摘）
+    fenced = _devin_fenced_untagged(text)
     if fenced and any(devin_line_info(l[:_DEVIN_MAX_LINE])[0] or _DEVIN_NONE.match(l) for l in outside):
         fhead = None
         flevel = 0       # 段の見出しの深さ（その下の小見出しは段を引き継ぐ）
