@@ -9,6 +9,11 @@ RR="$here/run-reviews.sh"; RG="$here/record-gate.sh"; RI="$here/resolve-item.sh"
 HOOK="$here/../hooks/pre-push"
 for f in "$RR" "$RG" "$RI" "$GP" "$HOOK"; do [ -f "$f" ] || { echo "見つからない: $f" >&2; exit 2; }; done
 T="$(mktemp -d "${TMPDIR:-/tmp}/gate-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp 失敗" >&2; exit 2; }
+# 片づけ（--fixed / --accepted）には測定用の印 --label が要る（2026-12-10）。ここでの片づけはゲートの動きを
+# 確かめるためのものなので、印は一律 real で足す。測定の記録先は一時フォルダに向け、本物の記録を汚さない
+export AI_REVIEW_LABELS="$T/labels.jsonl"
+printf '#!/usr/bin/env bash\ncase " $* " in *" --fixed "*|*" --accepted "*) exec bash "%s" "$@" --label real ;; esac\nexec bash "%s" "$@"\n' "$RI" "$RI" > "$T/ri-labeled.sh"
+RI="$T/ri-labeled.sh"
 trap '[ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 pass=0; fail=0
 ok(){ echo "  PASS $1"; pass=$((pass+1)); }

@@ -6,6 +6,7 @@ set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 GP="$here/gate.py"; HOOK="$here/../hooks/pre-push"; RR="$here/run-reviews.sh"
 T="$(mktemp -d "${TMPDIR:-/tmp}/units-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp 失敗" >&2; exit 2; }
+export AI_REVIEW_LABELS="$T/labels.jsonl"   # 測定の記録を一時フォルダに向ける
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
 ok(){ echo "  PASS $1"; pass=$((pass+1)); }
@@ -197,7 +198,7 @@ if [ -z "$u8" ]; then
   echo "  SKIP UTF-8 のロケールが入っていないため、resolve-item.sh の実行の検査を飛ばす（静的検査は上で実施）"
 else
   mkdir -p "$T/r13" && G -C "$T/r13" init -q && G -C "$T/r13" commit -q --allow-empty -m init
-  out="$(cd "$T/r13" && LC_ALL="$u8" bash "$here/resolve-item.sh" --id R1 --fixed --note x 2>&1)"
+  out="$(cd "$T/r13" && LC_ALL="$u8" bash "$here/resolve-item.sh" --id R1 --fixed --label real --note x 2>&1)"
   printf '%s' "$out" | grep -q '記録（.*）がありません' && ! printf '%s' "$out" | grep -qE '未割り当て|unbound' \
     && ok "記録が無いとき、resolve-item.sh は UTF-8 のロケール（${u8}）でも理由を出して止まる" || ng "resolve-item.sh（${u8}）: $out"
 fi
