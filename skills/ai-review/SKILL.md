@@ -13,7 +13,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 ## 厳守事項
 
 - ソースコード・設定ファイル・lockfile を変更しない。コミット・push・PR 作成をしない（MUST-ADDRESS を「直す」のは、このスキルの外で作業中の AI が行う。§3.9）。
-- 書き込みは `.review-reports/` 配下（レポート md/html、`items.json`、各実行の生出力）と、ゲートの記録 `latest.json`（作業ツリーごとの git のディレクトリの中の `ai-review/latest.json`。`record-gate.sh` と `resolve-item.sh` が書く）のみ。
+- 書き込みは `.review-reports/` 配下（レポート md/html、`items.json`、各実行の生出力）と、ゲートの記録 `latest.json`（作業ツリーごとの git のディレクトリの中の `ai-review/latest.json`。`record-gate.sh` と `resolve-item.sh` が書く）と、片づけの印の測定の記録（`~/.local/state/ai-review/labels.jsonl`、または絶対パスの `AI_REVIEW_LABELS`。`resolve-item.sh` が `label-log.py` で 1 行足す）のみ。
 - レビュー観点をこのスキルの手順に書き足さない。観点は `prompts/` の 2 本と Codex 純正 review が持つ。自分は**突合・記録・片づけの手順**だけを行う。
 - モデルと effort はスクリプト内で固定（§1.1）。セッションのモデルに関わらず固定値で走る。環境変数でも変えられない。
 - 自前観点は**スラッシュコマンドとして入れない**。`run-reviews.sh` が本文を `claude -p` に直接渡す。`~/.claude/commands/` の有無やユーザーのコマンド上書きに影響されない。
@@ -188,7 +188,7 @@ $SKILL/scripts/record-gate.sh --verdict <pass|must-address|block> --items "$run/
 - `noise`（不毛）: 指摘は正しいが、直す価値が無い（好みの差、起きても害が小さい、など）
 - `fp`（誤検知）: そもそも問題ではない（コードを読み違えている、など）
 
-直したかどうかとは別に、指摘そのものの値打ちで選ぶ。不毛と分かっていて直した場合は `--fixed --label noise` にする。迷ったら、直さなかった場合に困るかで決める。記録は `~/.local/state/ai-review/labels.jsonl` に 1 行ずつ溜まり、`$SKILL/scripts/label-log.py summary` で集計できる。
+直したかどうかとは別に、指摘そのものの値打ちで選ぶ。不毛と分かっていて直した場合は `--fixed --label noise` にする。迷ったら、直さなかった場合に困るかで決める。記録は `~/.local/state/ai-review/labels.jsonl` に 1 行ずつ溜まり、`$SKILL/scripts/label-log.py summary [--since YYYY-MM-DD]` で集計できる。集計では、同じ指摘を処理し直した行は最後の印だけを数え、gate.py が自動で作った項目（`auto-`）は別に数え、「両方」は Claude 系（own-*）と Codex 系（codex-*）の両方が挙げた指摘を指す。
 
 **A. 直す（fixed）**
 1. コードを直して commit する。

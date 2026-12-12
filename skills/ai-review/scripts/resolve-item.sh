@@ -66,6 +66,9 @@ if [ "$action" = "fixed" ] || [ "$action" = "accepted" ]; then
     *) echo "--label は real / noise / fp のどれかです: $label" >&2; exit 1 ;;
   esac
 fi
+if [ "$action" != "fixed" ] && [ "$action" != "accepted" ] && [ -n "$label" ]; then
+  echo "--label は --fixed / --accepted にだけ付けます" >&2; exit 1
+fi
 if [ "$action" = "verifier" ]; then
   case "$verdict" in upheld|rejected) ;; *) echo "--verifier は upheld か rejected" >&2; exit 1 ;; esac
 fi
@@ -81,7 +84,8 @@ fi
 mv "$tmp" "$f"
 if [ -n "$label" ]; then
   # 測定の記録。失敗しても片づけ自体は済んでいるので止めないが、抜けが分かるように大きく知らせる
-  "$py" -I "$here/label-log.py" append --latest "$f" --id "$id" --label "$label" --action "$action" --repo "$(pwd)" \
+  # 値は --x=値 の形で渡す（- で始まる ID を argparse がオプションと取り違えないように）
+  "$py" -I "$here/label-log.py" append --latest="$f" --id="$id" --label="$label" --action="$action" --repo="$(pwd)" \
     || echo "警告: 印（${label}）を測定の記録に書けませんでした。片づけは記録済みです" >&2
 fi
 warn_old_hook   # 古い版のフックが入っていれば、ゲートが正しく働かないことと入れ直しを知らせ、古い場所の記録を消す

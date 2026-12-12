@@ -3,14 +3,20 @@
 # 一時リポジトリに偽の記録（latest.json）を置き、resolve-item.sh と label-log.py を動かす。
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RI="$here/resolve-item.sh"; LL="$here/label-log.py"
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+RI="$here/resolve-item.sh"; LL="$here/label-log.py"; export LL
+T="$(mktemp -d "${TMPDIR:-/tmp}/ai-review-labels.XXXXXX")" || exit 2
+[ -n "$T" ] && [ -d "$T" ] || { echo "一時フォルダを作れません" >&2; exit 2; }
+trap 'rm -rf "$T"' EXIT
+# 利用者の git 設定（署名・テンプレート）を読まない。本物のリポジトリの設定も書き換えない
+export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1; : > "$GIT_CONFIG_GLOBAL"
 pass=0; fail=0
 ok(){ pass=$((pass+1)); echo "PASS $1"; }
 ng(){ fail=$((fail+1)); echo "FAIL $1"; }
 
 export AI_REVIEW_LABELS="$T/labels.jsonl"
-git init -q -b main "$T/repo"; cd "$T/repo"
+# 準備に 1 つでも失敗したら、呼び出し元のリポジトリに書く前に止める（古い git は init -b を知らない）
+git init -q "$T/repo" && git -C "$T/repo" symbolic-ref HEAD refs/heads/main && cd "$T/repo" || { echo "一時リポジトリを用意できません" >&2; exit 2; }
+[ "$(pwd -P)" = "$(cd "$T/repo" && pwd -P)" ] || { echo "一時リポジトリの外にいます" >&2; exit 2; }
 git config user.email t@example.com; git config user.name t
 echo x > a.txt; git add a.txt; git commit -q -m init
 head="$(git rev-parse HEAD)"
@@ -26,7 +32,7 @@ cat > "$LATEST" <<EOF
    "category": "correctness", "summary": "名前が分かりにくい", "high_risk": false, "status": "open"}
  ]}
 EOF
-status_of(){ python3 -c "import json,sys;d=json.load(open('$LATEST'));print([i['status'] for i in d['must_address'] if i['id']==sys.argv[1]][0])" "$1"; }
+status_of(){ python3 -c "import json,sys;d=json.load(open(sys.argv[2]));print([i['status'] for i in d['must_address'] if i['id']==sys.argv[1]][0])" "$1" "$LATEST"; }
 
 # 1. 印なしの片づけは拒否する（記録も変えない）
 bash "$RI" --id M1 --fixed --note "直した" >"$T/o1" 2>&1 && ng "1 印なしで fixed にできた" || {
@@ -60,6 +66,70 @@ EOF
 # 6. 集計
 python3 "$LL" summary >"$T/o6" 2>&1
 grep -q 'real 1' "$T/o6" && grep -q 'noise 1' "$T/o6" && grep -q 'fp 0' "$T/o6" && ok "6 集計で印ごとの件数が出る" || ng "6 集計: $(cat "$T/o6")"
+
+# 7〜9 は集計だけを見るので、行を直接書いた記録で確かめる
+row(){ printf '{"at":"2026-12-11T10:00:00+09:00","repo":"/r","file":"%s","id":"%s","source":"%s","reviewers":%s,"tier":"MUST-ADDRESS","severity":"Low","summary":"%s","label":"%s","action":"fixed"%s}\n' "$@"; }
+
+# 7. 同じ指摘を処理し直したら（accepted fp → rejected → fixed real）、集計では最後の印だけを数える
+L7="$T/l7.jsonl"
+{ row a.txt R1 own-review '["own-review"]' "空配列で例外" fp ""
+  row a.txt carry-R1 own-review '["own-review"]' "空配列で例外" real ""; } > "$L7"
+AI_REVIEW_LABELS="$L7" python3 "$LL" summary >"$T/o7" 2>&1
+grep -q '印: real 1  noise 0  fp 0' "$T/o7" && ok "7 処理し直した指摘は最後の印で 1 回だけ数える" || ng "7 二重に数えた: $(cat "$T/o7")"
+
+# 8. 「両方」は Claude 系（own-*）と Codex 系（codex-*）の両方が挙げたときだけ
+L8="$T/l8.jsonl"
+{ row a.txt R1 own-review+own-security '["own-review","own-security"]' "x1" real ""
+  row a.txt R2 own-review+codex-review '["codex-review","own-review"]' "x2" real ""; } > "$L8"
+AI_REVIEW_LABELS="$L8" python3 "$LL" summary >"$T/o8" 2>&1
+grep -q '片方だけ  *real 1' "$T/o8" && grep -q '両方  *real 1' "$T/o8" && ok "8 両方は 2 系統で判定する" || ng "8 系統の判定: $(cat "$T/o8")"
+
+# 9. gate.py が自動で作った項目（unavailable: など）は指摘の集計から外し、別に数える
+L9="$T/l9.jsonl"
+{ row a.txt auto-1 unavailable:codex-review '["codex-review"]' "codex 未取得" noise ',"synthetic":true'
+  row a.txt R1 codex-review '["codex-review"]' "x" real ""; } > "$L9"
+AI_REVIEW_LABELS="$L9" python3 "$LL" summary >"$T/o9" 2>&1
+grep -q '印: real 1  noise 0  fp 0' "$T/o9" && grep -q '自動の項目.* 1' "$T/o9" && ok "9 自動の項目を指摘の集計から外す" || ng "9 自動の項目: $(cat "$T/o9")"
+python3 - "$LATEST" <<'EOF' && ok "9b 自動の項目の行に synthetic が付く" || ng "9b synthetic が付かない"
+import json, subprocess, sys, os, tempfile
+d = json.load(open(sys.argv[1]))
+d["must_address"].append({"id": "auto-1", "source": "unavailable:codex-review", "tier": "MUST-ADDRESS", "severity": "Medium", "summary": "codex 未取得", "status": "open"})
+lt = sys.argv[1] + ".9b"; json.dump(d, open(lt, "w"))
+out = os.path.join(tempfile.mkdtemp(), "l.jsonl")
+subprocess.run([sys.executable, os.environ["LL"], "append", "--latest", lt, "--id=auto-1", "--label=noise", "--action=accepted", "--repo=/r"], check=True, env=dict(os.environ, AI_REVIEW_LABELS=out))
+r = json.loads(open(out).read())
+assert r["synthetic"] is True and r["reviewers"] == [], r
+EOF
+
+# 10. 記録先の上書きは絶対パスだけ。相対パスやファイル名だけなら書かずに知らせる
+before="$(git status --porcelain)"
+AI_REVIEW_LABELS="labels.jsonl" python3 "$LL" append --latest "$LATEST" --id=M1 --label=real --action=fixed --repo="$T/repo" >"$T/o10" 2>&1
+rc=$?
+[ "$rc" = 2 ] && [ ! -e labels.jsonl ] && [ "$(git status --porcelain)" = "$before" ] && grep -q '絶対パス' "$T/o10" && ok "10 相対の記録先は拒否し、リポジトリに書かない" || ng "10 rc=$rc $(cat "$T/o10")"
+
+# 11. - で始まる ID でも印の行が抜けない
+python3 - "$LATEST" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["must_address"].append({"id": "-M3", "source": "own-review", "file": "a.txt", "line": 3, "tier": "MUST-ADDRESS", "severity": "Low", "category": "correctness", "summary": "z", "high_risk": False, "status": "open"})
+json.dump(d, open(sys.argv[1], "w"))
+EOF
+n0="$(wc -l < "$AI_REVIEW_LABELS" | tr -d ' ')"
+bash "$RI" --id -M3 --fixed --label real --note "直した" >"$T/o11" 2>&1
+[ "$(wc -l < "$AI_REVIEW_LABELS" | tr -d ' ')" = "$((n0+1))" ] && ! grep -q '警告' "$T/o11" && ok "11 - で始まる ID でも印を記録する" || ng "11 $(cat "$T/o11")"
+
+# 12. --verifier / --approve-human に --label は付けられない（何も書かずに断る）
+cp "$LATEST" "$T/l12.bak"; n0="$(wc -l < "$AI_REVIEW_LABELS" | tr -d ' ')"
+bash "$RI" --id M2 --verifier upheld --label real --note "x" >"$T/o12" 2>&1
+rc=$?
+[ "$rc" != 0 ] && cmp -s "$LATEST" "$T/l12.bak" && [ "$(wc -l < "$AI_REVIEW_LABELS" | tr -d ' ')" = "$n0" ] && ok "12 検証・承認に付けた --label は断る" || ng "12 rc=$rc $(cat "$T/o12")"
+
+# 13. --since は YYYY-MM-DD でなければ止める
+python3 "$LL" summary --since 2026-12-1 >"$T/o13" 2>&1
+[ $? = 2 ] && ok "13 --since の形式が違えば止める" || ng "13 $(cat "$T/o13")"
+
+# 14. 記録のファイルは本人だけが読める（0600）
+[ "$(stat -f %Lp "$AI_REVIEW_LABELS" 2>/dev/null || stat -c %a "$AI_REVIEW_LABELS")" = "600" ] && ok "14 記録のファイルは 0600" || ng "14 権限: $(ls -l "$AI_REVIEW_LABELS")"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

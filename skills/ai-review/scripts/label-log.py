@@ -7,8 +7,11 @@
   label-log.py append --latest <latest.json> --id <ID> --label real|noise|fp --action fixed|accepted --repo <dir>
   label-log.py summary [--since YYYY-MM-DD]
 
-記録先は環境変数 AI_REVIEW_LABELS、無ければ ~/.local/state/ai-review/labels.jsonl。
-リポジトリの外に置くので、push やレビューの対象に混ざらない。
+記録先は環境変数 AI_REVIEW_LABELS（絶対パスだけ）、無ければ ~/.local/state/ai-review/labels.jsonl。
+リポジトリの外に置くので、push やレビューの対象に混ざらない。ファイルは本人だけが読める（0600）。
+
+集計では、同じ指摘（リポジトリ・ファイル・要約が同じ）を処理し直した行は最後の印だけを数える。
+gate.py が自動で作った項目（unavailable: / parse: / table-check:、ID が auto-）は指摘ではないので別に数える。
 """
 import argparse
 import datetime
@@ -19,23 +22,53 @@ import sys
 from collections import Counter
 
 LABELS = ("real", "noise", "fp")   # 本物 / 不毛（正しいが直す価値が無い） / 誤検知
+SYNTHETIC_PREFIXES = ("unavailable:", "parse:", "table-check:")   # gate.py が自動で作る項目の source
+
+
+class BadPath(Exception):
+    pass
+
+
+def safe(s):
+    """端末へ出す前に制御文字を ? にする（gate.py の safe と同じ）。"""
+    return "".join("?" if (ord(c) < 32 and c not in "\t\n") or 127 <= ord(c) < 160 else c for c in str(s))
 
 
 def log_path():
     p = os.environ.get("AI_REVIEW_LABELS")
     if p:
+        # 相対パスは resolve-item.sh が移ったリポジトリの中に解決され、push に混ざりうる
+        if not os.path.isabs(p):
+            raise BadPath("AI_REVIEW_LABELS は絶対パスで指定してください: %r" % p)
         return p
     return os.path.join(os.path.expanduser("~"), ".local", "state", "ai-review", "labels.jsonl")
 
 
+def is_synthetic(item_id, source):
+    """gate.py が自動で作った項目（レビュアーの指摘ではない）か。"""
+    return str(item_id or "").startswith("auto-") or any(
+        p.strip().startswith(SYNTHETIC_PREFIXES) for p in re.split(r"[+,\s]+", str(source or "")))
+
+
 def reviewers_of(source):
-    """source（例: own-review+codex-review、parse:codex-review）から、レビュアーの名前を並べる。"""
+    """source（例: own-review+codex-review）から、レビュアーの名前を並べる。自動の項目の部分は含めない。"""
     names = set()
     for part in re.split(r"[+,\s]+", str(source or "")):
         part = part.strip()
-        if part:
-            names.add(part.split(":", 1)[-1])
+        if part and not part.startswith(SYNTHETIC_PREFIXES):
+            names.add(part)
     return sorted(names)
+
+
+def family_of(reviewers):
+    """「両方」の判定は名前の数ではなく系統で: Claude 系（own-*）と Codex 系（codex-*）。"""
+    fams = {"claude" if r.startswith("own-") else "codex" if r.startswith("codex-") else r for r in reviewers}
+    return "両方" if {"claude", "codex"} <= fams else "片方だけ"
+
+
+def finding_key(r):
+    """同じ指摘か。ID は回ごと・carry- で変わるので、リポジトリ・ファイル・要約で束ねる。"""
+    return (r.get("repo"), r.get("file"), r.get("summary"))
 
 
 def cmd_append(a):
@@ -54,8 +87,10 @@ def cmd_append(a):
         "head_sha": d.get("head_sha"),
         "run": d.get("run"),
         "id": a.id,
+        "file": item.get("file"),
         "source": item.get("source"),
         "reviewers": reviewers_of(item.get("source")),
+        "synthetic": is_synthetic(a.id, item.get("source")),
         "tier": item.get("tier"),
         "severity": item.get("severity"),
         "category": item.get("category"),
@@ -65,13 +100,24 @@ def cmd_append(a):
         "action": a.action,
     }
     path = log_path()
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    # 本人だけが読める権限で、シンボリックリンクはたどらずに追記する
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return 0
 
 
 def cmd_summary(a):
+    if a.since:
+        try:
+            datetime.date.fromisoformat(a.since)
+        except ValueError:
+            print("--since は YYYY-MM-DD の形で指定してください: %r" % a.since, file=sys.stderr)
+            return 2
     path = log_path()
     rows = []
     if os.path.exists(path):
@@ -87,8 +133,14 @@ def cmd_summary(a):
                 if a.since and str(r.get("at", ""))[:10] < a.since:
                     continue
                 rows.append(r)
-    total = len(rows)
-    print("件数 %d（%s）" % (total, path))
+    latest = {}
+    for r in rows:   # 後の行ほど新しい。処理し直した指摘は最後の印だけを残す
+        latest[finding_key(r)] = r
+    rows = list(latest.values())
+    synthetic = [r for r in rows if r.get("synthetic") or is_synthetic(r.get("id"), r.get("source"))]
+    rows = [r for r in rows if r not in synthetic]
+    print("件数 %d（%s）" % (len(rows), safe(path)))
+    print("自動の項目（集計から除く）: %d" % len(synthetic))
     by_label = Counter(r.get("label") for r in rows)
     print("印: " + "  ".join("%s %d" % (k, by_label.get(k, 0)) for k in LABELS))
 
@@ -99,9 +151,9 @@ def cmd_summary(a):
         print(title)
         for g in sorted(groups, key=str):
             c = groups[g]
-            print("  %-28s " % g + "  ".join("%s %d" % (k, c.get(k, 0)) for k in LABELS))
+            print("  %-28s " % safe(g) + "  ".join("%s %d" % (k, c.get(k, 0)) for k in LABELS))
 
-    breakdown("出した数で分ける（片方だけ / 両方）:", lambda r: "両方" if len(r.get("reviewers") or []) >= 2 else "片方だけ")
+    breakdown("系統で分ける（片方だけ / 両方）:", lambda r: family_of(r.get("reviewers") or []))
     breakdown("レビュアーごと:", lambda r: "+".join(r.get("reviewers") or []) or "不明")
     breakdown("段階と重大度ごと:", lambda r: "%s/%s" % (r.get("tier"), r.get("severity")))
     return 0
@@ -119,7 +171,11 @@ def main():
     sp = sub.add_parser("summary")
     sp.add_argument("--since", default="")
     a = p.parse_args()
-    return cmd_append(a) if a.cmd == "append" else cmd_summary(a)
+    try:
+        return cmd_append(a) if a.cmd == "append" else cmd_summary(a)
+    except BadPath as e:
+        print(e, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
