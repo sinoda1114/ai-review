@@ -9,14 +9,18 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/ai-review-labels.XXXXXX")" || exit 2
 trap 'rm -rf "$T"' EXIT
 # 利用者の git 設定（署名・テンプレート）を読まない。本物のリポジトリの設定も書き換えない
 export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1; : > "$GIT_CONFIG_GLOBAL"
+export T
 pass=0; fail=0
 ok(){ pass=$((pass+1)); echo "PASS $1"; }
 ng(){ fail=$((fail+1)); echo "FAIL $1"; }
 
 export AI_REVIEW_LABELS="$T/labels.jsonl"
+# 呼び出し元の git の環境変数（GIT_DIR・GIT_WORK_TREE など）を外す。残すと git init が本物のリポジトリを使う
+for v in $(git rev-parse --local-env-vars); do unset "$v"; done
 # 準備に 1 つでも失敗したら、呼び出し元のリポジトリに書く前に止める（古い git は init -b を知らない）
 git init -q "$T/repo" && git -C "$T/repo" symbolic-ref HEAD refs/heads/main && cd "$T/repo" || { echo "一時リポジトリを用意できません" >&2; exit 2; }
 [ "$(pwd -P)" = "$(cd "$T/repo" && pwd -P)" ] || { echo "一時リポジトリの外にいます" >&2; exit 2; }
+case "$(git rev-parse --absolute-git-dir)" in "$(cd "$T" && pwd -P)"/*|"$T"/*) ;; *) echo "一時リポジトリの git ディレクトリが一時フォルダの外です" >&2; exit 2 ;; esac
 git config user.email t@example.com; git config user.name t
 echo x > a.txt; git add a.txt; git commit -q -m init
 head="$(git rev-parse HEAD)"
@@ -60,7 +64,7 @@ assert a["head_sha"] == sys.argv[3] and a["run"] == "run-test"
 assert (a["id"], a["source"], a["severity"], a["tier"], a["label"], a["action"]) == ("M1", "own-review", "Medium", "MUST-ADDRESS", "real", "fixed"), a
 assert a["reviewers"] == ["own-review"] and b["reviewers"] == ["codex-review", "own-review"], (a, b)
 assert (b["id"], b["label"], b["action"]) == ("M2", "noise", "accepted"), b
-assert a["at"] and "summary" in a
+assert a["at"] and "summary_hash" in a
 EOF
 
 # 6. 集計
@@ -68,7 +72,7 @@ python3 "$LL" summary >"$T/o6" 2>&1
 grep -q 'real 1' "$T/o6" && grep -q 'noise 1' "$T/o6" && grep -q 'fp 0' "$T/o6" && ok "6 集計で印ごとの件数が出る" || ng "6 集計: $(cat "$T/o6")"
 
 # 7〜9 は集計だけを見るので、行を直接書いた記録で確かめる
-row(){ printf '{"at":"2026-12-11T10:00:00+09:00","repo":"/r","file":"%s","id":"%s","source":"%s","reviewers":%s,"tier":"MUST-ADDRESS","severity":"Low","summary":"%s","label":"%s","action":"fixed"%s}\n' "$@"; }
+row(){ printf '{"at":"2026-12-11T10:00:00+09:00","repo":"/r","repo_id":"/r/.git","item_head":"h1","file":"%s","id":"%s","source":"%s","reviewers":%s,"tier":"MUST-ADDRESS","severity":"Low","summary_hash":"%s","label":"%s","action":"fixed"%s}\n' "$@"; }
 
 # 7. 同じ指摘を処理し直したら（accepted fp → rejected → fixed real）、集計では最後の印だけを数える
 L7="$T/l7.jsonl"
@@ -95,7 +99,7 @@ import json, subprocess, sys, os, tempfile
 d = json.load(open(sys.argv[1]))
 d["must_address"].append({"id": "auto-1", "source": "unavailable:codex-review", "tier": "MUST-ADDRESS", "severity": "Medium", "summary": "codex 未取得", "status": "open"})
 lt = sys.argv[1] + ".9b"; json.dump(d, open(lt, "w"))
-out = os.path.join(tempfile.mkdtemp(), "l.jsonl")
+out = os.path.join(os.environ["T"], "l9b.jsonl")
 subprocess.run([sys.executable, os.environ["LL"], "append", "--latest", lt, "--id=auto-1", "--label=noise", "--action=accepted", "--repo=/r"], check=True, env=dict(os.environ, AI_REVIEW_LABELS=out))
 r = json.loads(open(out).read())
 assert r["synthetic"] is True and r["reviewers"] == [], r
@@ -125,11 +129,59 @@ rc=$?
 [ "$rc" != 0 ] && cmp -s "$LATEST" "$T/l12.bak" && [ "$(wc -l < "$AI_REVIEW_LABELS" | tr -d ' ')" = "$n0" ] && ok "12 検証・承認に付けた --label は断る" || ng "12 rc=$rc $(cat "$T/o12")"
 
 # 13. --since は YYYY-MM-DD でなければ止める
-python3 "$LL" summary --since 2026-12-1 >"$T/o13" 2>&1
-[ $? = 2 ] && ok "13 --since の形式が違えば止める" || ng "13 $(cat "$T/o13")"
+python3 "$LL" summary --since 2026-12-1 >"$T/o13" 2>&1; r1=$?
+python3 "$LL" summary --since 20261201 >>"$T/o13" 2>&1; r2=$?
+[ $r1 = 2 ] && [ $r2 = 2 ] && ok "13 --since の形式が YYYY-MM-DD でなければ止める" || ng "13 $r1 $r2 $(cat "$T/o13")"
 
 # 14. 記録のファイルは本人だけが読める（0600）
-[ "$(stat -f %Lp "$AI_REVIEW_LABELS" 2>/dev/null || stat -c %a "$AI_REVIEW_LABELS")" = "600" ] && ok "14 記録のファイルは 0600" || ng "14 権限: $(ls -l "$AI_REVIEW_LABELS")"
+[ "$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$AI_REVIEW_LABELS")" = "600" ] && ok "14 記録のファイルは 0600" || ng "14 権限: $(ls -l "$AI_REVIEW_LABELS")"
+
+# 15. 同じファイル・同じ要約でも、別の指摘（別の ID）は別々に数える
+L15="$T/l15.jsonl"
+{ row a.txt R1 own-review '["own-review"]' "hX" real ""
+  row a.txt R2 own-review '["own-review"]' "hX" fp ""; } > "$L15"
+AI_REVIEW_LABELS="$L15" python3 "$LL" summary >"$T/o15" 2>&1
+grep -q '印: real 1  noise 0  fp 1' "$T/o15" && ok "15 別の指摘は要約が同じでも束ねない" || ng "15 $(cat "$T/o15")"
+
+# 16. 行には要約の全文を残さず、ハッシュと、worktree をまたいで同じになるリポジトリの識別子を残す
+python3 - "$AI_REVIEW_LABELS" "$T/repo" <<'EOF' && ok "16 要約は残さずハッシュ、repo_id は共通の git ディレクトリ" || ng "16 行の形が違う"
+import json, sys, os
+r = json.loads(open(sys.argv[1]).readlines()[0])
+assert "summary" not in r and len(r.get("summary_hash") or "") >= 12, r
+assert r["repo_id"] == os.path.realpath(os.path.join(sys.argv[2], ".git")), r
+assert r.get("item_head"), r
+EOF
+
+# 17. 別の worktree で処理し直した同じ指摘は 1 件に束ねる
+git worktree add -q "$T/wt2" -b wt2 >/dev/null 2>&1
+L17="$T/l17.jsonl"; cp "$LATEST" "$T/l17-latest.json"
+(cd "$T/repo" && AI_REVIEW_LABELS="$L17" python3 "$LL" append --latest="$T/l17-latest.json" --id=M1 --label=fp --action=accepted --repo="$T/repo")
+(cd "$T/wt2" && AI_REVIEW_LABELS="$L17" python3 "$LL" append --latest="$T/l17-latest.json" --id=M1 --label=real --action=fixed --repo="$T/wt2")
+AI_REVIEW_LABELS="$L17" python3 "$LL" summary >"$T/o17" 2>&1
+grep -q '印: real 1  noise 0  fp 0' "$T/o17" && ok "17 worktree をまたいでも同じ指摘は 1 件" || ng "17 $(cat "$T/o17")"
+
+# 18. 記録先が作業ツリーの中（絶対パス）なら書かない
+AI_REVIEW_LABELS="$T/repo/sub/labels.jsonl" python3 "$LL" append --latest="$LATEST" --id=M1 --label=real --action=fixed --repo="$T/repo" >"$T/o18" 2>&1; rc=$?
+[ "$rc" = 2 ] && [ ! -e "$T/repo/sub/labels.jsonl" ] && ok "18 作業ツリーの中の記録先は拒否する" || ng "18 rc=$rc $(cat "$T/o18")"
+
+# 19. 検証で退けられた accepted の印は集計から外す（その後に付け直した印は数える）
+python3 - "$LATEST" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["must_address"].append({"id": "M4", "source": "codex-review", "file": "b.txt", "line": 1, "tier": "MUST-ADDRESS", "severity": "Low", "category": "correctness", "summary": "w", "high_risk": False, "status": "open"})
+json.dump(d, open(sys.argv[1], "w"))
+EOF
+L19="$T/l19.jsonl"
+AI_REVIEW_LABELS="$L19" bash "$RI" --id M4 --accepted --label fp --reason "b.txt:1 は呼ばれない" >/dev/null 2>&1
+AI_REVIEW_LABELS="$L19" bash "$RI" --id M4 --verifier rejected --note "呼ばれる" >/dev/null 2>&1
+AI_REVIEW_LABELS="$L19" python3 "$LL" summary >"$T/o19" 2>&1
+grep -q '印: real 0  noise 0  fp 0' "$T/o19" && grep -q '退けられた印.* 1' "$T/o19" && ok "19 退けられた印は数えない" || ng "19 $(cat "$T/o19")"
+
+# 20. 壊れた行（辞書でない・鍵にできない値）があっても集計は止まらない
+L20="$T/l20.jsonl"
+{ echo '[]'; echo '1'; echo '{"file":["x"],"id":{"a":1},"label":"real"}'; row a.txt R1 own-review '["own-review"]' "h" real ""; } > "$L20"
+AI_REVIEW_LABELS="$L20" python3 "$LL" summary >"$T/o20" 2>&1
+[ $? = 0 ] && grep -q '印: real' "$T/o20" && ok "20 壊れた行があっても集計できる" || ng "20 $(cat "$T/o20")"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

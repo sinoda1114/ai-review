@@ -188,7 +188,7 @@ $SKILL/scripts/record-gate.sh --verdict <pass|must-address|block> --items "$run/
 - `noise`（不毛）: 指摘は正しいが、直す価値が無い（好みの差、起きても害が小さい、など）
 - `fp`（誤検知）: そもそも問題ではない（コードを読み違えている、など）
 
-直したかどうかとは別に、指摘そのものの値打ちで選ぶ。不毛と分かっていて直した場合は `--fixed --label noise` にする。迷ったら、直さなかった場合に困るかで決める。記録は `~/.local/state/ai-review/labels.jsonl` に 1 行ずつ溜まり、`$SKILL/scripts/label-log.py summary [--since YYYY-MM-DD]` で集計できる。集計では、同じ指摘を処理し直した行は最後の印だけを数え、gate.py が自動で作った項目（`auto-`）は別に数え、「両方」は Claude 系（own-*）と Codex 系（codex-*）の両方が挙げた指摘を指す。
+直したかどうかとは別に、指摘そのものの値打ちで選ぶ。不毛と分かっていて直した場合は `--fixed --label noise` にする。迷ったら、直さなかった場合に困るかで決める。記録は `~/.local/state/ai-review/labels.jsonl` に 1 行ずつ溜まり、`$SKILL/scripts/label-log.py summary [--since YYYY-MM-DD]` で集計できる。集計では、同じ指摘（共通の git ディレクトリ・最初に記録した HEAD・元の ID が同じ。worktree や `carry-` をまたいでも 1 件）を処理し直した行は最後の印だけを数え、検証で理由が退けられた accepted の印は数えず、gate.py が自動で作った項目（`auto-`）は別に数え、「両方」は Claude 系（own-*）と Codex 系（codex-*）の両方が挙げた指摘を指す。記録には指摘の要約の全文を残さず（ハッシュのみ）、作業ツリーの中を指す記録先には書かない。印はゲートを受ける側の自己申告なので、測定の結果でゲートを変える前に、fp・noise の印をいくつか抜き取って人が確かめる。測定が終わったら記録は消してよい。
 
 **A. 直す（fixed）**
 1. コードを直して commit する。

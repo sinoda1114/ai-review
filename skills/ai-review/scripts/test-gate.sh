@@ -12,7 +12,9 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/gate-test.XXXXXX")" && [ -n "$T" ] && [ -d "$T" 
 # 片づけ（--fixed / --accepted）には測定用の印 --label が要る（2026-12-10）。ここでの片づけはゲートの動きを
 # 確かめるためのものなので、印は一律 real で足す。測定の記録先は一時フォルダに向け、本物の記録を汚さない
 export AI_REVIEW_LABELS="$T/labels.jsonl"
-printf '#!/usr/bin/env bash\ncase " $* " in *" --fixed "*|*" --accepted "*) exec bash "%s" "$@" --label real ;; esac\nexec bash "%s" "$@"\n' "$RI" "$RI" > "$T/ri-labeled.sh"
+# パスは生成するスクリプトに埋め込まず、環境変数で渡す（パスに " や $ があっても壊れない）
+export RI_REAL="$RI"
+printf '%s\n' '#!/usr/bin/env bash' 'case " $* " in *" --fixed "*|*" --accepted "*) exec bash "$RI_REAL" "$@" --label real ;; esac' 'exec bash "$RI_REAL" "$@"' > "$T/ri-labeled.sh"
 RI="$T/ri-labeled.sh"
 trap '[ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 pass=0; fail=0

@@ -81,7 +81,12 @@ tmp="$(mktemp "$(dirname "$f")/latest.json.tmp.XXXXXX")" || exit 1
 if ! "$py" -I "$here/gate.py" "$@" > "$tmp"; then
   rm -f "$tmp"; exit 1
 fi
-mv "$tmp" "$f"
+mv "$tmp" "$f" || { rm -f "$tmp"; echo "記録（${f}）を置き換えられませんでした。片づけは記録されていません" >&2; exit 1; }
+if [ "$action" = "verifier" ] && [ "$verdict" = "rejected" ]; then
+  # accepted に付けた印は、理由が退けられたので数えない（付け直すまで）
+  "$py" -I "$here/label-log.py" append --latest="$f" --id="$id" --action=rejected --repo="$(pwd)" \
+    || echo "警告: 退けられたことを測定の記録に書けませんでした。片づけは記録済みです" >&2
+fi
 if [ -n "$label" ]; then
   # 測定の記録。失敗しても片づけ自体は済んでいるので止めないが、抜けが分かるように大きく知らせる
   # 値は --x=値 の形で渡す（- で始まる ID を argparse がオプションと取り違えないように）
