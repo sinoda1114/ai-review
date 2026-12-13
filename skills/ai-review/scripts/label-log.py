@@ -72,14 +72,20 @@ def family_of(reviewers):
 
 
 def base_id(item_id):
-    """差分レビューで引き継いだ項目（carry-R2）は、元の項目（R2）と同じ指摘として扱う。"""
+    """差分レビューで引き継いだ項目（carry-R2、重なって番号が足された carry-R2-2）は、元の項目（R2）と同じ指摘として扱う。"""
     s = str(item_id or "")
-    return s[len("carry-"):] if s.startswith("carry-") else s
+    if not s.startswith("carry-"):
+        return s
+    rest = s[len("carry-"):]
+    m = re.fullmatch(r"(auto-\d+)(?:-\d+)?", rest)   # 自動の項目の ID は auto-N。足された番号だけを外す
+    return m.group(1) if m else re.sub(r"-\d+$", "", rest)
 
 
 def finding_key(r):
-    """同じ指摘か。worktree をまたいで同じになる共通の git ディレクトリと、項目を最初に記録した HEAD、元の ID で決める。"""
-    return tuple(str(x) for x in (r.get("repo_id") or r.get("repo"), r.get("item_head") or r.get("head_sha"), base_id(r.get("id"))))
+    """同じ指摘か。worktree をまたいで同じになる共通の git ディレクトリ・項目を最初に記録した HEAD・元の ID・要約のハッシュで決める。
+    要約のハッシュも入れるのは、同じ HEAD で回し直したレビューが別の指摘に同じ ID（R1）を付けることがあるため。"""
+    return tuple(str(x) for x in (r.get("repo_id") or r.get("repo"), r.get("item_head") or r.get("head_sha"),
+                                  base_id(r.get("id")), r.get("summary_hash")))
 
 
 def repo_id_of(repo):
@@ -179,7 +185,8 @@ def cmd_summary(a):
     voided = [r for r in latest.values() if r.get("action") == "rejected"]
     rows = [r for r in latest.values() if r.get("action") != "rejected"]
     synthetic = [r for r in rows if r.get("synthetic") or is_synthetic(r.get("id"), r.get("source"))]
-    rows = [r for r in rows if r not in synthetic]
+    synthetic_ids = {id(r) for r in synthetic}
+    rows = [r for r in rows if id(r) not in synthetic_ids]
     print("件数 %d（%s）" % (len(rows), safe(path)))
     print("自動の項目（集計から除く）: %d" % len(synthetic))
     print("退けられた印（検証で理由が退けられ、付け直していない）: %d" % len(voided))

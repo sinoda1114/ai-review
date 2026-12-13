@@ -183,5 +183,19 @@ L20="$T/l20.jsonl"
 AI_REVIEW_LABELS="$L20" python3 "$LL" summary >"$T/o20" 2>&1
 [ $? = 0 ] && grep -q '印: real' "$T/o20" && ok "20 壊れた行があっても集計できる" || ng "20 $(cat "$T/o20")"
 
+# 21. 同じ HEAD で回し直したレビューの別の指摘（同じ R1、要約が違う）は別々に数える
+L21="$T/l21.jsonl"
+{ row a.txt R1 own-review '["own-review"]' "hA" real ""
+  row a.txt R1 own-review '["own-review"]' "hB" fp ""; } > "$L21"
+AI_REVIEW_LABELS="$L21" python3 "$LL" summary >"$T/o21" 2>&1
+grep -q '印: real 1  noise 0  fp 1' "$T/o21" && ok "21 同じ ID でも要約が違えば別の指摘" || ng "21 $(cat "$T/o21")"
+
+# 22. 引き継ぎで番号が足された ID（carry-R2-2）も、元の指摘（R2）と同じものとして束ねる
+L22="$T/l22.jsonl"
+{ row a.txt R2 own-review '["own-review"]' "hC" fp ""
+  row a.txt carry-R2-2 own-review '["own-review"]' "hC" real ""; } > "$L22"
+AI_REVIEW_LABELS="$L22" python3 "$LL" summary >"$T/o22" 2>&1
+grep -q '印: real 1  noise 0  fp 0' "$T/o22" && ok "22 carry-R2-2 は R2 と同じ指摘" || ng "22 $(cat "$T/o22")"
+
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
