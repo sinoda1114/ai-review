@@ -13,7 +13,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 ## 厳守事項
 
 - ソースコード・設定ファイル・lockfile を変更しない。コミット・push・PR 作成をしない（MUST-ADDRESS を「直す」のは、このスキルの外で作業中の AI が行う。§3.9）。
-- 書き込みは `.review-reports/` 配下（レポート md/html、`items.json`、各実行の生出力）と、ゲートの記録 `latest.json`（作業ツリーごとの git のディレクトリの中の `ai-review/latest.json`。`record-gate.sh` と `resolve-item.sh` が書く）のみ。
+- 書き込みは `.review-reports/` 配下（レポート md/html、`items.json`、各実行の生出力）と、ゲートの記録 `latest.json`（作業ツリーごとの git のディレクトリの中の `ai-review/latest.json`。`record-gate.sh` と `resolve-item.sh` が書く）と、片づけの印の測定の記録（`~/.local/state/ai-review/labels.jsonl`、または絶対パスの `AI_REVIEW_LABELS`。`resolve-item.sh` が `label-log.py` で 1 行足す）のみ。
 - レビュー観点をこのスキルの手順に書き足さない。観点は `prompts/` の 2 本と Codex 純正 review が持つ。自分は**突合・記録・片づけの手順**だけを行う。
 - モデルと effort はスクリプト内で固定（§1.1）。セッションのモデルに関わらず固定値で走る。環境変数でも変えられない。
 - 自前観点は**スラッシュコマンドとして入れない**。`run-reviews.sh` が本文を `claude -p` に直接渡す。`~/.claude/commands/` の有無やユーザーのコマンド上書きに影響されない。
@@ -32,10 +32,11 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 | `scripts/gate.py` | 結論の下限（floor）・判定表の検査・記録・項目の処理の下請け（python3 標準ライブラリのみ） |
 | `scripts/record-gate.sh` | `latest.json` を書く（pre-push フックが読む）。置き場所は `$(git rev-parse --absolute-git-dir)/ai-review/latest.json`（チェックアウトや reset では作れない場所。作業ツリーの `.review-reports` に置くと、祖先のコミットに仕込んだ偽の記録が残りうる） |
 | `scripts/resolve-item.sh` | MUST-ADDRESS の 1 件の処理（fixed / accepted / 検証結果 / 人の承認）を記録する |
+| `scripts/label-log.py` | 片づけに付けた印（本物 / 不毛 / 誤検知）を `~/.local/state/ai-review/labels.jsonl` に溜め、`summary` で集計する（2026-12-10 からの測定用） |
 | `escalation-rules.txt` | 昇格パターンの既定。path ルールは「高リスク」の判定にも使う。プロジェクト追記は `.ai-review/escalation-rules.local.txt` |
 | `hooks/pre-push` | ブロック型フック（`~/.git-hooks/pre-push` に配置して使う） |
 | `scripts/reports-guard.sh` | `.review-reports` を記録の置き場所として信用できるかの検査（3 つのスクリプトが読み込む。`hooks/pre-push` は単独で置かれるので写しを持つ） |
-| `scripts/test-gate.sh` / `scripts/test-isolation.sh` / `scripts/test-units.sh` | 回帰テスト（ダミー実行とフィクスチャのみ。実モデルを呼ばない。`test-units.sh` は端のケースの小さなテストで数秒で終わる） |
+| `scripts/test-gate.sh` / `scripts/test-isolation.sh` / `scripts/test-units.sh` / `scripts/test-labels.sh` | 回帰テスト（ダミー実行とフィクスチャのみ。実モデルを呼ばない。`test-units.sh` は端のケースの小さなテストで数秒で終わる） |
 | `scripts/probe-permissions.sh` | 実機の確認（実モデルを少し呼ぶ）。レビュアーの許可・拒否・設定の隔離が CLI で効いているかを、印のファイルの有無で確かめる。CLI の更新時と起動引数の変更時に回す |
 
 `$SKILL` = このスキルのディレクトリ（スキルを読み込んだときに示される Base directory。既定の導入先は `~/.claude/skills/ai-review`）として以下に記す。ユーザーにコマンドを示すときは、`$SKILL` を実際のパスに置き換える。
@@ -182,14 +183,21 @@ $SKILL/scripts/record-gate.sh --verdict <pass|must-address|block> --items "$run/
 ### 3.9 MUST-ADDRESS の片づけ（C 案）
 結論が `must-address` なら、作業中の AI（このセッション）が 1 件ずつ片づける。一覧は `$SKILL/scripts/resolve-item.sh --list`。各項目は次のどちらかにする。
 
+どちらにするときも、`--label` で指摘の値打ちを 1 つ選んで付ける（必須。2026-12-10 から 2 週間の測定で、2 系統の構成を見直す材料にする）。
+- `real`（本物）: 直す価値のある問題だった
+- `noise`（不毛）: 指摘は正しいが、直す価値が無い（好みの差、起きても害が小さい、など）
+- `fp`（誤検知）: そもそも問題ではない（コードを読み違えている、など）
+
+直したかどうかとは別に、指摘そのものの値打ちで選ぶ。不毛と分かっていて直した場合は `--fixed --label noise` にする。迷ったら、直さなかった場合に困るかで決める。記録は `~/.local/state/ai-review/labels.jsonl` に 1 行ずつ溜まり、`$SKILL/scripts/label-log.py summary [--since YYYY-MM-DD]` で集計できる。集計では、同じ指摘（共通の git ディレクトリ・最初に記録した HEAD・元の ID が同じ。worktree や `carry-` をまたいでも 1 件）を処理し直した行は最後の印だけを数え、検証で理由が退けられた accepted の印は数えず、gate.py が自動で作った項目（`auto-`）は別に数え、「両方」は Claude 系（own-*）と Codex 系（codex-*）の両方が挙げた指摘を指す。記録には指摘の要約の全文を残さず（ハッシュのみ）、作業ツリーの中を指す記録先には書かない。印はゲートを受ける側の自己申告なので、測定の結果でゲートを変える前に、fp・noise の印をいくつか抜き取って人が確かめる。測定が終わったら記録は消してよい。
+
 **A. 直す（fixed）**
 1. コードを直して commit する。
-2. `$SKILL/scripts/resolve-item.sh --id <ID> --fixed --note "<何を直したか>"`
+2. `$SKILL/scripts/resolve-item.sh --id <ID> --fixed --label real|noise|fp --note "<何を直したか>"`
 3. `/ai-review` を**新しい HEAD で再実行**する。再実行で同じ問題が出なければ `prev-<ID>` として再レビュー済みになる。出れば新しい項目として open に戻る。fixed のまま再実行しなければ push は通らない。
 
 **B. 直さない（accepted）**
 1. 理由を、コードで確かめられる形で書く（例「呼び出し元 `src/x.ts:12` で空配列を弾いている」）。「たぶん大丈夫」「今は起きない」は理由にならない（プロンプトの §3.2 と同じ基準）。
-   `$SKILL/scripts/resolve-item.sh --id <ID> --accepted --reason "<理由>"`
+   `$SKILL/scripts/resolve-item.sh --id <ID> --accepted --label real|noise|fp --reason "<理由>"`
 2. **作業の文脈を持たない別のサブエージェント**を新しく起動し（Agent ツール。このセッションの会話や作業内容を渡さない）、理由がコードで成り立つかを検証させる。渡すのは項目（file・line・summary・レビュアーの根拠の原文）と理由だけ。指示は悲観的に書く: 「この理由は誤っている前提で、レビューした版のコードを読んで反証を探せ（branch モードは HEAD のコード `git show HEAD:<path>`。`--local` モードは作業ツリーのファイルと `git diff --cached` / `git diff`。未コミットの変更は HEAD に無いので、HEAD だけを読んではいけない）。反証が無く、理由がコードで示せる場合だけ upheld、それ以外は rejected と根拠を返せ。コードは変更するな」。
 3. 結果を記録する。
    `$SKILL/scripts/resolve-item.sh --id <ID> --verifier upheld|rejected --note "<サブエージェントの結論の要約>"`
