@@ -85,7 +85,7 @@ def finding_key(r):
     """同じ指摘か。worktree をまたいで同じになる共通の git ディレクトリ・項目を最初に記録した HEAD・元の ID・要約のハッシュで決める。
     要約のハッシュも入れるのは、同じ HEAD で回し直したレビューが別の指摘に同じ ID（R1）を付けることがあるため。"""
     return tuple(str(x) for x in (r.get("repo_id") or r.get("repo"), r.get("item_head") or r.get("head_sha"),
-                                  base_id(r.get("id")), r.get("summary_hash")))
+                                  r.get("original_id") or base_id(r.get("id")), r.get("summary_hash")))
 
 
 def repo_id_of(repo):
@@ -128,6 +128,7 @@ def cmd_append(a):
         "item_head": item.get("item_head") or d.get("head_sha"),
         "run": d.get("run"),
         "id": a.id,
+        "original_id": item.get("original_id"),
         "file": item.get("file"),
         "source": item.get("source"),
         "reviewers": reviewers_of(item.get("source")),

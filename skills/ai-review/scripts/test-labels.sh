@@ -197,5 +197,17 @@ L22="$T/l22.jsonl"
 AI_REVIEW_LABELS="$L22" python3 "$LL" summary >"$T/o22" 2>&1
 grep -q '印: real 1  noise 0  fp 0' "$T/o22" && ok "22 carry-R2-2 は R2 と同じ指摘" || ng "22 $(cat "$T/o22")"
 
+# 数字で終わる元 ID と衝突回避の番号を区別する
+python3 - "$LL" <<'EOF' && ok "23 元 ID を保持した引き継ぎは元の指摘と一致する" || ng "23 元 ID が一致しない"
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader('labels', sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+base = {'id': 'review-1', 'repo_id': '/r', 'item_head': 'h', 'summary_hash': 's'}
+for carried_id in ('carry-review-1', 'carry-review-1-2'):
+    carried = dict(base, id=carried_id, original_id='review-1')
+    assert m.finding_key(base) == m.finding_key(carried)
+EOF
+
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

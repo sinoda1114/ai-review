@@ -498,6 +498,8 @@ rec13 .review-reports/i2 --verdict pass || ng "2 周目の記録: $(cat "$T/rg.o
 [ "$(jget scope)" = "incremental" ] && [ "$(jget since_sha)" = "$h1" ] && [ "$(jget full_count)" = "1" ] && ok "記録に scope=incremental・since_sha を残す" || ng "2 周目の記録: $(jget scope) $(jget since_sha) $(jget full_count)"
 python3 -c 'import json,sys; m={i["id"]:i for i in json.load(open(sys.argv[1]))["must_address"]}; sys.exit(0 if m.get("prev-R1",{}).get("re_reviewed_sha") and m.get("carry-R2",{}).get("status")=="open" else 1)' "$latest" \
   && ok "fixed は再レビュー済み（prev-）、未処理は carry- で引き継ぐ（差分レビューでは同じ指摘が出直さないため）" || ng "引き継ぎ: $(jget must_address)"
+python3 -c 'import json,sys; m={i["id"]:i for i in json.load(open(sys.argv[1]))["must_address"]}; sys.exit(0 if m.get("carry-R2",{}).get("original_id")=="R2" else 1)' "$latest" \
+  && ok "引き継ぎ項目は元の ID を保持する" || ng "元の ID を保持していない"
 [ "$(jget verdict)" = "must-address" ] && ok "引き継いだ未処理の項目があれば must-address" || ng "verdict=$(jget verdict)"
 bash "$RI" --id carry-R2 --accepted --reason "呼び出し元 p0.js:3 で空文字を弾いている" >/dev/null 2>&1 && bash "$RI" --id carry-R2 --verifier upheld --note "検証: 成立" >/dev/null 2>&1 \
   && ok "引き継いだ未処理の項目は今の HEAD で片づけられる" || ng "carry-R2 を処理できない"
