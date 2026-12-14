@@ -888,6 +888,8 @@ def cmd_record(a):
                 # 差分レビューは差分の中しか見ないので、差分にそのファイルが無い fixed は確かめられていない。
                 # 再レビュー済みにせず、open に戻して引き継ぐ（偽の fixed で BLOCK・高リスクを抜けさせない）
                 c = dict(it, status="open")
+                if it.get("original_id") or not str(it.get("id", "")).startswith("carry-"):
+                    c["original_id"] = it.get("original_id") or it.get("id")
                 c["id"] = carry_id(it.get("id"))
                 c["carried_from"] = prev.get("head_sha")
                 # 項目を最初に記録した HEAD は上書きせずに持ち回る（_in_diff は、項目が指すファイルをその木で決める。
@@ -906,6 +908,8 @@ def cmd_record(a):
                 # 差分レビューは前回より前のコードを見直さないので、同じ指摘は出直さない。
                 # 片づいていない項目（と、片づいた accepted）を引き継いで落とさない
                 c = dict(it)
+                if it.get("original_id") or not str(it.get("id", "")).startswith("carry-"):
+                    c["original_id"] = it.get("original_id") or it.get("id")
                 c["id"] = carry_id(it.get("id"))
                 c["carried_from"] = prev.get("head_sha")
                 # 項目を最初に記録した HEAD は上書きせずに持ち回る（_in_diff は、項目が指すファイルをその木で決める。

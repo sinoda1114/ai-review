@@ -83,9 +83,12 @@ def base_id(item_id):
 
 def finding_key(r):
     """同じ指摘か。worktree をまたいで同じになる共通の git ディレクトリ・項目を最初に記録した HEAD・元の ID・要約のハッシュで決める。
-    要約のハッシュも入れるのは、同じ HEAD で回し直したレビューが別の指摘に同じ ID（R1）を付けることがあるため。"""
+    要約のハッシュも入れるのは、同じ HEAD で回し直したレビューが別の指摘に同じ ID（R1）を付けることがあるため。
+    （限界）original_id を残す前（2026-12-13 の 1 日だけ）の行は ID から元の ID を推し量るので、元の ID が -数字で終わると
+    新しい行と別の指摘に数えることがある。古い行には確実に結び付ける手がかりが無く、測定用の一時的な記録で該当も
+    0 件だったので、結び付けはしない（2026-12-14 に判断）。"""
     return tuple(str(x) for x in (r.get("repo_id") or r.get("repo"), r.get("item_head") or r.get("head_sha"),
-                                  base_id(r.get("id")), r.get("summary_hash")))
+                                  r.get("original_id") or base_id(r.get("id")), r.get("summary_hash")))
 
 
 def repo_id_of(repo):
@@ -128,6 +131,7 @@ def cmd_append(a):
         "item_head": item.get("item_head") or d.get("head_sha"),
         "run": d.get("run"),
         "id": a.id,
+        "original_id": item.get("original_id"),
         "file": item.get("file"),
         "source": item.get("source"),
         "reviewers": reviewers_of(item.get("source")),
