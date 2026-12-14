@@ -81,33 +81,14 @@ def base_id(item_id):
     return m.group(1) if m else re.sub(r"-\d+$", "", rest)
 
 
-def _scope(r):
-    return (r.get("repo_id") or r.get("repo"), r.get("item_head") or r.get("head_sha"))
-
-
-def _learn_key(r):
-    """古い行と新しい行を結び付けるキー。ファイルも入れて、別のファイルの指摘を結び付けない。"""
-    return tuple(str(x) for x in _scope(r) + (r.get("file"), r.get("id"), r.get("summary_hash")))
-
-
-def learn_original_ids(rows):
-    """original_id を持つ行から、(リポジトリ・HEAD・ファイル・ID・要約のハッシュ) → 元の ID の対応を集める。
-    original_id を残す前の古い行も、同じ ID・HEAD・要約の新しい行があれば、その元の ID で束ねるため。"""
-    learned = {}
-    for r in rows:
-        if r.get("original_id"):
-            learned[_learn_key(r)] = r.get("original_id")
-    return learned
-
-
-def finding_key(r, learned=None):
+def finding_key(r):
     """同じ指摘か。worktree をまたいで同じになる共通の git ディレクトリ・項目を最初に記録した HEAD・元の ID・要約のハッシュで決める。
     要約のハッシュも入れるのは、同じ HEAD で回し直したレビューが別の指摘に同じ ID（R1）を付けることがあるため。
-    元の ID は、行の original_id、無ければ learned（learn_original_ids）、それも無ければ ID から復元したもの。"""
-    orig = r.get("original_id")
-    if not orig and learned:
-        orig = learned.get(_learn_key(r))
-    return tuple(str(x) for x in _scope(r) + (orig or base_id(r.get("id")), r.get("summary_hash")))
+    （限界）original_id を残す前（2026-12-13 の 1 日だけ）の行は ID から元の ID を推し量るので、元の ID が -数字で終わると
+    新しい行と別の指摘に数えることがある。古い行には確実に結び付ける手がかりが無く、測定用の一時的な記録で該当も
+    0 件だったので、結び付けはしない（2026-12-14 に判断）。"""
+    return tuple(str(x) for x in (r.get("repo_id") or r.get("repo"), r.get("item_head") or r.get("head_sha"),
+                                  r.get("original_id") or base_id(r.get("id")), r.get("summary_hash")))
 
 
 def repo_id_of(repo):
@@ -203,9 +184,8 @@ def cmd_summary(a):
                     continue
                 rows.append(r)
     latest = {}
-    learned = learn_original_ids(rows)
     for r in rows:   # 後の行ほど新しい。処理し直した指摘は最後の印だけを残す
-        latest[finding_key(r, learned)] = r
+        latest[finding_key(r)] = r
     voided = [r for r in latest.values() if r.get("action") == "rejected"]
     rows = [r for r in latest.values() if r.get("action") != "rejected"]
     synthetic = [r for r in rows if r.get("synthetic") or is_synthetic(r.get("id"), r.get("source"))]
