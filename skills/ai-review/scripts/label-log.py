@@ -85,13 +85,18 @@ def _scope(r):
     return (r.get("repo_id") or r.get("repo"), r.get("item_head") or r.get("head_sha"))
 
 
+def _learn_key(r):
+    """古い行と新しい行を結び付けるキー。ファイルも入れて、別のファイルの指摘を結び付けない。"""
+    return tuple(str(x) for x in _scope(r) + (r.get("file"), r.get("id"), r.get("summary_hash")))
+
+
 def learn_original_ids(rows):
-    """original_id を持つ行から、(リポジトリ・HEAD・ID・要約のハッシュ) → 元の ID の対応を集める。
+    """original_id を持つ行から、(リポジトリ・HEAD・ファイル・ID・要約のハッシュ) → 元の ID の対応を集める。
     original_id を残す前の古い行も、同じ ID・HEAD・要約の新しい行があれば、その元の ID で束ねるため。"""
     learned = {}
     for r in rows:
         if r.get("original_id"):
-            learned[tuple(str(x) for x in _scope(r) + (r.get("id"), r.get("summary_hash")))] = r.get("original_id")
+            learned[_learn_key(r)] = r.get("original_id")
     return learned
 
 
@@ -101,7 +106,7 @@ def finding_key(r, learned=None):
     元の ID は、行の original_id、無ければ learned（learn_original_ids）、それも無ければ ID から復元したもの。"""
     orig = r.get("original_id")
     if not orig and learned:
-        orig = learned.get(tuple(str(x) for x in _scope(r) + (r.get("id"), r.get("summary_hash"))))
+        orig = learned.get(_learn_key(r))
     return tuple(str(x) for x in _scope(r) + (orig or base_id(r.get("id")), r.get("summary_hash")))
 
 

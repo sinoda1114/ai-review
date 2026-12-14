@@ -216,5 +216,12 @@ L24="$T/l24.jsonl"
 AI_REVIEW_LABELS="$L24" python3 "$LL" summary >"$T/o24" 2>&1
 grep -q '印: real 0  noise 0  fp 0' "$T/o24" && grep -q '退けられた印.*: 1' "$T/o24" && ok "24 古い行の印は新しい行の rejected で打ち消される" || ng "24 $(cat "$T/o24")"
 
+# 25. 古い行を新しい行の元の ID で束ねるのは、同じファイルの行だけ（別のファイルの指摘を打ち消さない）
+L25="$T/l25.jsonl"
+{ row a.txt carry-review-2 own-review '["own-review"]' "hE" real ""
+  row b.txt carry-review-2 own-review '["own-review"]' "hE" "" ',"action":"rejected","original_id":"review-2"'; } > "$L25"
+AI_REVIEW_LABELS="$L25" python3 "$LL" summary >"$T/o25" 2>&1
+grep -q '印: real 1  noise 0  fp 0' "$T/o25" && ok "25 別のファイルの古い行は束ねない" || ng "25 $(cat "$T/o25")"
+
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
