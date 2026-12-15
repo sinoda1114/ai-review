@@ -13,6 +13,10 @@
 #   5. mode が branch でない（--local の記録は未コミット差分しか見ていないため push の根拠にしない）
 #   6. verdict が pass / must-address / block 以外（v2 の記録 fix を含む。再実行を求める）
 #   7. scope が incremental（差分レビュー）で、full_count（全体レビューの回数）が 2 未満（最後の全体レビューが要る）
+#   （3 の処理済みには、次の 2 つも含む。DESIGN-v3.md §11）
+#        - advisory: Codex だけが出した Low で、セキュリティでも高リスクでもないもの（止めない）
+#        - deferred: 周回の上限でユーザーが止めると判断した記録（capped=true）の、Medium・Low で、
+#          セキュリティでも高リスクでもない MUST-ADDRESS
 #
 # 項目の検査に python3 を使う（must-address のときだけ）。見つからなければ拒否する（黙って通さない）。
 #
@@ -196,7 +200,7 @@ if [ "$verdict" = "must-address" ]; then
   # -I（isolated）で cwd を sys.path に入れず PYTHON* も無視し、cwd もリポジトリの外にする。
   # リポジトリ直下の json.py などを import させない（フックは全リポジトリで動く。2026-09-23 に実測）
   left="$(cd / && "$py" -I - "$f" "$head_sha" <<'PY'
-import json, sys
+import json, re, sys
 try:
     rec = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception as e:
@@ -205,10 +209,27 @@ head = sys.argv[2]
 items = rec.get("must_address")
 if not isinstance(items, list) or not items:
     print("-\t-\t-\tverdict=must-address なのに項目が無い（記録が壊れている）"); sys.exit(1)
+# advisory・deferred の基準は gate.py の advisory_eligible・deferrable と同じ（片方だけ変えない。test-units.sh の 9）
+CODEX = ("codex-review", "codex-astra")
+def not_security(it):
+    return str(it.get("category") or "").strip().lower() not in ("security", "セキュリティ") and it.get("high_risk") is not True
+def srcs(it):
+    return [x for x in re.split(r"[+,\s]+", str(it.get("source") or "")) if x]
 bad = 0
 for it in items:
+    if not isinstance(it, dict):
+        print("-\t-\t-\t項目の形が不正（記録が壊れている）"); bad += 1; continue
     st = it.get("status")
-    if st == "fixed":
+    if st == "advisory":
+        s = srcs(it)
+        ok = (it.get("tier") == "MUST-ADDRESS" and it.get("severity") == "Low" and len(s) == 1 and s[0] in CODEX
+              and not_security(it))
+        why = "advisory にできない項目（Codex だけの Low で、セキュリティ・高リスクでないものだけ）"
+    elif st == "deferred":
+        ok = (rec.get("capped") is True and it.get("tier") == "MUST-ADDRESS"
+              and it.get("severity") in ("Medium", "Low") and not_security(it))
+        why = "deferred にできない（上限の判断が記録に無い、または High・BLOCK・セキュリティ・高リスク）"
+    elif st == "fixed":
         ok = bool(it.get("re_reviewed_sha")) and it.get("re_reviewed_sha") == head
         why = "fixed と記録済み。commit して /ai-review を再実行する"
     elif st == "accepted":

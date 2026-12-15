@@ -10,6 +10,10 @@
 #   resolve-item.sh --id <ID> --verifier upheld|rejected --note "<検証したサブエージェントの結論>"
 #       作業の文脈を持たない別のサブエージェントが、理由がコードで成り立つかを確かめた結果。
 #       rejected なら項目は open に戻る
+#   resolve-item.sh --defer-rest --reason "<ユーザーの判断（その言葉）と理由>" --issue <Issue の URL | none:<理由>> [--early]
+#       周回の上限（5 周）に達した記録で、ユーザーが「残りを deferred にして止める」と判断したときだけ。
+#       MUST-ADDRESS の Medium・Low で、セキュリティでも高リスクでもない open の項目をまとめて deferred にする。
+#       上限の前に止めるのは、ユーザーが明示したときだけ（--early）。AI が自分では判断しない（DESIGN-v3.md §11）
 #   resolve-item.sh --id <ID> --approve-human --note "<承認の理由>"
 #       高リスク（high_risk=true）の項目だけ。ユーザー自身が端末で実行し、確認のため ID を打ち込む
 #       （端末が無いと記録しない。AI が自分で承認してはいけない）
@@ -21,7 +25,7 @@
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-id=""; action=""; reason=""; verdict=""; note=""; label=""; list=0
+id=""; action=""; reason=""; verdict=""; note=""; label=""; list=0; issue=""; early=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --list) list=1; shift ;;
@@ -31,6 +35,9 @@ while [ $# -gt 0 ]; do
     --reason) reason="$2"; shift 2 ;;
     --verifier) action="verifier"; verdict="$2"; shift 2 ;;
     --approve-human) action="approve"; shift ;;
+    --defer-rest) action="defer"; id="-"; shift ;;
+    --issue) issue="$2"; shift 2 ;;
+    --early) early=1; shift ;;
     --note) note="$2"; shift 2 ;;
     --label) label="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 1 ;;
@@ -58,7 +65,7 @@ f="$(record_file)" || { echo "git のディレクトリを確かめられませ�
 if [ $list -eq 1 ]; then
   exec "$py" -I "$here/gate.py" resolve --latest "$f" --list
 fi
-[ -n "$id" ] && [ -n "$action" ] || { echo "--id と処理（--fixed / --accepted / --verifier / --approve-human）が要ります" >&2; exit 1; }
+[ -n "$id" ] && [ -n "$action" ] || { echo "--id と処理（--fixed / --accepted / --verifier / --approve-human）か --defer-rest が要ります" >&2; exit 1; }
 if [ "$action" = "fixed" ] || [ "$action" = "accepted" ]; then
   case "$label" in
     real|noise|fp) ;;
@@ -77,6 +84,8 @@ fi
 # 値は --x=値 の形で渡す（- で始まる理由・メモを argparse がオプションと取り違えないように）
 set -- resolve --latest "$f" --head="$(git rev-parse HEAD)" --id="$id" --action="$action" --reason="$reason" --note="$note"
 [ -n "$verdict" ] && set -- "$@" --verdict "$verdict"
+[ "$action" = "defer" ] && set -- "$@" --issue="$issue"
+[ $early -eq 1 ] && set -- "$@" --early
 tmp="$(mktemp "$(dirname "$f")/latest.json.tmp.XXXXXX")" || exit 1
 if ! "$py" -I "$here/gate.py" "$@" > "$tmp"; then
   rm -f "$tmp"; exit 1

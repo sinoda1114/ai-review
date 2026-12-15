@@ -20,6 +20,7 @@ push 前の**唯一のゲート**。レビュー本体は書かない。同梱�
 - 結論は生出力から機械的に決まる下限（`gate.py summary` の `floor`）より軽くしない。指摘を落とさない（直さないものは §3.9 の手順で理由を記録する）。
 - 昇格判定はスクリプトの grep 結果とレビュアーの出力の事実に従う。自分の判断で「これは低リスクだから昇格不要」としない。昇格をスキップできるのは**ユーザーが明示した場合のみ**（`latest.json` に記録）。
 - 人の承認（高リスクの MUST-ADDRESS）は、**ユーザーがチャットで明示的に承認したときだけ**記録する。自分で承認しない。
+- 周回が上限（5 周）に達しても、残りを `deferred` にするかは**ユーザーに聞いて決める**（§3.11）。自分で「止める」と判断しない。上限の前に止めるのも、ユーザーが明示したときだけ。
 
 ## 1. 構成要素
 
@@ -152,6 +153,8 @@ python3 $SKILL/scripts/gate.py summary --run "$run" > "$run/summary.json"; cat "
 - 指摘の根拠を確かめるときは、コミット済みの内容（`git show HEAD:<path>`）を読む。レビュアーが見たのはそれで、作業ツリーには別作業の変更が混ざっていることがある。
 - 項目にしない指摘（強化提案など）もレポートには載せる。安く直せるものは作業中の AI が直してよい（直したら再実行）。
 
+**Codex だけが出した Low（advisory）**: 出所が Codex 1 本（`codex-review` か `codex-astra` のどちらか一方）だけの Low で、`category` が security でも `high_risk` でもない項目は、記録の時点で `gate.py` が自動で `status: advisory` にする（push を止めない）。それでも `items.json` には書き起こし、レポートの MUST-ADDRESS の表に「advisory」と載せる。own-review と Codex、または Codex 2 本がそろって出した Low は止める。そのレビュアーの出力の `[P3]` の数より多い Low を書き起こすと、P2 の書き違いが混ざりうるので、そのレビュアーの分は 1 件も advisory にしない（P2 は必ず Medium にする）。設計は `DESIGN-v3.md` §11。
+
 セキュリティ分類（injection / XSS / SSRF / path traversal / auth / crypto / deserialization / secrets 等）の指摘がどれかの出力に 1 件でもあれば `escalate=true` にする（D 条件）。セキュリティの指摘で判定が割れた（一方が脆弱、他方が安全）場合も `escalate=true`（E 条件）。
 
 ### 3.6 昇格（自動）
@@ -213,6 +216,20 @@ $SKILL/scripts/record-gate.sh --verdict <pass|must-address|block> --items "$run/
 - `--deep` を回していないときに `summary.json` の `deep_recommended` が true なら、次の 1 行を結論の下とレポートに必ず入れる: 「`--deep` を推奨: <理由>」（理由 = 差分が escalation-rules の max_files / max_added を超えた、BLOCK 相当の指摘がある、昇格ルールの path（A）に当たる）。`record-gate.sh` も同じ行を stderr に出す。
 - `.gitignore` に `.review-reports/` が無ければ追記を**提案**する（自分では書き換えない）。
 - `pre-push` フック未導入なら導入方法を一度だけ案内する（§6）。
+
+### 3.11 周回の上限（5 周）
+記録は周回の数（`round`）を持つ。前回の記録とつながれば（同じブランチ・同じ起点・祖先）前回の数 + 1、同じ HEAD の回し直しでは増やさず、つながらなければ 1 に戻る（rebase で起点が変わったときなど）。`round` が 5 以上の記録は `cap_reached: true` になり、`record-gate.sh` が stderr に知らせる。
+
+上限に達し、未処理の項目が残っていたら、**AskUserQuestion でユーザーに聞く**（自分で決めない）:
+- 「続ける」: 今までどおり §3.9 で片づける。
+- 「残りを deferred にして止める」: 次の順で行う。
+  1. `resolve-item.sh --list` で、deferred にできる項目（MUST-ADDRESS の Medium・Low で、セキュリティでも高リスクでもない open のもの）を確かめる。BLOCK・High・セキュリティ・高リスクは deferred にできない。§3.9 で片づける。
+  2. GitHub のリポジトリなら、その項目の一覧（ID・file:line・深刻度・要約・出所）を本文にした Issue を **1 件**作る（`gh issue create`。題は「ai-review の上限で残した指摘（<ブランチ>）」）。GitHub でないリポジトリでは作らず、`none:<理由>` とする。
+  3. `$SKILL/scripts/resolve-item.sh --defer-rest --reason "<ユーザーの判断（その言葉）と理由>" --issue <Issue の URL | none:<理由>>`
+  4. PR の説明に、deferred にした項目と Issue の URL を書く。
+- 上限の前でも、ユーザーが明示して止めると言ったときだけ、同じ手順に `--early` を付ける（`capped_by_user: true` が残る）。
+- deferred の判断はその記録（HEAD）に対してだけ効く。続けてコミットして記録し直したら、もう一度聞く（差分レビューで引き継いだ deferred は open に戻る）。
+- 大きいブランチの「最後の全体レビュー」は、上限の後も必須（`full_count`）。
 
 ## 4. レポート形式
 
@@ -284,6 +301,8 @@ pre{background:var(--code-bg);color:var(--code-fg);padding:14px 16px;border-radi
   "deep": false, "deep_recommended": true, "deep_recommend_reasons": ["…"],
   "escalate": true, "escalation_done": true, "skipped_by_user": false,
   "reason": "", "report": ".review-reports/run-…/report.md", "recorded_at": "…",
+  "round": 5, "round_cap": 5, "cap_reached": true,
+  "capped": false, "capped_by_user": false, "cap_reason": "", "cap_issue": "",
   "sources": {"own-review": {"level": "must-address", "detail": "結論 MUST-ADDRESS"}},
   "must_address": [
     {"id": "R2", "source": "codex-review", "file": "src/lib/date.ts", "line": 10,
@@ -293,9 +312,9 @@ pre{background:var(--code-bg);color:var(--code-fg);padding:14px 16px;border-radi
   ]
 }
 ```
-`status` は `open` / `fixed` / `accepted`。`verifier` は `pending` / `upheld` / `rejected`。高リスクの承認は `approved_by: "human"` と `approval_note`。
+`status` は `open` / `fixed` / `accepted` / `advisory`（Codex だけの Low。§3.5）/ `deferred`（上限での判断。`deferred_reason`・`issue_url` を持つ。§3.11）。`verifier` は `pending` / `upheld` / `rejected`。高リスクの承認は `approved_by: "human"` と `approval_note`。
 
-フックの拒否条件: `head_sha ≠ push 対象 SHA` / `verdict = block` / `verdict = must-address` で処理済みでない項目がある / `mode ≠ branch` / `escalate かつ 未実施かつ 未スキップ` / verdict が不正（v2 の `fix` を含む）/ `scope = incremental` かつ `full_count < 2`（最後の全体レビューがまだ）。処理済みとは「`fixed` で再レビュー済み（`re_reviewed_sha` = レビュー済み SHA）」または「`accepted` かつ `verifier = upheld` かつ（高リスクでない、または `approved_by = human`）」。緊急回避は `AI_REVIEW_BYPASS=1 git push`、コードでないリポジトリは `git config ai-review.skip true`。
+フックの拒否条件: `head_sha ≠ push 対象 SHA` / `verdict = block` / `verdict = must-address` で処理済みでない項目がある / `mode ≠ branch` / `escalate かつ 未実施かつ 未スキップ` / verdict が不正（v2 の `fix` を含む）/ `scope = incremental` かつ `full_count < 2`（最後の全体レビューがまだ）。処理済みとは「`fixed` で再レビュー済み（`re_reviewed_sha` = レビュー済み SHA）」または「`accepted` かつ `verifier = upheld` かつ（高リスクでない、または `approved_by = human`）」または「`advisory` で、Codex 1 本だけの Low、かつセキュリティでも高リスクでもない」または「`deferred` で、記録が `capped = true`、かつ MUST-ADDRESS の Medium・Low で、セキュリティでも高リスクでもない」。古いフックは `advisory`・`deferred` を未処理として止める（安全側）。緊急回避は `AI_REVIEW_BYPASS=1 git push`、コードでないリポジトリは `git config ai-review.skip true`。
 
 ## 6. pre-push フック導入（初回のみ案内）
 配布リポジトリの `install.sh` で入れるよう案内する（前提の確認、スキルの導入、フックへのスキルの場所の埋め込み、既存のフックとの競合の確認を行う）。プラグインでスキルを入れた場合は `install.sh --hook-only`（フックだけ）。スクリプトを使えないときの手作業（`$SKILL` は英数字・`/._-` と空白だけのパスであること。`|` や `"` などを含むと、埋め込みが壊れる）:

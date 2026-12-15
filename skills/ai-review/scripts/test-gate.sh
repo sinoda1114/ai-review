@@ -486,6 +486,7 @@ AI_REVIEW_DRY_RUN=1 AI_REVIEW_DRY_VERDICT=MUST-ADDRESS bash "$RR" --out .review-
 iti="$(items '[{"id":"R1","source":"own-review","file":"p1.js","line":1,"tier":"MUST-ADDRESS","severity":"Medium","summary":"境界の値で落ちる","high_risk":false,"category":"correctness"},{"id":"R2","source":"own-review","file":"p2.js","line":1,"tier":"MUST-ADDRESS","severity":"Low","summary":"空文字で落ちる","high_risk":false,"category":"correctness"}]')"
 rec13 .review-reports/i1 --verdict must-address --items "$iti" || ng "1 周目の記録: $(cat "$T/rg.out")"
 [ "$(jget scope)" = "full" ] && [ "$(jget full_count)" = "1" ] && ok "記録に scope=full・full_count=1 を残す" || ng "1 周目の記録: scope=$(jget scope) full_count=$(jget full_count)"
+[ "$(jget round)" = "1" ] && [ "$(jget cap_reached)" = "false" ] && ok "1 周目の記録は round=1（上限に達していない）" || ng "1 周目の round=$(jget round) cap_reached=$(jget cap_reached)"
 bash "$RI" --id R1 --fixed --note "境界を直した" >/dev/null 2>&1
 echo 'p fixed' > p1.js; G commit -qam fix1
 # 2 周目: 前回の記録につながり、差分が大きい → 前回の SHA からの差分だけ
@@ -496,6 +497,7 @@ grep -q "比較範囲: $h1\.\.\.HEAD" .review-reports/i2/own-review.prompt.md &&
 [ "$(cat .review-reports/i2/changed-files.txt)" = "p1.js" ] && ok "判定表の対象は前回からの変更ファイルだけ" || ng "変更ファイル: $(cat .review-reports/i2/changed-files.txt)"
 rec13 .review-reports/i2 --verdict pass || ng "2 周目の記録: $(cat "$T/rg.out")"
 [ "$(jget scope)" = "incremental" ] && [ "$(jget since_sha)" = "$h1" ] && [ "$(jget full_count)" = "1" ] && ok "記録に scope=incremental・since_sha を残す" || ng "2 周目の記録: $(jget scope) $(jget since_sha) $(jget full_count)"
+[ "$(jget round)" = "2" ] && ok "つながった新しい HEAD の記録は round=2" || ng "2 周目の round=$(jget round)"
 python3 -c 'import json,sys; m={i["id"]:i for i in json.load(open(sys.argv[1]))["must_address"]}; sys.exit(0 if m.get("prev-R1",{}).get("re_reviewed_sha") and m.get("carry-R2",{}).get("status")=="open" else 1)' "$latest" \
   && ok "fixed は再レビュー済み（prev-）、未処理は carry- で引き継ぐ（差分レビューでは同じ指摘が出直さないため）" || ng "引き継ぎ: $(jget must_address)"
 python3 -c 'import json,sys; m={i["id"]:i for i in json.load(open(sys.argv[1]))["must_address"]}; sys.exit(0 if m.get("carry-R2",{}).get("original_id")=="R2" else 1)' "$latest" \
@@ -510,11 +512,13 @@ run --out .review-reports/i3
 [ "$(sget .review-reports/i3/scope.json scope)" = "full" ] && [ "$(sget .review-reports/i3/scope.json no_size)" = "true" ] && ok "差分レビューが片づいたら最後に全体を見る（規模による昇格は 1 周目だけ）" || ng "3 周目の scope: $(cat .review-reports/i3/scope.json 2>&1)"
 rec13 .review-reports/i3 --verdict pass || ng "3 周目の記録: $(cat "$T/rg.out")"
 [ "$(jget full_count)" = "2" ] && hook && ok "最後の全体レビューが通れば push を通す" || ng "3 周目: full_count=$(jget full_count) $(cat "$T/hook.out")"
+[ "$(jget round)" = "2" ] && ok "同じ HEAD の最後の全体レビューでは round を増やさない" || ng "3 周目の round=$(jget round)"
 # 4 周目: 最後の全体レビューの後の修正は差分レビューで足りる
 echo 'q2' > p2.js; G commit -qam fix2
 run --out .review-reports/i4
 [ "$(sget .review-reports/i4/scope.json scope)" = "incremental" ] && ok "最後の全体レビューの後も差分レビューにする" || ng "4 周目の scope: $(cat .review-reports/i4/scope.json 2>&1)"
 rec13 .review-reports/i4 --verdict pass && [ "$(jget full_count)" = "2" ] && hook && ok "全体レビュー 2 回を経た差分レビューの記録は push を通す" || ng "4 周目: $(cat "$T/rg.out") $(cat "$T/hook.out")"
+[ "$(jget round)" = "3" ] && ok "次のコミットの記録は round=3" || ng "4 周目の round=$(jget round)"
 # 改ざん: 前回の記録とつながらない差分レビューは記録しない
 echo 'r' > p3.js; G add p3.js; G commit -qm more
 run --out .review-reports/i5
