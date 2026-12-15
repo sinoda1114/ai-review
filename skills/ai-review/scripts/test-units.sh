@@ -358,5 +358,109 @@ for f in .env.sample .env.template .env.dist config/.env.local.example; do
   out17d="$(cd "$r17d" && bash "$ESC" --base main 2>/dev/null)"
   printf '%s' "$out17d" | grep -q '"escalate":true' && printf '%s' "$out17d" | grep -qF "A:path:$f" && ok "$f だけの差分でも昇格する" || ng "$f だけの差分で昇格しない: $out17d"
 done
+
+echo "9. 周回の上限（DESIGN-v3.md §11）"
+out="$(cd "$T" && python3 -I - "$here" <<'PY' 2>"$T/u9.err"
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate
+res = []
+def t(name, cond):
+    res.append(("PASS " if cond else "FAIL ") + name)
+# 周回の数え方: つながっていれば前回の数 + 1（同じ HEAD なら増やさない）、つながらなければ 1
+t("つながった新しい HEAD は前回 + 1", gate.next_round({"round": 3, "head_sha": "a"}, True, "b") == 4)
+t("同じ HEAD の回し直しは増やさない", gate.next_round({"round": 3, "head_sha": "b"}, True, "b") == 3)
+t("つながらなければ 1", gate.next_round({"round": 7, "head_sha": "a"}, False, "b") == 1)
+t("周回の数の無い古い記録とつながれば 2", gate.next_round({"head_sha": "a"}, True, "b") == 2)
+base = {"tier": "MUST-ADDRESS", "severity": "Low", "category": "correctness", "high_risk": False, "source": "codex-review"}
+# Codex だけが出した Low は止めない。セキュリティ・高リスクは止める
+t("Codex だけが出した correctness の Low は止めない", gate.advisory_eligible(base))
+t("Codex だけが出した security の Low は止める", not gate.advisory_eligible(dict(base, category="security")))
+t("Codex だけが出した high_risk の Low は止める", not gate.advisory_eligible(dict(base, high_risk=True)))
+t("own-review と Codex がそろって出した Low は止める", not gate.advisory_eligible(dict(base, source="own-review+codex-review")))
+t("Codex 2 本がそろって出した Low は止める", not gate.advisory_eligible(dict(base, source="codex-review+codex-astra")))
+t("own-review だけが出した Low は止める", not gate.advisory_eligible(dict(base, source="own-review")))
+t("Codex だけが出した Medium は止める", not gate.advisory_eligible(dict(base, severity="Medium")))
+# Codex の P3 の数より多い Low を advisory にしない（P2 を Low と書き違えた項目を通さない）
+items = [dict(base, id="R%d" % i, status="open") for i in range(3)]
+gate.mark_advisory(items, {"codex-review": 2})
+t("P3 の数を超える Low があれば advisory にしない", all(it["status"] == "open" for it in items))
+items = [dict(base, id="R%d" % i, status="open") for i in range(2)] + [dict(base, id="R9", status="open", category="security")]
+gate.mark_advisory(items, {"codex-review": 2})
+t("P3 の数の内なら advisory にし、security は open のまま",
+  [it["status"] for it in items] == ["advisory", "advisory", "open"])
+# 上限の後に deferred にできるもの
+m = dict(base, severity="Medium", source="own-review")
+t("Medium の correctness は deferred にできる", gate.deferrable(m))
+t("High は deferred にできない", not gate.deferrable(dict(m, severity="High")))
+t("BLOCK は deferred にできない", not gate.deferrable(dict(m, tier="BLOCK")))
+t("security の Medium は deferred にできない", not gate.deferrable(dict(m, category="security")))
+t("high_risk は deferred にできない", not gate.deferrable(dict(m, high_risk=True)))
+# 処理済みの判定（pre-push と同じ基準）
+rec = {"capped": True}
+t("capped の記録の deferred は処理済み", gate.item_ok(dict(m, status="deferred"), "h", rec))
+t("capped でない記録の deferred は未処理", not gate.item_ok(dict(m, status="deferred"), "h", {"capped": False}))
+t("deferred の security は未処理", not gate.item_ok(dict(m, status="deferred", category="security"), "h", rec))
+t("advisory の correctness は処理済み", gate.item_ok(dict(base, status="advisory"), "h", {}))
+t("advisory の security は未処理", not gate.item_ok(dict(base, status="advisory", category="security"), "h", {}))
+print("\n".join(res))
+PY
+)"
+while IFS= read -r l; do case "$l" in "PASS "*) ok "${l#PASS }" ;; "FAIL "*) ng "${l#FAIL }" ;; *) ng "想定外の出力: $l" ;; esac; done <<< "$out"
+
+# pre-push: 記録の項目の状態ごとに通すか止めるか
+mkrepo "$T/r30"; h30="$(git -C "$T/r30" rev-parse HEAD)"; gd30="$(git -C "$T/r30" rev-parse --absolute-git-dir)"; mkdir -p "$gd30/ai-review"
+rec30(){  # <capped> <item の JSON>
+  printf '{"version": 3, "head_sha": "%s", "branch": "main", "mode": "branch", "verdict": "must-address", "scope": "full", "full_count": 1, "escalate": false, "escalation_done": false, "skipped_by_user": false, "round": 5, "capped": %s, "must_address": [%s]}\n' "$h30" "$1" "$2" > "$gd30/ai-review/latest.json"
+}
+push30(){ (cd "$T/r30" && printf 'refs/heads/main %s refs/heads/main %s\n' "$h30" $zero | bash "$HOOK" origin x > "$T/r30.out" 2>&1); }
+I='"id": "R1", "tier": "MUST-ADDRESS", "file": "a.py", "line": 1, "high_risk": false'
+rec30 false "{$I, \"severity\": \"Low\", \"category\": \"correctness\", \"source\": \"codex-review\", \"status\": \"advisory\"}"
+push30 && ok "pre-push: Codex だけが出した correctness の Low（advisory）は止めない" || ng "advisory の correctness で止まった: $(head -3 "$T/r30.out")"
+rec30 false "{$I, \"severity\": \"Low\", \"category\": \"security\", \"source\": \"codex-review\", \"status\": \"advisory\"}"
+push30 && ng "advisory の security を通した" || ok "pre-push: Codex だけが出した security の Low は止める"
+rec30 true "{$I, \"severity\": \"Medium\", \"category\": \"correctness\", \"source\": \"own-review\", \"status\": \"deferred\"}"
+push30 && ok "pre-push: 上限の後の deferred（Medium・correctness）は通す" || ng "deferred で止まった: $(head -3 "$T/r30.out")"
+rec30 false "{$I, \"severity\": \"Medium\", \"category\": \"correctness\", \"source\": \"own-review\", \"status\": \"deferred\"}"
+push30 && ng "capped でない deferred を通した" || ok "pre-push: capped でない記録の deferred は止める"
+rec30 true "{$I, \"severity\": \"High\", \"category\": \"correctness\", \"source\": \"own-review\", \"status\": \"deferred\"}"
+push30 && ng "High の deferred を通した" || ok "pre-push: High の deferred は止める"
+rec30 true "{$I, \"severity\": \"Medium\", \"category\": \"security\", \"source\": \"own-review\", \"status\": \"deferred\"}"
+push30 && ng "security の deferred を通した" || ok "pre-push: security の deferred は止める"
+rec30 true "{$I, \"severity\": \"Medium\", \"category\": \"correctness\", \"source\": \"own-review\", \"status\": \"deferred\", \"high_risk\": true}"
+push30 && ng "high_risk の deferred を通した" || ok "pre-push: high_risk の deferred は止める"
+
+# resolve --action defer: 上限に達した記録の残り（deferred にできるもの）をまとめて deferred にする
+mkdefer(){  # <round>
+  cat > "$T/d.json" <<JSON
+{"version": 3, "head_sha": "h", "branch": "main", "mode": "branch", "verdict": "must-address", "round": $1, "round_cap": 5, "capped": false,
+ "must_address": [
+  {"id": "R1", "tier": "MUST-ADDRESS", "severity": "Medium", "category": "correctness", "high_risk": false, "source": "own-review", "file": "a", "status": "open"},
+  {"id": "R2", "tier": "MUST-ADDRESS", "severity": "Medium", "category": "security", "high_risk": true, "source": "own-security", "file": "b", "status": "open"},
+  {"id": "R3", "tier": "MUST-ADDRESS", "severity": "High", "category": "correctness", "high_risk": false, "source": "codex-review", "file": "c", "status": "open"}]}
+JSON
+}
+defer(){ python3 "$GP" resolve --latest "$T/d.json" --head h --id=- --action defer "$@" > "$T/d.out" 2> "$T/d.err"; }
+mkdefer 4; defer --reason="ユーザー: 止める" --issue=https://example.invalid/1
+[ $? -ne 0 ] && grep -q '上限' "$T/d.err" && ok "上限（5 周）に届かない記録は、--early が無ければ deferred にしない" || ng "4 周目で deferred にした: $(cat "$T/d.err")"
+mkdefer 5; defer --issue=https://example.invalid/1
+[ $? -ne 0 ] && ok "--reason（ユーザーの判断）が無ければ deferred にしない" || ng "--reason なしで deferred にした"
+mkdefer 5; defer --reason="ユーザー: 止める"
+[ $? -ne 0 ] && ok "--issue が無ければ deferred にしない" || ng "--issue なしで deferred にした"
+mkdefer 5; defer --reason="ユーザー: 止める" --issue=https://example.invalid/1
+st="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("capped"), d.get("capped_by_user"), [i["status"] for i in d["must_address"]], d["must_address"][0].get("issue_url"))' "$T/d.out" 2>&1)"
+[ "$st" = "True False ['deferred', 'open', 'open'] https://example.invalid/1" ] && ok "5 周目: Medium の correctness だけを deferred にし、security と High は open のまま" || ng "deferred の結果: $st $(cat "$T/d.err")"
+mkdefer 2; defer --reason="ユーザー: 急ぐので止める" --issue="none:GitHub ではない" --early
+st="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("capped"), d.get("capped_by_user"), d["must_address"][0]["status"])' "$T/d.out" 2>&1)"
+[ "$st" = "True True deferred" ] && ok "--early なら上限の前でも deferred にし、ユーザーの判断として残す" || ng "--early: $st $(cat "$T/d.err")"
+# resolve-item.sh --defer-rest: 上限に達した記録を、ユーザーの判断で止めてから push が通る
+rec30 false "{$I, \"severity\": \"Medium\", \"category\": \"correctness\", \"source\": \"own-review\", \"status\": \"open\"}"
+push30 && ng "open の項目で push を通した" || ok "pre-push: deferred にする前は止める"
+(cd "$T/r30" && bash "$here/resolve-item.sh" --defer-rest --reason "ユーザー: 5 周で止める" --issue "none:テスト" > "$T/r30d.out" 2>&1)
+push30 && ok "resolve-item.sh --defer-rest の後は push を通す" || ng "--defer-rest の後も止まる: $(tail -3 "$T/r30d.out") / $(head -3 "$T/r30.out")"
+# summarize は Codex の出力の P3 の数をレビュアーごとに残す（advisory の上限に使う）
+mkdir -p "$T/run9"; printf -- '- [P3] 一つ目\n- [P3] 二つ目\n- [P2] 中くらい\n' > "$T/run9/codex-review.md"
+p3="$(python3 "$GP" summary --run "$T/run9" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sources"]["codex-review"].get("p3"))')"
+[ "$p3" = "2" ] && ok "summarize は Codex の P3 の数を残す" || ng "P3 の数: $p3"
 echo "== PASS $pass / FAIL $fail =="
 [ $fail -eq 0 ]

@@ -324,7 +324,8 @@ def summarize(run):
             continue
         lv = codex_levels(text)
         v = "block" if lv["P1"] else ("must-address" if lv["P2"] or lv["P3"] else "pass")
-        sources[name] = {"level": v, "detail": "P1=%d P2=%d P3=%d" % (lv["P1"], lv["P2"], lv["P3"])}
+        sources[name] = {"level": v, "detail": "P1=%d P2=%d P3=%d" % (lv["P1"], lv["P2"], lv["P3"]),
+                         "p3": lv["P3"]}
         raise_to(v)
 
     # 起動した（または失敗・未導入と記録された）のに出力を読めないレビュアー。残った側だけで PASS にさせず、
@@ -507,6 +508,63 @@ def load_items(path):
 # push の前には全体のレビューを 2 回（最初と最後）経ていることを求める。
 
 FULL_REVIEWS_BEFORE_PUSH = 2
+
+# ---------------------------------------------------------------- 周回の上限（DESIGN-v3.md §11）
+# 周回は記録のつながり（chain_continues）で数える。上限に達したら、記録は cap_reached を立て、
+# 作業中の AI がユーザーに「続ける／残りを deferred にして止める」を聞く（AI が自分では決めない）。
+# deferred にできるのは、MUST-ADDRESS の Medium・Low で、高リスクでもセキュリティでもないものだけ。
+# Codex だけが出した Low は、記録の時点で advisory（止めない。レポートには載せる）にする。
+ROUND_CAP = 5
+
+
+def next_round(prev, chained, head):
+    """この記録の周回の数。つながっていれば前回の数 + 1（同じ HEAD の回し直しでは増やさない）、つながらなければ 1"""
+    if not chained:
+        return 1
+    r = prev.get("round")
+    if not isinstance(r, int) or isinstance(r, bool) or r < 1:
+        r = 1  # 周回の数を持たない古い記録は 1 周目とみなす
+    return r if prev.get("head_sha") == head else r + 1
+
+
+def _sources(it):
+    return [x for x in re.split(r"[+,\s]+", str(it.get("source") or "")) if x]
+
+
+def _not_security(it):
+    return (CATEGORY_ALIASES.get(str(it.get("category") or "").strip().lower()) != "security"
+            and it.get("high_risk") is not True)
+
+
+def advisory_eligible(it):
+    """Codex 1 本だけが出した Low で、セキュリティでも高リスクでもない MUST-ADDRESS の項目か。
+    2 本以上がそろって出したもの（Codex どうしを含む）は止める"""
+    src = _sources(it)
+    return (it.get("tier") == "MUST-ADDRESS" and it.get("severity") == "Low"
+            and len(src) == 1 and src[0] in CODEX_REVIEWERS and _not_security(it))
+
+
+def mark_advisory(items, p3):
+    """advisory にできる項目の status を advisory にする。Codex の出力の P3 の数（レビュアーごと）より多い Low が
+    あれば、P2 を Low と書き違えた項目が混ざりうるので、そのレビュアーの分は 1 件も advisory にしない"""
+    cand = [it for it in items if it.get("status") == "open" and advisory_eligible(it)]
+    for name in CODEX_REVIEWERS:
+        mine = [it for it in cand if _sources(it) == [name]]
+        if not mine:
+            continue
+        if len(mine) > p3.get(name, 0):
+            print("[ai-review] 注意: %s だけが出した Low の項目（%d 件）が、出力の P3 の数（%d）より多いので、"
+                  "advisory にせず MUST-ADDRESS のまま残します（P2 は Medium として書き起こす）"
+                  % (name, len(mine), p3.get(name, 0)), file=sys.stderr)
+            continue
+        for it in mine:
+            it["status"] = "advisory"
+            it["advisory_note"] = "Codex だけが出した Low（push を止めない。DESIGN-v3.md §11）"
+
+
+def deferrable(it):
+    """上限に達した後、ユーザーの判断で deferred にできる項目か"""
+    return (it.get("tier") == "MUST-ADDRESS" and it.get("severity") in ("Medium", "Low") and _not_security(it))
 
 
 def size_limits(rule_files):
@@ -843,6 +901,10 @@ def cmd_record(a):
         elif it["high_risk"]:
             it.setdefault("high_risk_reason", why or "reviewer")
 
+    # Codex だけが出した Low は止めない（high_risk を機械で足した後に決める。セキュリティ・高リスクは止める）
+    if s:
+        mark_advisory(items, {k: v.get("p3", 0) for k, v in s["sources"].items() if isinstance(v, dict)})
+
     level = max([LEVEL[given], LEVEL[floor]] + [TIER_LEVEL[it["tier"]] for it in items])
     verdict = [k for k, v in LEVEL.items() if v == level][0]
     if LEVEL[verdict] > LEVEL[given]:
@@ -915,6 +977,10 @@ def cmd_record(a):
                 # 項目を最初に記録した HEAD は上書きせずに持ち回る（_in_diff は、項目が指すファイルをその木で決める。
                 # 直前の記録の木で決めると、間の周に足した同名のファイルで指す先をすり替えられる）
                 c["item_head"] = it.get("item_head") or prev.get("head_sha")
+                if c.get("status") == "deferred":
+                    # 上限の判断はその記録に対してだけ。次の記録では、ユーザーにもう一度聞く
+                    c["status"] = "open"
+                    c["note"] = "前の記録で deferred（周回の上限）。この記録で判断し直す"
                 if c.get("status") == "accepted":
                     # 理由が差分のどこ（別のファイルの呼び出し元など）に依存するかは機械では分からない。
                     # HEAD が進んだので、検証と人の承認をやり直す（理由そのものは残す）
@@ -989,6 +1055,11 @@ def cmd_record(a):
         rec["chain_escalated"] = (prev.get("chain_escalated") is True) if chained else (a.escalate == "true")
         if rec["scope"] == "incremental":
             rec["since_sha"] = scope.get("since")
+        # 周回の数と上限（記録し直しでは、つなぎ先を 1 段前の記録に差し替えてあるので同じ数になる）
+        rec["round"] = next_round(prev, chained, a.head)
+        rec["round_cap"] = ROUND_CAP
+        rec["cap_reached"] = rec["round"] >= ROUND_CAP
+        rec["capped"] = False  # deferred にするのは resolve --action defer（ユーザーの判断）だけ
     elif a.no_diff:
         rec["scope"] = "none"
     if a.run and os.path.exists(os.path.join(a.run, "dry-run.flag")):
@@ -1007,14 +1078,21 @@ def cmd_record(a):
         # 1 段前の記録（_previous）も含めて丸ごと持つ（--local の後に、同じ branch の run を記録し直せるように）
         rec["_branch_record"] = json.dumps(b, ensure_ascii=False) if b else ""
     print(json.dumps(rec, ensure_ascii=False, indent=2))
+    if rec.get("cap_reached") and unresolved(rec, a.head):
+        print("[ai-review] 周回が上限（%d 周目 / 上限 %d）に達しました。ユーザーに「続ける」か「残りを deferred にして止める」"
+              "かを聞いてください（AI が自分では決めない。SKILL.md §3.11）" % (rec["round"], ROUND_CAP), file=sys.stderr)
     if rec["deep_recommended"]:
         print(safe("[ai-review] --deep を推奨: " + " / ".join(rec["deep_recommend_reasons"])), file=sys.stderr)
 
 
 # ---------------------------------------------------------------- 未処理の判定（pre-push と同じ基準）
 
-def item_ok(it, head):
+def item_ok(it, head, rec=None):
     st = it.get("status")
+    if st == "advisory":
+        return advisory_eligible(it)
+    if st == "deferred":
+        return bool(isinstance(rec, dict) and rec.get("capped") is True and deferrable(it))
     if st == "fixed":
         # fixed は「直したので再レビューが要る」。HEAD が進んだ新しいレビューで引き継がれたものだけ通す
         return bool(it.get("re_reviewed_sha")) and it.get("re_reviewed_sha") == head
@@ -1029,7 +1107,7 @@ def item_ok(it, head):
 
 def unresolved(rec, head):
     items = rec.get("must_address") if isinstance(rec, dict) else None
-    return [it for it in (items or []) if not isinstance(it, dict) or not item_ok(it, head)]
+    return [it for it in (items or []) if not isinstance(it, dict) or not item_ok(it, head, rec)]
 
 
 def cmd_check(a):
@@ -1057,6 +1135,8 @@ def cmd_check(a):
         why = {
             "open": "未処理",
             "fixed": "fixed と記録済み。commit して /ai-review を再実行する",
+            "advisory": "advisory にできない項目（Codex だけの Low で、セキュリティ・高リスクでないものだけ）",
+            "deferred": "deferred にできない（上限の判断が記録に無い、または High・BLOCK・セキュリティ・高リスク）",
         }.get(it.get("status"), "")
         if it.get("status") == "accepted":
             if it.get("verifier") != "upheld":
@@ -1082,6 +1162,9 @@ def cmd_resolve(a):
                 it.get("id"), it.get("tier"), it.get("severity"), it.get("file"), it.get("line"),
                 it.get("source"), it.get("status"), it.get("verifier", "-"),
                 it.get("high_risk"), it.get("approved_by", "-"))))
+        return
+    if a.action == "defer":
+        cmd_defer(a, rec)
         return
     target = [it for it in items if str(it.get("id")) == a.id]
     if not target:
@@ -1166,6 +1249,41 @@ def cmd_resolve(a):
     print("[ai-review] 未処理 %d 件" % len(left), file=sys.stderr)
 
 
+def cmd_defer(a, rec):
+    """上限に達した記録の残りのうち、deferred にできるものをまとめて deferred にする（ユーザーの判断を記録する）"""
+    if rec.get("head_sha") != a.head:
+        die("latest.json の head_sha（%s）と HEAD（%s）が違います。/ai-review を再実行してください"
+            % (str(rec.get("head_sha"))[:7], a.head[:7]))
+    if rec.get("mode") != "branch":
+        die("deferred にできるのは branch モードの記録だけです")
+    if not (a.reason or "").strip():
+        die("--reason（ユーザーが「残りを deferred にして止める」と判断したこと。その言葉と理由）が要ります")
+    if not (a.issue or "").strip():
+        die("--issue（残りを載せた Issue の URL。GitHub でないリポジトリでは none:<理由>）が要ります")
+    r = rec.get("round")
+    if not a.early and not (isinstance(r, int) and r >= ROUND_CAP):
+        die("周回が上限（%d 周）に達していません（%s 周目）。ユーザーが上限の前に止めると明示したときだけ --early を付けます"
+            % (ROUND_CAP, r))
+    ts = now()
+    done = []
+    for it in rec.get("must_address") or []:
+        if isinstance(it, dict) and it.get("status") == "open" and deferrable(it):
+            it["status"] = "deferred"
+            it["deferred_reason"] = a.reason.strip()
+            it["issue_url"] = a.issue.strip()
+            it.setdefault("history", []).append({"at": ts, "action": "deferred", "reason": a.reason.strip()})
+            done.append(str(it.get("id")))
+    rec["capped"] = True
+    rec["capped_by_user"] = bool(a.early)
+    rec["cap_reason"] = a.reason.strip()
+    rec["cap_issue"] = a.issue.strip()
+    rec["capped_at"] = ts
+    left = unresolved(rec, rec.get("head_sha"))
+    print(json.dumps(rec, ensure_ascii=False, indent=2))
+    print(safe("[ai-review] deferred にした項目: %s。未処理 %d 件（High・BLOCK・セキュリティ・高リスクは deferred にできない）"
+               % (", ".join(done) or "なし", len(left))), file=sys.stderr)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -1233,7 +1351,9 @@ def main():
     v.add_argument("--head", default="")
     v.add_argument("--list", action="store_true")
     v.add_argument("--id", default="")
-    v.add_argument("--action", choices=["fixed", "accepted", "verifier", "approve"])
+    v.add_argument("--action", choices=["fixed", "accepted", "verifier", "approve", "defer"])
+    v.add_argument("--issue", default="")
+    v.add_argument("--early", action="store_true")
     v.add_argument("--reason", default="")
     v.add_argument("--verdict", choices=["upheld", "rejected"])
     v.add_argument("--note", default="")
